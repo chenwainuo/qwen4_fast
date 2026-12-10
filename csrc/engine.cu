@@ -1007,8 +1007,23 @@ struct Qwen4Engine {
         // Wave 23: Prepare linear MXFP8 + 128x4 swizzled scales for cuBLASLt MXFP8-VEC32 prefill (0 extra weight VRAM!)
         if (w23_pf_cublaslt) {
             CUBLAS_CHECK(cublasLtCreate(&cublas_lt));
-            CUDA_CHECK(cudaMalloc(&d_cublas_ws, cublas_ws_bytes));
-            prepare_w23_prefill_weights();
+            cublasStatus_t w23_probe_st = w23_mxfp8_probe();
+            if (w23_probe_st != CUBLAS_STATUS_SUCCESS) {
+                // The loaded cuBLAS rejected the MXFP8-VEC32_UE8M0 heuristic on this
+                // GPU/driver (observed: the cuBLAS bundled with the v0.4.0 Windows release,
+                // 12.8.3, returns CUBLAS_STATUS_NOT_SUPPORTED here; cuBLASLt 13.x runs the
+                // identical config fine on the same machine). Fall back to the Wave 21
+                // prefill path with a warning instead of hard-exiting on the first
+                // prompt with C >= 16.
+                fprintf(stderr, "WARNING: cuBLASLt MXFP8-VEC32 prefill unsupported on this GPU/driver (status=%d); Wave 23 cuBLASLt prefill disabled, using Wave 21 path (equivalent to --no-w23-pf).\n", (int)w23_probe_st);
+                w23_pf_cublaslt = false;
+                w23_pf_moe_mode = 0;
+                cublasLtDestroy(cublas_lt);
+                cublas_lt = nullptr;
+            } else {
+                CUDA_CHECK(cudaMalloc(&d_cublas_ws, cublas_ws_bytes));
+                prepare_w23_prefill_weights();
+            }
         }
         // In-place 64B chunk interleaving of ALL MXFP8 & FP8 weights for ZERO-SHUFFLE LDG.128 MMA (< 3 ms!)
         interleave_fp8_weights_inplace();
@@ -2251,6 +2266,51 @@ struct Qwen4Engine {
         }
         CUDA_CHECK(cudaEventDestroy(e0));
         CUDA_CHECK(cudaEventDestroy(e1));
+    }
+
+    // Wave 23.4 compat probe: check whether cuBLASLt on this device/driver supports the
+    // MXFP8-VEC32_UE8M0 block-scaled FP8 GEMM configuration used by the Wave 23 prefill path.
+    // Observed on some machines (e.g. CC 12.x GB202 / RTX PRO 6000 WS, driver 617.42): the
+    // cuBLAS bundled with the v0.4.0 Windows release (12.8.3) makes
+    // cublasLtMatmulAlgoGetHeuristic return CUBLAS_STATUS_NOT_SUPPORTED (15), and
+    // CUBLAS_CHECK hard-exits the engine on the first prompt with C >= 16. The identical
+    // config runs fine with cuBLASLt 13.x on the same machine.
+    // Probe once at init with a tiny 16x16x128 TN config; on failure the caller falls back
+    // to the Wave 21 prefill path (equivalent to --no-w23-pf) with a warning.
+    cublasStatus_t w23_mxfp8_probe() {
+        static const uint8_t dummy_scale[64] = {0};  // heuristic never dereferences scale ptrs
+        const void* dummy_ptr = dummy_scale;
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr, lD = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulHeuristicResult_t res = {};
+        int n_res = 0;
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        int32_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        const int K = 128, M = 16, N = 16;
+        cublasStatus_t st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st != CUBLAS_STATUS_SUCCESS) return st;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_ptr, sizeof(dummy_ptr));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_ptr, sizeof(dummy_ptr));
+        cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, K, M, K);
+        cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, N, K);
+        cublasLtMatrixLayoutCreate(&lC, CUDA_R_16BF, M, N, M);
+        cublasLtMatrixLayoutCreate(&lD, CUDA_R_16BF, M, N, M);
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &cublas_ws_bytes, sizeof(cublas_ws_bytes));
+        st = cublasLtMatmulAlgoGetHeuristic(cublas_lt, desc, lA, lB, lC, lD, pref, 1, &res, &n_res);
+        if (st == CUBLAS_STATUS_SUCCESS && n_res == 0) st = CUBLAS_STATUS_NOT_SUPPORTED;
+        cublasLtMatmulPreferenceDestroy(pref);
+        cublasLtMatrixLayoutDestroy(lA);
+        cublasLtMatrixLayoutDestroy(lB);
+        cublasLtMatrixLayoutDestroy(lC);
+        cublasLtMatrixLayoutDestroy(lD);
+        cublasLtMatmulDescDestroy(desc);
+        return st;
     }
 
     void cublaslt_mxfp8_gemm(
