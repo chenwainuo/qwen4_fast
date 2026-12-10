@@ -40,6 +40,7 @@
 #include "model_format_iq.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
+#include "prefix_cache.cuh"
 #include "sampling.cuh"
 
 using namespace q4iq;
@@ -357,6 +358,8 @@ struct Qwen4IQEngine {
     // Zero-copy UVA PLE IQ4_NL table (11.52 GB host pinned RAM)
     uint8_t* h_ple_uva      = nullptr;
     const block_iq4_nl* d_ple_tbl = nullptr;
+    int prefix_cache_slots = 4;
+    HybridPrefixCache prefix_cache;
 
     // Global tensors
     GMat w_lm_head, w_out_hc_down, w_out_hc_up;
@@ -1424,6 +1427,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
+        prefix_cache.init(prefix_cache_slots, has_dflash);
         reset_state();
         capture_graphs();
     }
@@ -1888,6 +1892,7 @@ struct Qwen4IQEngine {
         }
         cur_pos = 0;
         df_ctx_len = 0;
+        prefix_cache.invalidate_all();
         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
@@ -2789,14 +2794,36 @@ struct Qwen4IQEngine {
     // High-Level Prefill & Generation Loops (nospec, dflash2, hybrid!)
     // ========================================================================
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
-        reset_state();
         int N = (int)ids.size();
+        int start_pos = 0;
+        int slot_idx = prefix_cache.find_best_slot(ids);
+        if (slot_idx >= 0) {
+            start_pos = prefix_cache.restore_checkpoint(
+                slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            cur_pos = start_pos;
+            df_ctx_len = start_pos;
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+            prefix_cache.invalidate_after(start_pos);
+            prefix_cache.live_tokens.assign(ids.begin(), ids.begin() + start_pos);
+        } else {
+            if (prefix_cache.enabled) prefix_cache.misses++;
+            reset_state();
+        }
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
+
         int df_win_start = std::max(0, N - DF_SLIDING_WIN);
-        for (int p = 0; p < N; p += pf_chunk) {
-            int B = std::min(pf_chunk, N - p);
+        // Checkpoint on the last boundary this loop reaches anyway (a multiple of pf_chunk, itself a multiple of 64,
+        // strictly below N). The chunks are then the same as without the cache, on a cold read and on a resumed one,
+        // so the logits are the same; the price is re-reading up to one chunk on the next turn instead of up to 64 tokens.
+        int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
+        int p = start_pos;
+        while (p < N) {
+            int rem = N - p;
+            int B = std::min(pf_chunk, rem);
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
@@ -2808,13 +2835,22 @@ struct Qwen4IQEngine {
                 if (skip == 0) {
                     dflash2_commit_ctx(B, nullptr, p);
                 } else {
-                    int rem = B - skip;
+                    int df_rem = B - skip;
                     CUDA_CHECK(cudaMemcpyAsync(d_df_taps, d_df_taps + (size_t)skip * 10240,
-                        (size_t)rem * 10240 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-                    dflash2_commit_ctx(rem, nullptr, p + skip);
+                        (size_t)df_rem * 10240 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+                    dflash2_commit_ctx(df_rem, nullptr, p + skip);
                 }
             }
             cur_pos = p + B;
+            p = cur_pos;
+            if (prefix_cache.enabled && p == ckpt_target && p > start_pos) {
+                prefix_cache.save_checkpoint(
+                    p, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            }
+        }
+        if (prefix_cache.enabled) {
+            prefix_cache.live_tokens.assign(ids.begin(), ids.end());
         }
         int64_t next_tok = 0;
         if (enable_sampling && sample_cfg.temp > 0.0f && rng != nullptr) {
@@ -2859,6 +2895,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
             cudaGraphExec_t g = (cur_pos + 1 > 2051) ? graph_t1_sparse : graph_t1_dense;
             CUDA_CHECK(cudaGraphLaunch(g, stream));
+            int64_t fed_tok = tok;
             if (use_sampling) {
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
@@ -2873,6 +2910,7 @@ struct Qwen4IQEngine {
                 maybe_adapt_vram_cache(48, 0.92f, false, false);
             }
             cur_pos += 1;
+            if (prefix_cache.enabled) prefix_cache.live_tokens.push_back(fed_tok);
             out.push_back(tok);
             if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
             if (is_stop(tok)) break;
@@ -3195,6 +3233,10 @@ struct Qwen4IQEngine {
             }
             cur_pos += n_acc;
             if (has_dflash) df_ctx_len = cur_pos;
+            if (prefix_cache.enabled) {
+                // The tokens now in the KV are the inputs that were committed: along the accepted path on a tree step.
+                for (int k = 0; k < n_acc; ++k) prefix_cache.live_tokens.push_back(draft_blk[is_tree_step ? h_cpath[k] : k]);
+            }
             steps++;
             total_acc += n_acc;
             if (hybrid_offload && ((steps <= 12 && (steps & 1) == 0) || (steps > 12 && (steps % 4 == 0)))) {
@@ -3389,6 +3431,7 @@ int main(int argc, char** argv) {
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 98304;
+    int prefix_cache_slots = 4;
     float cvec_scale = 1.0f, df_conf = -1.0f;
     bool use_tree = true;
     float tree_temp = 1.25f, tree_temp_sample = 1.60f, tree_decay = 0.95f, tree_stop_p = -1.0f;
@@ -3424,6 +3467,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--embed-uva")       embed_uva    = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
+        else if (a == "--prefix-cache-slots") prefix_cache_slots = std::stoi(next());
+        else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
         else if (a == "--allow-sampling")  allow_sampling = true;
         else if (a == "--temp")            { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p")           sample_cfg.top_p = std::stof(next());
@@ -3460,6 +3505,7 @@ int main(int argc, char** argv) {
     eng.df_conf_thresh = (df_conf >= 0.0f) ? df_conf : (eng.use_tree ? 0.0f : 0.35f);
     if (eng.df_conf_thresh > 0.0f) eng.use_tree = false;
     eng.disable_wy = no_wy;
+    eng.prefix_cache_slots = prefix_cache_slots;
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
