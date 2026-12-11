@@ -2697,20 +2697,31 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data(), ids.size() * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, h_ple_prev_cpu, sizeof(h_ple_prev_cpu), cudaMemcpyHostToDevice, stream));
         ple_stage_batch(ids.data(), max_verify_T, nullptr);
-        auto ple_input_hash = [&](int width) {
-            std::vector<uint16_t> input((size_t)width * PLE_IN_DIM);
-            CUDA_CHECK(cudaMemcpyAsync(input.data(), d_ple_emb, input.size() * sizeof(input[0]),
-                                       cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto ple_rows_hash = [&](int width) {
+            const size_t count = (size_t)width * PLE_NUM_HEADS;
+            std::vector<int64_t> ram_rows;
+            const int64_t* rows = ple_row_scratch.data();
+            if (!ple_direct_mode) {
+                std::vector<int64_t> tokens(width);
+                int64_t prev[2];
+                CUDA_CHECK(cudaMemcpyAsync(tokens.data(), d_tok_ids, tokens.size() * sizeof(tokens[0]),
+                                           cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(prev, d_ple_prev, sizeof(prev), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                ram_rows.resize(count);
+                ple_resolve_rows(tokens.data(), width, prev, nullptr, h_ple_mult.data(),
+                                 h_ple_offs.data(), h_ple_vsz.data(), ram_rows.data());
+                rows = ram_rows.data();
+            }
             uint64_t hash = 14695981039346656037ULL;
-            for (uint16_t word : input) hash = (hash ^ word) * 1099511628211ULL;
+            for (size_t i = 0; i < count; ++i) hash = (hash ^ (uint64_t)rows[i]) * 1099511628211ULL;
             return hash;
         };
         auto bench = [&](const char* name, auto fn, int iters, int ple_width = 0) {
-            fn();
-            const uint64_t first = ple_width ? ple_input_hash(ple_width) : 0;
-            for (int i = 1; i < 3; ++i) fn();
+            const uint64_t first = ple_width ? ple_rows_hash(ple_width) : 0;
+            for (int i = 0; i < 3; ++i) fn();
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            const uint64_t timed = ple_width ? ple_rows_hash(ple_width) : 0;
             cudaEvent_t e0, e1;
             CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
             CUDA_CHECK(cudaEventRecord(e0, stream));
@@ -2722,9 +2733,9 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaEventDestroy(e0)); CUDA_CHECK(cudaEventDestroy(e1));
             printf("  [PROFILE] %-22s: %.3f ms GPU graph time\n", name, ms / iters);
             if (ple_width) {
-                const uint64_t last = ple_input_hash(ple_width);
-                printf("  [PROFILE PLE] T=%d first=%016llx last=%016llx\n", ple_width,
-                       (unsigned long long)first, (unsigned long long)last);
+                const uint64_t after = ple_rows_hash(ple_width);
+                printf("  [PROFILE PLE] T=%d first=%016llx timed=%016llx after=%016llx\n", ple_width,
+                       (unsigned long long)first, (unsigned long long)timed, (unsigned long long)after);
             }
         };
         int p0 = 64;
