@@ -241,6 +241,7 @@ struct Qwen4IQEngine {
     void* d_cublas_ws = nullptr;
     int max_seq = 65536;
     int max_groups = 16384;
+    bool qsa_packed_i8_prefill = false;
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
     int pf_chunk = 256;
     int max_verify_T = 8;
@@ -752,6 +753,7 @@ struct Qwen4IQEngine {
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
         num_sms = std::max(1, prop.multiProcessorCount);
+        qsa_packed_i8_prefill = prop.major == 8 && prop.minor == 6;
         size_t free_b = 0, total_b = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
         double total_gib = (double)total_b / (1024.0 * 1024.0 * 1024.0);
@@ -2303,6 +2305,10 @@ struct Qwen4IQEngine {
                     k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                } else if (kv_mode == 1 && qsa_packed_i8_prefill && !exact_path && pos_ptr == nullptr) {
+                    k_qsa_gqa8_f16tc_iq<1, true><<<dim3(B, 2, 1), 128, 0, stream>>>(
+                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                        d_part_O, d_part_m, d_part_l, nullptr, pos_imm, 1);
                 } else if (kv_mode == 1) {
                     k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
