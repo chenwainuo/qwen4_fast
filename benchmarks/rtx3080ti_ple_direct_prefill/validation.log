@@ -1,0 +1,81 @@
+sm_86, RTX 3080 Ti, CUDA IQ engine, base 196479c
+A/B compile: nvcc -ccbin /usr/bin/g++-14 -O3 -std=c++17 --use_fast_math -Icsrc -gencode arch=compute_86,code=sm_86 engine-pf8192.cu -lcublas
+A/B local source adjustment: set pf_chunk=8192 in the 10 GiB tier in both builds.
+SHA256, in order: before (8192), after (8192), after (stock 4096)
+96f3f2bc8ecb12a898ea85c0dea04953d287347e25c2c01a0b68ca0e594d77dc
+b0e1e6e9c4ef55cb72b75145cfdd33132d1d64bd54943c6f368a29a8350b3865
+2974abb15ebe26acb2bba10e56eb4ffc7888a009ed8d54d483ed3e80fb3c59ea
+Updated build, stock pf_chunk:
+ Function _ZN4q4iq15k_ple_lookup_iqEPKhjjPKlS3_S3_S3_S3_P13__nv_bfloat16PKNS_10TreeSpecIQE:
+  REG:26 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:424 TEXTURE:0 SURFACE:0 SAMPLER:0
+gen-IQ4_NL-direct-tree-fixed-width rc=0
+gen-IQ4_NL-direct-tree-fixed-width pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-direct-linear-fixed-width rc=0
+gen-IQ4_NL-direct-linear-fixed-width pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-direct-confidence rc=0
+gen-IQ4_NL-direct-confidence pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+rowcheck-IQ4_NL-direct rc=0
+rowcheck-IQ4_NL-ram rc=0
+rowcheck-Q8_0-direct rc=0
+rowcheck-Q8_0-ram rc=0
+rowcheck-BF16-direct rc=0
+gen-IQ4_NL-direct-both rc=0
+gen-IQ4_NL-direct-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-direct-hybrid-both rc=0
+gen-IQ4_NL-direct-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-IQ4_NL-direct rc=0
+logits-IQ4_NL-direct bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=bca009f8e1a7caa34fdb59e0af0e8caf44deb78d33a27d0ba8c8c0d0841ce749
+gen-IQ4_NL-ram-both rc=0
+gen-IQ4_NL-ram-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-ram-hybrid-both rc=0
+gen-IQ4_NL-ram-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-IQ4_NL-ram rc=0
+logits-IQ4_NL-ram bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=bca009f8e1a7caa34fdb59e0af0e8caf44deb78d33a27d0ba8c8c0d0841ce749
+gen-Q8_0-direct-both rc=0
+gen-Q8_0-direct-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-Q8_0-direct-hybrid-both rc=0
+gen-Q8_0-direct-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-Q8_0-direct rc=0
+logits-Q8_0-direct bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=b5f351277278b16353a5f5ab501b22f67891c9b57725ac3fe34d7d670b3cb53e
+gen-Q8_0-ram-both rc=0
+gen-Q8_0-ram-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-Q8_0-ram-hybrid-both rc=0
+gen-Q8_0-ram-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-Q8_0-ram rc=0
+logits-Q8_0-ram bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=b5f351277278b16353a5f5ab501b22f67891c9b57725ac3fe34d7d670b3cb53e
+gen-BF16-direct-both rc=0
+gen-BF16-direct-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-BF16-direct-hybrid-both rc=0
+gen-BF16-direct-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-BF16-direct rc=0
+logits-BF16-direct bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=284502127f9cd5f442e347005bd0b87c117f9410d2aab76a3e99b9ed53b21794
+IQ4_NL RAM/direct logits cmp rc=0
+Q8_0 RAM/direct logits cmp rc=0
+32k-IQ4_NL-direct-both rc=0
+32k-IQ4_NL-direct-both pf_chunk=4096, prefill lengths=[32768], chunks=[8], 1 x 16 tokens exact
+32k-IQ4_NL-direct-hybrid-both rc=0
+32k-IQ4_NL-direct-hybrid-both pf_chunk=4096, prefill lengths=[32768], chunks=[8], 1 x 16 tokens exact
+GPU failures=0 []
+fixtures written to /tmp/ple-row-check.fK1Glr
+Read adjacent tensors in two_tensors.gguf at offset 256
+Read adjacent tensors in two_adjacent_reversed.gguf at offset 1344
+Rejected two_overlap_start.gguf: tensor at relative offset 64 overlaps PLE: /tmp/ple-row-check.fK1Glr/two_overlap_start.gguf
+Rejected two_overlap_from_before.gguf: tensor at relative offset 0 overlaps PLE: /tmp/ple-row-check.fK1Glr/two_overlap_from_before.gguf
+Rejected two_unknown_extent.gguf: cannot determine GGUF tensor extent for 'extra': /tmp/ple-row-check.fK1Glr/two_unknown_extent.gguf
+Rejected two_bad_block_width.gguf: cannot determine GGUF tensor extent for 'extra': /tmp/ple-row-check.fK1Glr/two_bad_block_width.gguf
+Rejected two_overflow_extent.gguf: tensor 'extra' exceeds GGUF file extent: /tmp/ple-row-check.fK1Glr/two_overflow_extent.gguf
+IQ4_NL direct reads: 68 rows including 64 crossings and EOF tail, block=4096
+PleDirect stress: 1500 random batches PASS
+Q8_0 direct reads: 132 rows including 128 crossings and EOF tail, block=4096
+BF16 direct reads: 260 rows including 256 crossings and EOF tail, block=4096
+ple_row_check: ALL PASS
+PASS statx rc=0 mask=0x2000 mem=4 offset=512: 4096
+PASS statx rc=0 mask=0x2000 mem=8192 offset=512: 8192
+PASS statx rc=0 mask=0x2000 mem=4096 offset=16384: 16384
+PASS statx rc=0 mask=0x2000 mem=131072 offset=512: unsupported direct-I/O alignment (memory=131072, offset=512): /tmp/ple-row-check.fK1Glr/synth_IQ4_NL.gguf
+PASS statx rc=0 mask=0x2000 mem=4096 offset=768: unsupported direct-I/O alignment (memory=4096, offset=768): /tmp/ple-row-check.fK1Glr/synth_IQ4_NL.gguf
+PASS statx rc=0 mask=0x0 mem=131072 offset=512: 4096
+PASS statx rc=-1 mask=0x2000 mem=0 offset=0: 4096
+PASS statx rc=0 mask=0x2000 mem=0 offset=0: statx reports that the file does not support direct I/O: /tmp/ple-row-check.fK1Glr/synth_IQ4_NL.gguf
+PASS statx rc=0 mask=0x2000 mem=8 offset=0: statx reports inconsistent direct-I/O alignment (memory=8, offset=0): /tmp/ple-row-check.fK1Glr/synth_IQ4_NL.gguf
+PASS statx rc=0 mask=0x2000 mem=0 offset=512: statx reports inconsistent direct-I/O alignment (memory=0, offset=512): /tmp/ple-row-check.fK1Glr/synth_IQ4_NL.gguf

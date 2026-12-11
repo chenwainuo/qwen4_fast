@@ -319,7 +319,9 @@ struct PleDirect {
 
     std::vector<std::thread> workers;
     std::mutex mu;
-    std::condition_variable cv_work, cv_done;
+    std::condition_variable cv_work, cv_bulk, cv_done;
+    size_t small_workers = 0;
+    bool bulk_batch = false;
     const std::vector<uint32_t>* blocks = nullptr;  // set by main per batch, stable until done
     uint64_t gen = 0;                               // batch generation (pool handshake)
     std::atomic<size_t> next_idx{0}, done_cnt{0};
@@ -377,8 +379,10 @@ struct PleDirect {
             err = "cannot open buffered PLE tail reader for " + p + ": " + strerror(errno);
             return false;
         }
-        int nthr = (int)std::min<size_t>(8, std::max<size_t>(2, std::thread::hardware_concurrency() / 2));
-        for (int i = 0; i < nthr; ++i) workers.emplace_back([this]() { worker_loop(); });
+        small_workers = std::min<size_t>(8, std::max<size_t>(2, std::thread::hardware_concurrency() / 2));
+        for (size_t i = 0; i < 4 * small_workers; ++i) {
+            workers.emplace_back([this, bulk_only = i >= small_workers]() { worker_loop(bulk_only); });
+        }
         return true;
     }
 
@@ -388,6 +392,7 @@ struct PleDirect {
             quit = true;
         }
         cv_work.notify_all();
+        cv_bulk.notify_all();
         for (auto& t : workers) t.join();
         workers.clear();
         free(arena); arena = nullptr; arena_blocks = 0;
@@ -397,13 +402,14 @@ struct PleDirect {
 
     ~PleDirect() { close(); }
 
-    void worker_loop() {
+    void worker_loop(bool bulk_only) {
+        auto& wake = bulk_only ? cv_bulk : cv_work;
         uint64_t seen = 0;
         for (;;) {
             const std::vector<uint32_t>* my = nullptr;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv_work.wait(lk, [&] { return quit || gen != seen; });
+                wake.wait(lk, [&] { return quit || (gen != seen && (!bulk_only || bulk_batch)); });
                 if (quit) return;
                 seen = gen;
                 my = blocks;
@@ -469,18 +475,22 @@ struct PleDirect {
                 return false;
             }
         }
-        // 3. parallel reads
+        // Keep the extra I/O workers asleep for small decode/verify batches.
+        const bool bulk = blocks_v.size() >= 256;
+        const size_t participants = bulk ? workers.size() : small_workers;
         {
             std::lock_guard<std::mutex> lk(mu);
             next_idx.store(0);
             done_cnt.store(0);
             gen++;
+            bulk_batch = bulk;
             blocks = &blocks_v;
             cv_work.notify_all();
+            if (bulk) cv_bulk.notify_all();
         }
         {
             std::unique_lock<std::mutex> lk(mu);
-            cv_done.wait(lk, [&] { return done_cnt.load() == workers.size(); });
+            cv_done.wait(lk, [&] { return done_cnt.load() == participants; });
         }
         if (io_failed) { err = io_err; return false; }
         // 4. assemble rows into the caller's (pinned) staging buffer

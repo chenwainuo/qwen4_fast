@@ -28,7 +28,11 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
   size must satisfy both reported alignments, the allocator and the two-block row assembly.
   A reported pair of zero values means direct I/O is unsupported. A single zero means the
   result is inconsistent. Both cases and unsatisfiable alignment requirements yield an error.
-  A separate buffered fd reads partial EOF blocks.
+  A separate buffered fd reads partial EOF blocks. After block deduplication, batches of
+  256 or more distinct blocks use four times the small-batch worker count (up to 32
+  concurrent preads). Smaller batches use the original 2–8 workers. The extra workers
+  sleep on a separate condition variable between large reads. Both groups share the
+  same block list, arena and row assembly.
   The non-Linux stub reports that direct I/O requires Linux.
 
 ### `csrc/kernels_iq_sm86.cuh`

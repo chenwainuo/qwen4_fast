@@ -268,6 +268,16 @@ int main(int argc, char** argv) {
                 fclose(bf);
                 const bool identical = staged == ref;
                 check(identical, std::string("direct-vs-buffered row bytes ") + fmts[fi]);
+                if (g.fmt == PLE_FMT_BF16) {
+                    // Alternate >256 distinct blocks with single-row reads on the same pool.
+                    for (int pass = 0; pass < 12; ++pass) {
+                        size_t count = pass % 2 ? probe.size() : 1;
+                        std::fill(staged.begin(), staged.end(), 0xa5);
+                        check(pd.read_rows(probe.data(), count, staged.data(), err) &&
+                              !memcmp(staged.data(), ref.data(), count * info.row_bytes),
+                              "bulk/small pool transition");
+                    }
+                }
                 if (identical) printf("%s direct reads: %zu rows including %zu crossings and EOF tail, block=%u\n",
                                       fmts[fi], probe.size(), crossings, pd.alg);
             }

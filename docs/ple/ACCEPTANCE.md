@@ -179,3 +179,35 @@ Measured process peaks during the logits runs (KiB) were 24,095,968 RAM and 14,2
 The original pf8192 service returned a successful chat completion after the final test window.
 
 IQ4_NL direct used NVMe. Q8_0 and BF16 used SAS SSD. See the [GPU logs](gpu/logs/).
+
+## Larger direct-read batches on RTX 3080 Ti
+
+The original reader used eight workers on this host. The updated reader uses eight
+for small batches and 32 for batches of at least 256 distinct blocks. This benchmark
+used the same IQ4_NL file on the SAS SSD, 4096-byte logical blocks, sm_86 and the
+local 8192-prefill build for both runs. The project default on this GPU remains 4096.
+Each process ran the same three prompts twice with `--mode hybrid-both --temp 0
+--max-new 64 --max-seq 131072 --kv int8 --vram-reserve-mb 192 --ple-io direct`.
+
+| Input | Earlier hybrid prefill (tok/s) | Updated hybrid prefill (tok/s) | Earlier TTFT (s) | Updated TTFT (s) |
+|---|---:|---:|---:|---:|
+| Board, 8192 tokens | 2282–2300 | 3590–3600 | 3.562–3.590 | 2.276–2.282 |
+| README, 8192 tokens | 3445–3469 | 4401–4417 | 2.362–2.378 | 1.855–1.861 |
+
+The 24-token control decoded at 154.7 and 164.1 tok/s before, and 154.7 and
+165.0 tok/s after. The two passes characterize this workstation and input set.
+All six prompts produced identical full token sequences across the two builds
+and between nospec and hybrid. The README input is the first 8192 IDs of the
+repository README at 196479c encoded with tokenizer-compat without special tokens.
+The other two inputs are rows 2 and 6 of gpu/prompts_full.txt. Input file SHA-256
+(three prompts in that order, repeated twice: short board, long board, README):
+`94f68b5d6203433382f02d83987254354940eef53ad01f44ea2bfbd7f966f277`.
+
+[Before](../../benchmarks/rtx3080ti_ple_direct_prefill/before.log) ·
+[After](../../benchmarks/rtx3080ti_ple_direct_prefill/after.log)
+
+The stock 4096-prefill build passed CPU/GPU row checks in five configurations,
+six-prompt greedy parity for nospec/DFlash2/hybrid, fixed-width tree/linear and
+confidence verification, and IQ4_NL direct at 32,768 input tokens. IQ4_NL and Q8_0
+each produced byte-identical RAM/direct logits. See the [validation log](../../benchmarks/rtx3080ti_ple_direct_prefill/validation.log)
+for binary hashes and results.
