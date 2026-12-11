@@ -270,6 +270,27 @@ If you already have a favorite desktop or web chat app, you can point it at the 
 
 > **Tip:** Unload or stop the app's own local model first so two engines aren't competing for VRAM. Step-by-step setup, Docker networking, and fixes: **[`docs/THIRD_PARTY_UIS.md`](docs/THIRD_PARTY_UIS.md)**.
 
+### Thinking budget (optional, off by default)
+
+At low reasoning effort the model sometimes plans inside its thinking block until `max_tokens` runs out, and the reply ends with `finish_reason: "length"`, reasoning only, no answer and no tool call. A thinking budget stops that: after N thinking tokens the server closes the thinking block itself and lets the model answer from what it has thought so far.
+
+| Where | How |
+|---|---|
+| Server default | `tools/serve.py --thinking-budget N` (default `0` = off: replies are exactly as before, unless the request asks for a budget) |
+| OpenAI chat / responses request | first present of `thinking_budget`, `thinking_token_budget`, `reasoning.max_tokens`, `chat_template_kwargs.thinking_budget` |
+| Anthropic messages request | `thinking.budget_tokens` |
+| Closing sentence | `--thinking-budget-note "..."` (default `I have thought enough; I will act now.`; `''` = none) |
+
+A request value overrides the server default, also when the default is off; a value that is not a positive integer (`0`, `"4096"`) means no budget for that request. Thinking switched off (`reasoning_effort: "none"`) is not affected.
+
+**What a client sees:** one reply. Reasoning up to the budget (ending with the closing sentence), then content and tool calls as usual; when streaming, reasoning deltas followed by content deltas in the same stream. `usage` counts the prompt once and every output token once (the close included). `finish_reason` is the one the answer ended with. The server log adds a line with `think_budget_hit=1` and the size of both parts.
+
+**How it works:** the engine is asked for at most N tokens first. If that ends inside the thinking block, a second generation runs over `prompt + thinking so far + closing sentence + </think>`, which is how the chat template itself renders a finished thinking block. It gets the rest of `max_tokens` and the non-thinking default temperature unless the request set one. Only one close is forced per reply: if the model opens a new thinking block afterwards, `max_tokens` ends it. Thinking never takes the whole reply either: 2,048 tokens of `max_tokens` (or of what is left of the context window, whichever is smaller) are kept for the answer, or half when less than 4,096 remain.
+
+**Cost:** the second generation reads the whole prompt again, so each forced close costs one extra read of the prompt (a full prefill of the conversation, at the `prefill=` rate in the log), plus the thinking so far. A reply whose thinking ends by itself but which is longer than N tokens in total is continued the same way, without a close, and pays the same extra read. With a prefix cache in the engine (none in this tree yet; one is proposed in pull request #8) the second generation resumes from the cached prompt and re-reads only its last chunk and the thinking.
+
+Tests (no GPU needed): `python3 tools/test_thinking_budget.py`.
+
 ---
 
 ## Hardware
