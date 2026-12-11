@@ -44,8 +44,12 @@ class BindValidationTests(unittest.TestCase):
     def test_default_loopback_and_localhost_without_key(self):
         loopback = "127.0.0.1"
         self.check_startup([], {}, loopback)
-        with patch.object(socket, "gethostbyname", return_value=loopback):
-            self.check_startup(["--host", "localhost"], {}, loopback)
+        self.check_startup(["--host", "127.0.0.2"], {}, "127.0.0.2")
+        with patch.object(socket, "gethostbyname", return_value="127.0.0.2") as resolve:
+            self.check_startup(["--host", "localhost"], {}, "127.0.0.2")
+            resolve.assert_called_once_with("localhost")
+        with patch.object(socket, "gethostbyname", return_value="192.0.2.1"):
+            self.check_startup(["--host", "localhost"], {})
 
     def test_external_and_unproven_bindings_require_key(self):
         for host in ("0.0.0.0", "192.0.2.1", ""):
@@ -90,9 +94,16 @@ class RequestAuthTests(unittest.TestCase):
                 self.assertEqual(self.status("192.0.2.34", "fake-key", headers), expected)
 
     def test_loopback_waives_key_and_preserves_origin_check(self):
-        for address in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        for address in ("127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1", "::ffff:127.0.0.2"):
             with self.subTest(address=address):
                 self.assertEqual(self.status(address, ""), 200)
                 self.assertEqual(self.status(address, "fake-key"), 200)
                 self.assertEqual(self.status(address, "", b"Origin: https://untrusted.invalid\r\n"), 403)
         self.assertEqual(self.status("192.0.2.34", "fake-key", b"Origin: https://untrusted.invalid\r\nx-api-key: fake-key\r\n"), 403)
+
+    def test_non_loopback_and_invalid_addresses_do_not_waive_key(self):
+        for address in ("192.0.2.34", "::ffff:192.0.2.34", "", None, "not-an-ip", "127.0.0.999"):
+            with self.subTest(address=address):
+                self.assertEqual(self.status(address, ""), 401)
+                self.assertEqual(self.status(address, "fake-key", b"X-Forwarded-For: 127.0.0.1\r\n"), 401)
+                self.assertEqual(self.status(address, "fake-key", b"Origin: https://untrusted.invalid\r\n"), 403)

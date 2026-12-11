@@ -1122,6 +1122,16 @@ def web_search_ddg(query: str, max_results: int = 5, timeout: float = SEARCH_TIM
     return {"query": query, "results": [], "error": last_err or "search timed out"}
 
 
+def is_loopback_ip(value: str) -> bool:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
 def make_handler(ctx: ServerContext):
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1165,7 +1175,7 @@ def make_handler(ctx: ServerContext):
 
         def _is_loopback(self) -> bool:
             ip = (self.client_address[0] if self.client_address else "") or ""
-            return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+            return is_loopback_ip(ip)
 
         def _check_auth(self) -> bool:
             origin = (self.headers.get("Origin") or "").strip()
@@ -2455,7 +2465,7 @@ def main() -> None:
             address = ipaddress.IPv4Address(socket.gethostbyname(bind_host))
         except (OSError, ValueError):
             address = None
-        if address is None or not address.is_loopback:
+        if address is None or not is_loopback_ip(str(address)):
             ap.error(f"Binding to {args.host!r} requires an API key. Set --api-key or QWEN4_API_KEY.")
         bind_host = str(address)
 
