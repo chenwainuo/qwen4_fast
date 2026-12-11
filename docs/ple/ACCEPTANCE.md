@@ -232,15 +232,19 @@ experts, 11.48/11.65 GiB VRAM. Means (tok/s):
 | documents (low reuse) | 3923 | 4069 (+3.7%) | 4973 (+26.8%) | 4987 (+27.1%) | 290.2 → 307.4 (+5.9%) | 4.031 (all arms) |
 
 All 384-token streams are identical per prompt across arms (historical SHA
-`c2e55f8f04dbf868…`, documents `e12de2d5255ce000…`). VmHWM means differ by
-less than 0.4% between arms; the cache payload is 18.0/34.0/64.0 MiB
-(IQ4_NL/Q8_0/BF16) plus an ~8 MiB index, and the lookahead stage mirrors the
-9.0 MiB mapped staging at pf8192 (IQ4_NL). The warm GEN_S board (resident
+`c2e55f8f04dbf868…`, documents `e12de2d5255ce000…`). VmHWM means (MiB) range
+within each prompt from 13,687.1–13,796.3 (0.798%, historical) and
+13,635.3–13,847.7 (1.558%, documents) across the four arms; this spread is
+dominated by allocator/thread-arena variance and exceeds the bounded cache
+payload itself (18.0 MiB IQ4_NL), so it is not a measure of the cache's
+extra bytes. The warm GEN_S board (resident
 process, `max_seq=262144`, 4323 experts, 3 passes × 15 prompt/mode combos,
 short prompt ending at EOS with 374 tokens) shows token-identical results
 with decode means nospec 125.6→127.8, dflash2 246.3→259.9, hybrid
 250.7→274.4 tok/s. Reader-level distinct-block counts (8192 chunk) fall
 59.6% (historical) and 19.1% (documents) for the 262144-row cache, verified
 against the reader's own counters for all three formats. Defaults are
-unchanged; see `docs/ple/IMPLEMENTATION.md`. Evidence:
-`/mnt/ssassd/evaluations/qwen4-prefill-tuning-20261212/direct/`.
+unchanged; see `docs/ple/IMPLEMENTATION.md`. Machine-readable Gate-B records
+(24 cold + 90 warm, token arrays trimmed to SHA-256) are saved at
+[benchmarks/rtx3080ti_ple_direct_prefill_tuning](../../benchmarks/rtx3080ti_ple_direct_prefill_tuning/);
+raw logs remain in `/mnt/ssassd/evaluations/qwen4-prefill-tuning-20261212/direct/`.
