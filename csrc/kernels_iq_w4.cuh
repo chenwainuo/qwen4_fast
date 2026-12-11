@@ -1990,7 +1990,17 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_v2(
 // ============================================================================
 // 5. GQA-8 FP16-TC Attention (BF16 / INT8 / INT4 KV -> 3.23x faster prefill QSA!)
 // ============================================================================
-template<int KV_MODE>
+// FP16 has unit spacing at 1024: pack (1024 + (byte ^ 128)) and subtract 1152.
+__device__ __forceinline__ void qsa_i8x4_to_half2(uint32_t codes, half2& lo, half2& hi) {
+    const uint32_t biased = codes ^ 0x80808080u;
+    const uint32_t p0 = __byte_perm(biased, 0x64646464u, 0x4140);
+    const uint32_t p1 = __byte_perm(biased, 0x64646464u, 0x4342);
+    const half2 bias = __float2half2_rn(1152.0f);
+    lo = __hsub2(__half2_raw{(uint16_t)p0, (uint16_t)(p0 >> 16)}, bias);
+    hi = __hsub2(__half2_raw{(uint16_t)p1, (uint16_t)(p1 >> 16)}, bias);
+}
+
+template<int KV_MODE, bool PACKED_I8 = false>
 __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     const __nv_bfloat16* __restrict__ Q,
     const void* __restrict__ K_cache,
@@ -2097,12 +2107,24 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                     half2 vsc2 = __half2half2(V_scales[kv_base * 8 + blk32]);
                     uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256 + c);
                     uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256 + c);
-                    const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
-                    const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        hk[j] = __hmul2(__halves2half2(__int2half_rn((int)kp[2*j]), __int2half_rn((int)kp[2*j+1])), ksc2);
-                        hv[j] = __hmul2(__halves2half2(__int2half_rn((int)vp[2*j]), __int2half_rn((int)vp[2*j+1])), vsc2);
+                    if constexpr (PACKED_I8) {
+                        qsa_i8x4_to_half2(ku.x, hk[0], hk[1]);
+                        qsa_i8x4_to_half2(ku.y, hk[2], hk[3]);
+                        qsa_i8x4_to_half2(vu.x, hv[0], hv[1]);
+                        qsa_i8x4_to_half2(vu.y, hv[2], hv[3]);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            hk[j] = __hmul2(hk[j], ksc2);
+                            hv[j] = __hmul2(hv[j], vsc2);
+                        }
+                    } else {
+                        const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
+                        const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            hk[j] = __hmul2(__halves2half2(__int2half_rn((int)kp[2*j]), __int2half_rn((int)kp[2*j+1])), ksc2);
+                            hv[j] = __hmul2(__halves2half2(__int2half_rn((int)vp[2*j]), __int2half_rn((int)vp[2*j+1])), vsc2);
+                        }
                     }
                 } else {
                     int blk32 = c >> 5;
