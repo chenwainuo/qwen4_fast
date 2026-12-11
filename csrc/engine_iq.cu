@@ -319,8 +319,7 @@ struct Qwen4IQEngine {
     void*       d_ple_stage = nullptr;    // UVA device pointer of h_ple_stage
     size_t      ple_stage_rows = 0;
     std::vector<int64_t> ple_row_scratch;
-    cudaEvent_t ple_stage_ev[2]{};
-    int         ple_stage_parity = 0;
+    cudaEvent_t ple_stage_ev = nullptr;
     int64_t     h_ple_prev_cpu[2] = {PLE_EOS_ID, PLE_EOS_ID};  // replica of d_ple_prev for staging
 
     // Global tensors
@@ -1115,8 +1114,7 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaHostAlloc(&h_ple_stage, ple_stage_rows * ple_row_bytes, cudaHostAllocMapped));
                 CUDA_CHECK(cudaHostGetDevicePointer(&d_ple_stage, h_ple_stage, 0));
                 ple_row_scratch.resize(ple_stage_rows);
-                CUDA_CHECK(cudaEventCreateWithFlags(&ple_stage_ev[0], cudaEventDisableTiming));
-                CUDA_CHECK(cudaEventCreateWithFlags(&ple_stage_ev[1], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&ple_stage_ev, cudaEventDisableTiming));
                 printf("PLE %s table (%.2f GiB on disk) via direct I/O (fd %d, alg %u B): "
                        "staging %.1f MiB/batch, page cache bypassed, table NOT resident in RAM (%.2fs)\n",
                        ple_fmt_name(ple_fmt), pinfo.table_bytes / 1073741824.0, ple_direct.fd,
@@ -1969,8 +1967,8 @@ struct Qwen4IQEngine {
             fprintf(stderr, "ERROR: PLE staging batch %d exceeds capacity %zu rows\n", B, ple_stage_rows);
             std::exit(1);
         }
-        int buf = ple_stage_parity & 1;
-        CUDA_CHECK(cudaEventSynchronize(ple_stage_ev[buf]));  // buffer free of its previous forward
+        // An unrecorded CUDA event is already complete, including on the first fill.
+        CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
         ple_resolve_rows(ids, B, h_ple_prev_cpu, hts, h_ple_mult.data(), h_ple_offs.data(),
                          h_ple_vsz.data(), ple_row_scratch.data());
         std::string err;
@@ -1978,11 +1976,13 @@ struct Qwen4IQEngine {
             fprintf(stderr, "ERROR: PLE direct staging failed: %s\n", err.c_str());
             std::exit(1);
         }
-        ple_stage_parity++;
     }
     void ple_stage_done() {
-        if (!ple_direct_mode || ple_stage_parity == 0) return;
-        CUDA_CHECK(cudaEventRecord(ple_stage_ev[(ple_stage_parity - 1) & 1], stream));
+        if (ple_direct_mode) CUDA_CHECK(cudaEventRecord(ple_stage_ev, stream));
+    }
+
+    static void CUDART_CB ple_row_check_delay(void*) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
 
     // --ple-row-check: run the unified PLE lookup kernel for a fixed token batch through
@@ -2031,10 +2031,15 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (ple_direct_mode) {
             ple_stage_batch(toks.data(), B, nullptr);
+            // Give the next CPU fill time to overtake this lookup if the fence is wrong.
+            CUDA_CHECK(cudaLaunchHostFunc(stream, ple_row_check_delay, nullptr));
             k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
                 (const uint8_t*)d_ple_stage, ple_fmt, ple_row_bytes,
                 nullptr, nullptr, nullptr, nullptr, nullptr, d_ple_emb);
             ple_stage_done();
+            auto next_toks = toks;
+            for (auto& tok : next_toks) ++tok;
+            ple_stage_batch(next_toks.data(), B, nullptr);
         } else {
             k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(d_ple_tbl), ple_fmt, ple_row_bytes,
@@ -2686,6 +2691,11 @@ struct Qwen4IQEngine {
     }
     void profile_step_latency() {
         PoolGuard _pg(cpu_pool, hybrid_offload);
+        if (ple_direct_mode) {
+            const std::vector<int64_t> ids(max_verify_T, 1);
+            CUDA_CHECK(cudaMemcpy(d_tok_ids, ids.data(), ids.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+            ple_stage_batch(ids.data(), max_verify_T, nullptr);
+        }
         auto bench = [&](const char* name, auto fn, int iters) {
             for (int i = 0; i < 3; ++i) fn();
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2693,6 +2703,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
             CUDA_CHECK(cudaEventRecord(e0, stream));
             for (int i = 0; i < iters; ++i) fn();
+            ple_stage_done();
             CUDA_CHECK(cudaEventRecord(e1, stream));
             CUDA_CHECK(cudaEventSynchronize(e1));
             float ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
@@ -2710,7 +2721,9 @@ struct Qwen4IQEngine {
         if (graph_t128_dense) bench("T=128 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t128_dense, stream)); }, 8);
         if (has_dflash) {
             bench("DFlash2 draft (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream)); }, 50);
-            bench("DF+Verify mega (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_verify_dense, stream)); }, 20);
+            // The fused graph drafts tokens internally and cannot use host-staged rows.
+            if (!ple_direct_mode)
+                bench("DF+Verify mega (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_verify_dense, stream)); }, 20);
             bench("commit(acc=5, graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_commit[4], stream)); }, 30);
         }
         reset_state();
@@ -2853,7 +2866,9 @@ struct Qwen4IQEngine {
         {
             PoolGuard _pg(cpu_pool, hybrid_offload);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, dummy, (size_t)max_verify_T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+            ple_stage_batch(dummy, 1, nullptr);
             forward_target_body(1, false, false, d_pos, 0, true);
+            ple_stage_done();
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         reset_state();
