@@ -123,6 +123,8 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
     if (nt == 0) return fail("no tensors in GGUF: " + path);
 
     uint64_t tensor_off = 0;
+    struct TensorRange { uint64_t offset, bytes; };
+    std::vector<TensorRange> other_tensors;
     for (uint64_t i = 0; i < nt; ++i) {
         std::string name;
         if (!rd_str(name)) return fail(out.err);
@@ -140,6 +142,22 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
             out.ne0 = ne[0];
             out.ne1 = ne[1];
             tensor_off = toff;
+        } else if (validate) {
+            const size_t block = ggml_blck_size(tt), type_bytes = ggml_type_size(tt);
+            if (block == 0 || type_bytes == 0 || ne[0] % block != 0)
+                return fail("cannot determine GGUF tensor extent for '" + name + "': " + path);
+            if (toff % align != 0 || toff > out.file_size)
+                return fail("invalid GGUF tensor data offset for '" + name + "': " + path);
+            ne[0] /= block;
+            uint64_t bytes = type_bytes;
+            const uint64_t limit = out.file_size - toff;
+            for (uint64_t dim : ne) {
+                if (dim == 0) return fail("cannot determine GGUF tensor extent for '" + name + "': " + path);
+                if (bytes > limit / dim)
+                    return fail("tensor '" + name + "' exceeds GGUF file extent: " + path);
+                bytes *= dim;
+            }
+            other_tensors.push_back({toff, bytes});
         }
     }
     const auto pos = ftello(f);
@@ -149,7 +167,8 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
     if (padding > out.file_size - cur || tensor_off % align != 0 ||
         tensor_off > out.file_size - cur - padding)
         return fail("invalid GGUF tensor data offset: " + path);
-    out.data_off = cur + padding + tensor_off;
+    const uint64_t data_start = cur + padding;
+    out.data_off = data_start + tensor_off;
     fclose(f);
 
     if (!validate) return true;
@@ -169,6 +188,14 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
     if (out.rows == 0 || out.rows > (out.file_size - out.data_off) / out.row_bytes)
         return verr("invalid PLE GGUF row count or truncated table: " + path);
     out.table_bytes = out.rows * out.row_bytes;
+    const uint64_t data_bytes = out.file_size - data_start;
+    const uint64_t ple_end = tensor_off + out.table_bytes;
+    for (const auto& tensor : other_tensors) {
+        if (tensor.offset > data_bytes || tensor.bytes > data_bytes - tensor.offset)
+            return verr("another tensor exceeds GGUF file extent: " + path);
+        if (tensor.offset < ple_end && tensor_off < tensor.offset + tensor.bytes)
+            return verr("tensor at relative offset " + std::to_string(tensor.offset) + " overlaps PLE: " + path);
+    }
     return true;
 }
 

@@ -153,19 +153,33 @@ int main(int argc, char** argv) {
         }
     }
 
-    {
-        const auto path = fx(dir, "two_tensors.gguf");
+    struct ValidLayout { const char* file; uint64_t offset; };
+    for (auto layout : {ValidLayout{"two_tensors.gguf", 256}, ValidLayout{"two_adjacent_reversed.gguf", 1344}}) {
+        const auto path = fx(dir, layout.file);
         PleGgufInfo info;
-        check(ple_parse_gguf(path, info, true), "parse two-tensor GGUF");
-        check(info.data_off == 256 && info.rows == 1 && info.row_bytes == 256,
-              "two-tensor GGUF absolute offset and row shape (offset " + std::to_string(info.data_off) + ")");
+        check(ple_parse_gguf(path, info, true), std::string("parse adjacent tensors: ") + layout.file);
+        check(info.data_off == layout.offset && info.rows == 1 && info.row_bytes == 256,
+              std::string(layout.file) + " absolute offset and row shape (offset " + std::to_string(info.data_off) + ")");
         uint16_t row[PLE_HEAD_DIM]{};
         FILE* f = fopen(path.c_str(), "rb");
         bool read_ok = f && fseeko(f, (int64_t)info.data_off, SEEK_SET) == 0 &&
                        fread(row, sizeof(row[0]), PLE_HEAD_DIM, f) == PLE_HEAD_DIM;
         if (f) fclose(f);
         for (int i = 0; i < PLE_HEAD_DIM; ++i) read_ok &= row[i] == 0x3F80 + i;
-        check(read_ok, "two-tensor GGUF first tensor row bytes");
+        check(read_ok, std::string(layout.file) + " first tensor row bytes");
+        if (read_ok) printf("Read adjacent tensors in %s at offset %llu\n", layout.file, (unsigned long long)info.data_off);
+    }
+    struct InvalidLayout { const char* file; const char* error; };
+    for (auto layout : {InvalidLayout{"two_overlap_start.gguf", "overlaps PLE"},
+                        InvalidLayout{"two_overlap_from_before.gguf", "overlaps PLE"},
+                        InvalidLayout{"two_unknown_extent.gguf", "cannot determine GGUF tensor extent"},
+                        InvalidLayout{"two_bad_block_width.gguf", "cannot determine GGUF tensor extent"},
+                        InvalidLayout{"two_overflow_extent.gguf", "exceeds GGUF file extent"}}) {
+        PleGgufInfo info;
+        const bool accepted = ple_parse_gguf(fx(dir, layout.file), info, true);
+        check(!accepted && info.err.find(layout.error) != std::string::npos,
+              std::string("reject ") + layout.file + (accepted ? " (accepted)" : " (" + info.err + ")"));
+        if (!accepted) printf("Rejected %s: %s\n", layout.file, info.err.c_str());
     }
 
     // ---- 2/3/4. golden parity + O_DIRECT per format ------------------------

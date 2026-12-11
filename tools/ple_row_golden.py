@@ -210,20 +210,34 @@ def dequant_row(fmt_name, row):
 # ----------------------------------------------------------------------------
 def write_fixtures(d):
     os.makedirs(d, exist_ok=True)
-    # The first descriptor ends at byte 172 (rounded up to 192). The
-    # auxiliary descriptor ends at 209, so tensor data starts at 256.
-    alignment = 64
+    # The descriptors straddle byte 192. The aligned tensor data starts at 256.
     header = struct.pack("<4sIQQ", GGUF_MAGIC, GGUF_VERSION, 2, 2)
-    header += struct.pack("<Q17sII", 17, b"general.alignment", 4, alignment)
+    header += struct.pack("<Q17sII", 17, b"general.alignment", 4, 64)
     header += struct.pack("<Q20sIQ8s", 20, b"general.architecture", 8, 8, b"qwen4moe")
     name = TENSOR_NAME.encode()
     header += struct.pack("<Q", len(name)) + name
-    header += struct.pack("<IQQIQ", 2, HEAD_DIM, 1, GGML_TYPE["BF16"], 0)
-    header += struct.pack("<Q5sIQIQ", 5, b"extra", 1, 32, GGML_TYPE["BF16"], 256)
-    with open(os.path.join(d, "two_tensors.gguf"), "wb") as f:
-        f.write(header.ljust(256, b"\x00"))
-        f.write(struct.pack("<128H", *(0x3F80 + i for i in range(128))))
-        f.write(struct.pack("<32H", *([0x4000] * 32)))
+    ple = struct.pack("<128H", *(0x3F80 + i for i in range(128)))
+    bf16 = struct.pack("<32H", *([0x4000] * 32))
+    q8 = bytes(32 * 34)  # 32 rows, one Q8_0 block per row
+    for fixture, ple_off, extra_off, extra_type, extra_dims, extra in (
+        ("two_tensors", 0, 256, GGML_TYPE["BF16"], (32,), bf16),
+        ("two_adjacent_reversed", 1088, 0, GGML_TYPE["Q8_0"], (32, 32), q8),
+        ("two_overlap_start", 0, 64, GGML_TYPE["BF16"], (32,), bf16),
+        ("two_overlap_from_before", 1024, 0, GGML_TYPE["Q8_0"], (32, 32), q8),
+        ("two_unknown_extent", 1088, 0, 99, (32, 32), q8),
+        ("two_bad_block_width", 1088, 0, GGML_TYPE["Q8_0"], (31, 32), q8),
+        ("two_overflow_extent", 1088, 0, GGML_TYPE["Q8_0"], (32, 1 << 63), q8),
+    ):
+        desc = header + struct.pack("<IQQIQ", 2, HEAD_DIM, 1, GGML_TYPE["BF16"], ple_off)
+        desc += struct.pack("<Q5sI", 5, b"extra", len(extra_dims))
+        desc += struct.pack("<" + "Q" * len(extra_dims), *extra_dims)
+        desc += struct.pack("<IQ", extra_type, extra_off)
+        data = bytearray(max(ple_off + len(ple), extra_off + len(extra)))
+        data[extra_off:extra_off + len(extra)] = extra
+        data[ple_off:ple_off + len(ple)] = ple
+        with open(os.path.join(d, fixture + ".gguf"), "wb") as f:
+            f.write(desc.ljust(256, b"\x00"))
+            f.write(data)
 
     n_rows = 4096
     mult = [1000003, 999983, 7607]
