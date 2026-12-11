@@ -2379,6 +2379,16 @@ struct Qwen4IQEngine {
                         return n_btiles;
                     };
 
+                    // Queue HOT tile metadata before the large cold H2D: copy-engine work is ordered, so
+                    // metadata queued behind a cold batch delays the HOT kernels by the whole batch DMA.
+                    // Submitting it first lets HOT compute overlap the cold staging instead.
+                    if (n_hot_tiles > 0) {
+                        hot_exp[3 * PF_TILE_CAP] = n_hot_tiles;
+                        CUDA_CHECK(cudaMemcpyAsync(d_tile_exp,   hot_exp,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(d_tile_start, hot_start, n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(d_tile_cnt,   hot_cnt,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(d_n_tiles,    &hot_exp[3 * PF_TILE_CAP], sizeof(int), cudaMemcpyHostToDevice, stream));
+                    }
                     // 1. Kick off Batch 0 DMA on stream_copy FIRST so it overlaps 100% behind HOT VRAM MoE!
                     int n_batches = (n_cold_act + PF_STAGE_CAP - 1) / PF_STAGE_CAP;
                     int next_ntiles = 0;
@@ -2388,11 +2398,6 @@ struct Qwen4IQEngine {
 
                     // 2. Upload HOT tiles and launch HOT VRAM MoE on stream (overlapped with Batch 0 DMA!)
                     if (n_hot_tiles > 0) {
-                        hot_exp[3 * PF_TILE_CAP] = n_hot_tiles;
-                        CUDA_CHECK(cudaMemcpyAsync(d_tile_exp,   hot_exp,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(d_tile_start, hot_start, n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(d_tile_cnt,   hot_cnt,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(d_n_tiles,    &hot_exp[3 * PF_TILE_CAP], sizeof(int), cudaMemcpyHostToDevice, stream));
                         int hot_grid = std::max(1, n_hot_tiles);
                         if (use_stile_gu) {
                             #define CALL_MOE_GU_HOT(GT) k_moe_gu_silu_s8tc_pf_stile<GT><<<dim3(hot_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off)
