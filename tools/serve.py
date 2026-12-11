@@ -20,12 +20,14 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -1170,11 +1172,11 @@ def make_handler(ctx: ServerContext):
             if origin and not self._is_allowed_origin(origin):
                 self._send_json(403, {"error": {"message": "Origin not allowed", "type": "forbidden_error"}})
                 return False
-            if not ctx.api_key or self._is_loopback():
+            if self._is_loopback():
                 return True
             auth = self.headers.get("Authorization", "")
             xkey = self.headers.get("x-api-key", "")
-            if auth == f"Bearer {ctx.api_key}" or xkey == ctx.api_key:
+            if ctx.api_key.strip() and (auth == f"Bearer {ctx.api_key}" or xkey == ctx.api_key):
                 return True
             self._send_json(401, {"error": {"message": "Unauthorized — include Authorization: Bearer <token>", "type": "authentication_error"}})
             return False
@@ -2435,7 +2437,7 @@ def main() -> None:
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
     ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
     ap.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="Served OpenAI model ID")
-    ap.add_argument("--api-key", default=os.environ.get("QWEN4_API_KEY", ""), help="Optional Bearer token enforced on non-loopback requests")
+    ap.add_argument("--api-key", default=os.environ.get("QWEN4_API_KEY", ""), help="API key required for non-loopback binds (or set QWEN4_API_KEY)")
     ap.add_argument("--auto-port", action="store_true", help="Auto-pick next free port if --port is occupied")
     ap.add_argument("--open", action="store_true", help="Open local browser chat UI automatically")
     ap.add_argument("--allow-sampling", action="store_true", help="Enable exact Qwen4 top-k/top-p/temp lossless speculative sampling (GEN_S; auto-enabled when binary supports it)")
@@ -2445,6 +2447,17 @@ def main() -> None:
     ap.add_argument("--default-top-k", type=int, default=20, help="Default top_k when omitted by client (Qwen4 official: 20)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
+
+    bind_host = args.host
+    if not args.api_key.strip():
+        # Pin the checked IPv4 address so bind cannot resolve the hostname again.
+        try:
+            address = ipaddress.IPv4Address(socket.gethostbyname(bind_host))
+        except (OSError, ValueError):
+            address = None
+        if address is None or not address.is_loopback:
+            ap.error(f"Binding to {args.host!r} requires an API key. Set --api-key or QWEN4_API_KEY.")
+        bind_host = str(address)
 
     # Resolve shared models_dir seamlessly (never misses ~/.qwen4_fast/models or ./models)
     if args.models_dir:
@@ -2513,7 +2526,7 @@ def main() -> None:
     max_tries = 16 if args.auto_port else 1
     for attempt in range(max_tries):
         try:
-            httpd = _ReuseHTTPServer((args.host, bind_port), BaseHTTPRequestHandler)
+            httpd = _ReuseHTTPServer((bind_host, bind_port), BaseHTTPRequestHandler)
             break
         except OSError as e:
             if attempt + 1 < max_tries:
