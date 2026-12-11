@@ -2,7 +2,7 @@
 // resolution (exact mirror of k_ple_lookup_iq's GPU hash), CPU dequant, and Linux O_DIRECT
 // reader with bounded staging. Pure C++ (no CUDA), shared by qwen4_fast_iq and CPU tests.
 //
-// The PLE table is a single-tensor GGUF: per_layer_token_embd.weight [128, rows]
+// The PLE table is the first GGUF tensor: per_layer_token_embd.weight [128, rows]
 // (ne0 = 128 fast axis => one row per n-gram head entry, row_bytes = 4 blocks):
 //   IQ4_NL: 4 x 18 B = 72 B/row, Q8_0: 4 x 34 B = 136 B/row, BF16: 128 x 2 B = 256 B/row.
 #pragma once
@@ -65,19 +65,13 @@ struct PleGgufInfo {
 
 static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool validate) {
     out = PleGgufInfo{};
-#if defined(__linux__)
-    struct ::stat st{};
-    if (::stat(path.c_str(), &st) != 0) { out.err = "cannot stat " + path; return false; }
-    out.file_size = (uint64_t)st.st_size;
-#else
-    FILE* fs = fopen(path.c_str(), "rb");
-    if (!fs) { out.err = "cannot stat " + path; return false; }
-    if (fseeko(fs, 0, SEEK_END) == 0) out.file_size = (uint64_t)ftello(fs);
-    fclose(fs);
-#endif
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) { out.err = "cannot open " + path; return false; }
     auto fail = [&](const std::string& m) { out.err = m; fclose(f); return false; };
+    if (fseeko(f, 0, SEEK_END) != 0) return fail("cannot seek GGUF: " + path);
+    const auto size = ftello(f);
+    if (size < 0 || fseeko(f, 0, SEEK_SET) != 0) return fail("cannot size GGUF: " + path);
+    out.file_size = (uint64_t)size;
 
     char magic[4];
     if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0) return fail("not a GGUF: " + path);
@@ -88,18 +82,26 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
         if (l > (1u << 20)) { out.err = "GGUF string too long"; return false; }
         s.resize((size_t)l);
         if (l && fread(&s[0], 1, (size_t)l, f) != l) { out.err = "truncated GGUF header"; return false; }
-        return true;
+        return out.err.empty();
     };
-    std::function<void(uint32_t)> skip_val = [&](uint32_t vt) {
-        if (vt == 0 || vt == 1 || vt == 7) fseeko(f, 1, SEEK_CUR);
-        else if (vt == 2 || vt == 3)       fseeko(f, 2, SEEK_CUR);
-        else if (vt == 4 || vt == 5 || vt == 6) fseeko(f, 4, SEEK_CUR);
-        else if (vt == 10 || vt == 11 || vt == 12) fseeko(f, 8, SEEK_CUR);
-        else if (vt == 8) { uint64_t l = rd_u64(); fseeko(f, (int64_t)l, SEEK_CUR); }
-        else if (vt == 9) {
-            uint32_t et = rd_u32(); uint64_t n = rd_u64();
-            for (uint64_t i = 0; i < n; ++i) skip_val(et);
+    auto skip_bytes = [&](uint64_t n) {
+        const auto pos = ftello(f);
+        return out.err.empty() && pos >= 0 && (uint64_t)pos <= out.file_size &&
+               n <= out.file_size - (uint64_t)pos && fseeko(f, (int64_t)n, SEEK_CUR) == 0;
+    };
+    std::function<bool(uint32_t)> skip_val = [&](uint32_t vt) {
+        if (vt == 0 || vt == 1 || vt == 7) return skip_bytes(1);
+        if (vt == 2 || vt == 3) return skip_bytes(2);
+        if (vt == 4 || vt == 5 || vt == 6) return skip_bytes(4);
+        if (vt == 10 || vt == 11 || vt == 12) return skip_bytes(8);
+        if (vt == 8) return skip_bytes(rd_u64());
+        if (vt != 9) return false;
+        uint32_t et = rd_u32();
+        uint64_t n = rd_u64();
+        for (uint64_t i = 0; i < n; ++i) {
+            if (!skip_val(et)) return false;
         }
+        return out.err.empty();
     };
 
     uint32_t ver = rd_u32();
@@ -108,30 +110,46 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
     uint64_t align = 32;
     for (uint64_t i = 0; i < nkv; ++i) {
         std::string k;
-        if (!rd_str(k)) return false;
+        if (!rd_str(k)) return fail(out.err);
         uint32_t vt = rd_u32();
-        if (k == "general.alignment" && vt == 4) align = rd_u32();
-        else skip_val(vt);
+        if (k == "general.alignment") {
+            if (vt != 4) return fail("invalid GGUF general.alignment type: " + path);
+            align = rd_u32();
+        } else if (!skip_val(vt)) {
+            return fail("invalid or truncated GGUF metadata: " + path);
+        }
     }
-    if (out.file_size < (uint64_t)ftello(f)) return fail("truncated GGUF header: " + path);
+    if (align == 0 || align % 8 != 0) return fail("invalid GGUF general.alignment: " + path);
+    if (nt == 0) return fail("no tensors in GGUF: " + path);
+
+    uint64_t tensor_off = 0;
     for (uint64_t i = 0; i < nt; ++i) {
         std::string name;
-        if (!rd_str(name)) return false;
+        if (!rd_str(name)) return fail(out.err);
         uint32_t nd = rd_u32();
-        if (nd > 4) return fail("unsupported GGUF tensor rank in " + path);
+        if (nd > 4 || (i == 0 && validate && nd != 2))
+            return fail("unsupported GGUF tensor rank in " + path);
         uint64_t ne[4] = {1, 1, 1, 1};
         for (uint32_t d = 0; d < nd; ++d) ne[d] = rd_u64();
         uint32_t tt = rd_u32();
         uint64_t toff = rd_u64();
+        if (!out.err.empty()) return fail(out.err);
         if (i == 0) {
             out.tensor_name = name;
             out.ggml_type = tt;
             out.ne0 = ne[0];
-            out.ne1 = (nd >= 2) ? ne[1] : 1;
-            uint64_t cur = (uint64_t)ftello(f);
-            out.data_off = ((cur + align - 1) & ~(align - 1)) + toff;
+            out.ne1 = ne[1];
+            tensor_off = toff;
         }
     }
+    const auto pos = ftello(f);
+    if (pos < 0 || (uint64_t)pos > out.file_size) return fail("truncated GGUF descriptors: " + path);
+    const uint64_t cur = (uint64_t)pos;
+    const uint64_t padding = (align - cur % align) % align;
+    if (padding > out.file_size - cur || tensor_off % align != 0 ||
+        tensor_off > out.file_size - cur - padding)
+        return fail("invalid GGUF tensor data offset: " + path);
+    out.data_off = cur + padding + tensor_off;
     fclose(f);
 
     if (!validate) return true;
@@ -146,14 +164,11 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
     if (out.ggml_type != GGML_TYPE_IQ4_NL && out.ggml_type != GGML_TYPE_Q8_0 && out.ggml_type != GGML_TYPE_BF16)
         return verr("PLE GGUF tensor type " + std::to_string(out.ggml_type) +
                     " unsupported (supported: IQ4_NL, Q8_0, BF16): " + path);
-    uint32_t fmt = ple_fmt_of_type(out.ggml_type);
     out.rows = out.ne1;
     out.row_bytes = (uint32_t)((out.ne0 / ggml_blck_size(out.ggml_type)) * ggml_type_size(out.ggml_type));
+    if (out.rows == 0 || out.rows > (out.file_size - out.data_off) / out.row_bytes)
+        return verr("invalid PLE GGUF row count or truncated table: " + path);
     out.table_bytes = out.rows * out.row_bytes;
-    if (out.data_off + out.table_bytes > out.file_size)
-        return verr("PLE GGUF truncated (needs " + std::to_string(out.data_off + out.table_bytes) +
-                    " bytes, file has " + std::to_string(out.file_size) + "): " + path);
-    (void)fmt;
     return true;
 }
 

@@ -4,8 +4,8 @@
 # Python reference tools/ple_row_golden.py.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-FIXDIR=tests/ple_fixtures
+FIXDIR=$(mktemp -d "${TMPDIR:-/mnt/ssassd/build-cache/tmp/opencode}/ple-row-check.XXXXXX")
+trap 'rm -f "$FIXDIR"/*.gguf "$FIXDIR"/golden_*.txt "$FIXDIR"/ple_row_check; rmdir "$FIXDIR"' EXIT
 python3 tools/ple_row_golden.py --write-fixtures "$FIXDIR"
-mkdir -p /mnt/ssassd/build-cache/tmp/opencode
-g++ -std=c++17 -O2 -I. tests/ple_row_check.cpp -o /mnt/ssassd/build-cache/tmp/opencode/ple_row_check -pthread
-/mnt/ssassd/build-cache/tmp/opencode/ple_row_check "$FIXDIR"
+g++ -std=c++17 -O2 -I. tests/ple_row_check.cpp -o "$FIXDIR/ple_row_check" -pthread
+"$FIXDIR/ple_row_check" "$FIXDIR"

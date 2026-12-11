@@ -2,9 +2,9 @@
 """Independent Python golden reference for the Qwen4 PLE n-gram GGUF table.
 
 Two modes:
-  --write-fixtures DIR   write self-contained synthetic single-tensor PLE GGUFs
-                         (IQ4_NL / Q8_0 / BF16) + golden expectation files for
-                         tests/ple_row_check.cpp
+  --write-fixtures DIR   write synthetic PLE GGUFs (IQ4_NL / Q8_0 / BF16),
+                         a two-tensor offset fixture, and golden expectations
+                         for tests/ple_row_check.cpp
   --gguf FILE [--seq t0,t1,..] [--json]
                          parse a real PLE GGUF, resolve rows + dequantize sample
                          rows for the given token sequence (independent check of
@@ -171,8 +171,9 @@ def parse_gguf(path):
             toff, = struct.unpack("<Q", f.read(8))
             if i == 0:
                 out = dict(tensor_name=name, ggml_type=t, ne0=ne[0], ne1=ne[1] if nd >= 2 else 1)
+                first_off = toff
         cur = f.tell()
-    out["data_off"] = ((cur + align - 1) & ~(align - 1)) + toff
+    out["data_off"] = cur + (-cur % align) + first_off
     out["file_size"] = size
     return out
 
@@ -209,6 +210,20 @@ def dequant_row(fmt_name, row):
 # ----------------------------------------------------------------------------
 def write_fixtures(d):
     os.makedirs(d, exist_ok=True)
+    # The first descriptor ends at byte 124 (rounded up to 128). The
+    # auxiliary descriptor ends at 161, so tensor data starts at 192.
+    alignment = 64
+    header = struct.pack("<4sIQQ", GGUF_MAGIC, GGUF_VERSION, 2, 1)
+    header += struct.pack("<Q17sII", 17, b"general.alignment", 4, alignment)
+    name = TENSOR_NAME.encode()
+    header += struct.pack("<Q", len(name)) + name
+    header += struct.pack("<IQQIQ", 2, HEAD_DIM, 1, GGML_TYPE["BF16"], 0)
+    header += struct.pack("<Q5sIQIQ", 5, b"extra", 1, 32, GGML_TYPE["BF16"], 256)
+    with open(os.path.join(d, "two_tensors.gguf"), "wb") as f:
+        f.write(header.ljust(192, b"\x00"))
+        f.write(struct.pack("<128H", *(0x3F80 + i for i in range(128))))
+        f.write(struct.pack("<32H", *([0x4000] * 32)))
+
     n_rows = 4096
     mult = [1000003, 999983, 7607]
     vsz = [256] * NUM_HEADS

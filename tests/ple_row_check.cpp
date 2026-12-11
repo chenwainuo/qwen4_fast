@@ -115,26 +115,33 @@ int main(int argc, char** argv) {
             if (fread(&src[0], 1, sz, f) != sz) { fprintf(stderr, "fixture read failed\n"); return 2; }
             fclose(f);
         }
-        size_t name_pos = src.find("per_layer_token_embd.weight");
-        check(name_pos != std::string::npos, "find tensor name bytes");
+        const size_t name_pos = src.find("per_layer_token_embd.weight");
+        const size_t align_pos = src.find("general.alignment");
+        if (name_pos == std::string::npos || align_pos == std::string::npos) return 2;
+        const size_t ne0_pos = name_pos + strlen("per_layer_token_embd.weight") + sizeof(uint32_t);
+        const size_t type_pos = ne0_pos + 2 * sizeof(uint64_t);
+        const size_t offset_pos = type_pos + sizeof(uint32_t);
+        const size_t align_value_pos = align_pos + strlen("general.alignment") + sizeof(uint32_t);
 
         struct Mut { const char* name; int kind; };
         const Mut muts[] = {
             {"bad_magic.gguf", 0}, {"bad_name.gguf", 1}, {"bad_type.gguf", 2},
-            {"bad_ne0.gguf", 3},   {"trunc.gguf", 4},
+            {"bad_ne0.gguf", 3}, {"trunc.gguf", 4}, {"bad_alignment.gguf", 5},
+            {"unaligned_offset.gguf", 6}, {"overflow_offset.gguf", 7}, {"overflow_rows.gguf", 8},
         };
         for (const auto& m : muts) {
             std::string mut = src;
             if (m.kind == 0) mut[0] = 'X';
             else if (m.kind == 1) mut[name_pos] = 'X';
-            else if (m.kind == 2) {  // ggml type u32: name + len(8) + n_dims(4) + ne[2]*8
-                size_t p = name_pos + 27 + 8 + 4 + 16;
-                uint32_t t = 99;
-                memcpy(&mut[p], &t, 4);
-            } else if (m.kind == 3) {  // ne0 first byte
-                mut[name_pos + 27 + 8 + 4] = 127;
-            } else {
-                mut.resize(mut.size() - 128);  // truncated table data
+            else if (m.kind == 2) mut[type_pos] = 99;
+            else if (m.kind == 3) mut[ne0_pos] = 127;
+            else if (m.kind == 4) mut.resize(mut.size() - 128);
+            else if (m.kind == 5) mut[align_value_pos] = 0;
+            else if (m.kind == 6) mut[offset_pos] = 1;
+            else {
+                // Values that could wrap either data_start + offset or rows * row_bytes.
+                uint64_t value = m.kind == 7 ? UINT64_MAX - 31 : uint64_t{1} << 61;
+                memcpy(&mut[m.kind == 7 ? offset_pos : ne0_pos + sizeof(uint64_t)], &value, sizeof(value));
             }
             std::string p2 = fx(dir, m.name);
             FILE* f = fopen(p2.c_str(), "wb");
@@ -144,6 +151,21 @@ int main(int argc, char** argv) {
             check(!ple_parse_gguf(p2, bad, true) && !bad.err.empty(), std::string("reject malformed: ") + m.name);
             remove(p2.c_str());
         }
+    }
+
+    {
+        const auto path = fx(dir, "two_tensors.gguf");
+        PleGgufInfo info;
+        check(ple_parse_gguf(path, info, true), "parse two-tensor GGUF");
+        check(info.data_off == 192 && info.rows == 1 && info.row_bytes == 256,
+              "two-tensor GGUF absolute offset and row shape (offset " + std::to_string(info.data_off) + ")");
+        uint16_t row[PLE_HEAD_DIM]{};
+        FILE* f = fopen(path.c_str(), "rb");
+        bool read_ok = f && fseeko(f, (int64_t)info.data_off, SEEK_SET) == 0 &&
+                       fread(row, sizeof(row[0]), PLE_HEAD_DIM, f) == PLE_HEAD_DIM;
+        if (f) fclose(f);
+        for (int i = 0; i < PLE_HEAD_DIM; ++i) read_ok &= row[i] == 0x3F80 + i;
+        check(read_ok, "two-tensor GGUF first tensor row bytes");
     }
 
     // ---- 2/3/4. golden parity + O_DIRECT per format ------------------------
