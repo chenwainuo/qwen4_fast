@@ -1,0 +1,10 @@
+GPU: NVIDIA GeForce RTX 3080 Ti (sm_86, 80 SMs, 11.65 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.68 GiB s8tc_packed + compact DF2-Q4 LM) in 1.68s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 5.19s
+Experts resident: 5555/10240 (54.2% VRAM = 6.09 GiB, Hybrid-CPU+DMA RAM = 11.28 GiB, profile=yes, AVX2+AdaptCache) loaded in 9.73s
+Wave 9 Hybrid Offload ON: 10 CPU threads (AVX2+FMA exact-INT8) + 5555-slot Adaptive VRAM Cache + 2x32 DMA Prefill Staging
+Ready! max_seq=131072 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 11.48 / 11.65 GiB (0.17 GiB free)
+CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=8192, commit[1..8], DFlash2+Verify mega, df_vocab=98304, Lattice-DDTree ON)!
+peak_rss_kb=2392

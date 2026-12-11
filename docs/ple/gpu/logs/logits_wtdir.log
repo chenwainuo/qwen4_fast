@@ -1,0 +1,13 @@
+GPU: NVIDIA GeForce RTX 3080 Ti (sm_86, 80 SMs, 11.65 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.68 GiB s8tc_packed + compact DF2-Q4 LM) in 1.81s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+PLE IQ4_NL table (10.73 GiB on disk) via direct I/O (fd 41, alg 4096 B): staging 4.5 MiB/batch, page cache bypassed, table NOT resident in RAM (0.00s)
+Experts resident: 6167/10240 (60.2% VRAM = 6.75 GiB, Hybrid-CPU+DMA RAM = 11.28 GiB, profile=yes, AVX2+AdaptCache) loaded in 9.16s
+Wave 9 Hybrid Offload ON: 10 CPU threads (AVX2+FMA exact-INT8) + 6167-slot Adaptive VRAM Cache + 2x32 DMA Prefill Staging
+Ready! max_seq=131072 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 11.48 / 11.65 GiB (0.17 GiB free)
+CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=4096, commit[1..8], DFlash2+Verify mega, df_vocab=98304, Lattice-DDTree ON)!
+[KLD] prompt 1/2 (9 tokens)
+[KLD] prompt 2/2 (24 tokens)
+[KLD] Dumped 33 x 248320 FP16 logits to /mnt/ssassd/build-cache/tmp/opencode/ple-gpu/logits_wtdir.f16 in 0.22s
+peak_rss_kb=14234320

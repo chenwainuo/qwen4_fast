@@ -149,6 +149,11 @@ static constexpr int64_t PLE_EOS_ID  = 248044;
 static constexpr int64_t PLE_IMG_ID  = 248056;
 static constexpr int64_t PLE_N_ROWS  = 160003584LL;
 
+// PLE table storage formats (also used by ple_table_iq.hpp / k_ple_lookup_iq)
+static constexpr uint32_t PLE_FMT_IQ4_NL = 0;
+static constexpr uint32_t PLE_FMT_Q8_0   = 1;
+static constexpr uint32_t PLE_FMT_BF16   = 2;
+
 // DFlash2 drafter (5 layers; taps = attn_hyper_connection mixed_out of layers 20,24,28,32,36!)
 static constexpr int DF_NUM_LAYERS     = 5;
 static constexpr int DF_NUM_TAPS       = 5;

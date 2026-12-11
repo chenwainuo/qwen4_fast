@@ -1,0 +1,11 @@
+# Gate C: cuobjdump --dump-resource-usage (sm_86 worktree build, 2026-12-10T22:58:31Z)
+# Changed kernel:
+ Function _ZN4q4iq15k_ple_lookup_iqEPKhjjPKlS3_S3_S3_S3_P13__nv_bfloat16PKNS_10TreeSpecIQE:
+  REG:26 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:424 TEXTURE:0 SURFACE:0 SAMPLER:0
+
+# STACK>0 kernels in worktree build (pre-existing, not touched by this work):
+ Function _ZN4q4iq19k_moe_gu_silu_q8_pfILi12EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+
+# Same kernel in production binary (unchanged baseline):
+ Function _ZN4q4iq19k_moe_gu_silu_q8_pfILi12EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+  REG:64 STACK:8 SHARED:19456 LOCAL:0 CONSTANT[0]:424 TEXTURE:0 SURFACE:0 SAMPLER:0

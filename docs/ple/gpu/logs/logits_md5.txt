@@ -1,0 +1,2 @@
+338da52b4deca43f3ca757490e69080a  logits_wtram.f16
+338da52b4deca43f3ca757490e69080a  logits_wtdir.f16
