@@ -317,8 +317,17 @@ struct PleDirect {
 #if defined(__linux__) && defined(STATX_DIOALIGN) && defined(AT_EMPTY_PATH)
         struct statx stx{};
         if (::statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
-            (stx.stx_mask & STATX_DIOALIGN) && stx.stx_dio_mem_align && stx.stx_dio_offset_align) {
+            (stx.stx_mask & STATX_DIOALIGN)) {
             const uint32_t mem = stx.stx_dio_mem_align, off = stx.stx_dio_offset_align;
+            if (mem == 0 && off == 0) {
+                err = "statx reports that the file does not support direct I/O: " + p;
+                return false;
+            }
+            if (mem == 0 || off == 0) {
+                err = "statx reports inconsistent direct-I/O alignment (memory=" + std::to_string(mem) +
+                      ", offset=" + std::to_string(off) + "): " + p;
+                return false;
+            }
             alg = std::max({alg, mem, off});
             // Every block's address and file offset advance by the same stride.
             if (alg > 65536 || (alg & (alg - 1)) || alg % sizeof(void*) || alg % mem || alg % off) {
