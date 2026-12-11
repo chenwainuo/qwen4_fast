@@ -28,6 +28,8 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <future>
+#include <charconv>
 #ifdef _WIN32
 #define fseeko _fseeki64
 #define ftello _ftelli64
@@ -322,6 +324,9 @@ struct Qwen4IQEngine {
     std::vector<int64_t> ple_row_scratch;
     cudaEvent_t ple_stage_ev = nullptr;
     int64_t     h_ple_prev_cpu[2] = {PLE_EOS_ID, PLE_EOS_ID};  // replica of d_ple_prev for staging
+    // Optional lookahead writes pageable memory while CUDA reads mapped staging.
+    bool ple_prefetch = false;
+    std::vector<uint8_t> ple_prefetch_stage;
 
     // Global tensors
     GMat w_lm_head, w_out_hc_down, w_out_hc_up;
@@ -728,7 +733,7 @@ struct Qwen4IQEngine {
         int vram_reserve_mb,
         int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
         float cvec_scale,
-        const std::string& ple_io = "ram"  // "ram" (default) | "direct" (Linux O_DIRECT)
+        const std::string& ple_io, size_t ple_cache_rows, bool prefetch_ple
     ) {
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
@@ -1117,10 +1122,19 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaHostGetDevicePointer(&d_ple_stage, h_ple_stage, 0));
                 ple_row_scratch.resize(ple_stage_rows);
                 CUDA_CHECK(cudaEventCreateWithFlags(&ple_stage_ev, cudaEventDisableTiming));
+                if (ple_cache_rows && !ple_direct.set_row_cache(ple_cache_rows, derr)) {
+                    fprintf(stderr, "ERROR: %s\n", derr.c_str());
+                    std::exit(1);
+                }
+                ple_prefetch = prefetch_ple;
                 printf("PLE %s table (%.2f GiB on disk) via direct I/O (fd %d, alg %u B): "
                        "staging %.1f MiB/batch, page cache bypassed, table NOT resident in RAM (%.2fs)\n",
                        ple_fmt_name(ple_fmt), pinfo.table_bytes / 1073741824.0, ple_direct.fd,
                        ple_direct.alg, ple_stage_rows * ple_row_bytes / 1048576.0, now_sec() - tp);
+                if (ple_cache_rows || ple_prefetch)
+                    printf("PLE direct experimental: row cache %zu rows (%.2f MiB data), prefetch %s\n",
+                           ple_cache_rows, ple_cache_rows * ple_row_bytes / 1048576.0,
+                           ple_prefetch ? "on" : "off");
 #else
                 fprintf(stderr, "ERROR: --ple-io direct is only supported on Linux builds (O_DIRECT)\n");
                 std::exit(1);
@@ -1982,7 +1996,6 @@ struct Qwen4IQEngine {
     void ple_stage_done() {
         if (ple_direct_mode) CUDA_CHECK(cudaEventRecord(ple_stage_ev, stream));
     }
-
     static void CUDART_CB ple_row_check_delay(void*) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
@@ -3005,13 +3018,38 @@ struct Qwen4IQEngine {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
         int df_win_start = std::max(0, N - DF_SLIDING_WIN);
+        std::future<std::string> next_ple;
         for (int p = 0; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-            ple_stage_batch(ids.data() + p, B, nullptr);
+            if (next_ple.valid()) {
+                const std::string err = next_ple.get();
+                if (!err.empty()) {
+                    fprintf(stderr, "ERROR: PLE lookahead failed: %s\n", err.c_str());
+                    std::exit(1);
+                }
+                CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
+                memcpy(h_ple_stage, ple_prefetch_stage.data(), (size_t)B * PLE_NUM_HEADS * ple_row_bytes);
+            } else {
+                ple_stage_batch(ids.data() + p, B, nullptr);
+            }
+            // Launch the next chunk rows (overlapping with this chunk forward).
+            const int nb = std::min(pf_chunk, N - (p + B));
+            if (ple_prefetch && nb > 64) {
+                ple_prefetch_stage.resize((size_t)nb * PLE_NUM_HEADS * ple_row_bytes);
+                std::array<int64_t, 2> prev{ids[p + B - 2], ids[p + B - 1]};
+                next_ple = std::async(std::launch::async, [this, toks = ids.data() + p + B, nb, prev] {
+                    ple_resolve_rows(toks, nb, prev.data(), nullptr, h_ple_mult.data(), h_ple_offs.data(),
+                                     h_ple_vsz.data(), ple_row_scratch.data());
+                    std::string err;
+                    if (!ple_direct.read_rows(ple_row_scratch.data(), (size_t)nb * PLE_NUM_HEADS,
+                                               ple_prefetch_stage.data(), err)) err = err.empty() ? std::string("read_rows failed") : err;
+                    return err;
+                });
+            }
             forward_target_body(B, false, sparse, nullptr, p, is_last);
             ple_stage_done();
             // Mirror k_ple_prev_commit_iq (non-verify: commits the chunk's last two tokens)
@@ -3663,6 +3701,8 @@ int main(int argc, char** argv) {
     std::string dump_logits  = "";
     std::string ple_io       = "ram";
     bool ple_row_check_flag  = false;
+    size_t ple_cache_rows_cli = 0;
+    bool ple_prefetch_cli    = false;
     std::string mode         = "both";
     std::string ids_str      = "151644,872,198,9707,151645,198,151644,77091,198";
     std::string ids_list_str = "";
@@ -3686,6 +3726,16 @@ int main(int argc, char** argv) {
         if      (a == "--model")           model_path   = next();
         else if (a == "--ple-gguf")        ple_path     = next();
         else if (a == "--ple-io")          ple_io       = next();
+        else if (a == "--ple-direct-cache") {
+            const std::string value = next();
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, ple_cache_rows_cli);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || ple_cache_rows_cli > PLE_DIRECT_CACHE_MAX) {
+                fprintf(stderr, "ERROR: --ple-direct-cache expects an integer from 0 to %zu\n", PLE_DIRECT_CACHE_MAX);
+                return 1;
+            }
+        }
+        else if (a == "--ple-prefetch")    ple_prefetch_cli = true;
         else if (a == "--ple-row-check")   ple_row_check_flag = true;
         else if (a == "--dflash")          dflash_path  = next();
         else if (a == "--df-vocab")        df_vocab     = std::stoi(next());
@@ -3730,6 +3780,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (ple_io != "direct" && (ple_cache_rows_cli || ple_prefetch_cli)) {
+        fprintf(stderr, "ERROR: PLE cache and lookahead require --ple-io direct\n");
+        return 1;
+    }
     Qwen4IQEngine eng;
     eng.df_vocab_limit = df_vocab;
     eng.use_tree = use_tree && (tree_temp > 0.0f);
@@ -3745,7 +3799,7 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
-    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io);
+    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows_cli, ple_prefetch_cli);
     if (ple_row_check_flag) {
         return eng.ple_row_check_gpu() ? 0 : 1;
     }

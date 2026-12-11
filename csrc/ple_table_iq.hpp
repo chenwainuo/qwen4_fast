@@ -18,6 +18,7 @@
 #include <thread>
 #include <algorithm>
 #include <functional>
+#include <unordered_map>
 
 #include "model_format_iq.hpp"
 
@@ -297,6 +298,8 @@ static void ple_dequant_row_cpu(uint32_t fmt, const uint8_t* row, float* out128)
     }
 }
 
+static constexpr size_t PLE_DIRECT_CACHE_MAX = 262144;
+
 // ============================================================================
 // Linux O_DIRECT reader: one fd, persistent pread worker pool, bounded staging
 // ============================================================================
@@ -316,6 +319,13 @@ struct PleDirect {
     // bounded read arena (n_blocks * alg) + staging happens in caller-owned pinned buffer
     uint8_t* arena = nullptr;
     size_t   arena_blocks = 0;
+
+    // A FIFO of complete rows. The reader is used by one caller at a time.
+    size_t cache_next = 0;
+    std::unordered_map<uint32_t, uint32_t> cache_map;
+    std::vector<uint32_t> cache_keys;
+    std::vector<uint8_t> cache_data;
+    uint64_t stat_row_hits = 0, stat_blocks_read = 0;
 
     std::vector<std::thread> workers;
     std::mutex mu;
@@ -447,60 +457,100 @@ struct PleDirect {
         }
     }
 
+    bool set_row_cache(size_t cap_rows, std::string& err) {
+        if (cap_rows > PLE_DIRECT_CACHE_MAX || (cap_rows && (fd < 0 || rows_total > UINT32_MAX))) {
+            err = "unsupported PLE row cache capacity or table";
+            return false;
+        }
+        cache_map.clear();
+        cache_next = 0;
+        try {
+            cache_keys.assign(cap_rows, UINT32_MAX);
+            cache_data.resize(cap_rows * row_bytes);
+            cache_map.reserve(cap_rows);
+        } catch (const std::bad_alloc&) {
+            cache_keys.clear();
+            cache_data.clear();
+            cache_map.clear();
+            err = "failed to allocate a " + std::to_string(cap_rows) + "-row PLE cache";
+            return false;
+        }
+        return true;
+    }
+
     // Reads `rows[n]` (validated table row indices) into dst[n * row_bytes] using O_DIRECT.
-    bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err) {
+    bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool use_cache = true) {
         if (n == 0) return true;
         io_failed = false;
         io_err.clear();
-        // 1. block list (rows may repeat; a row spans 1-2 aligned blocks since row_bytes <= alg)
+        // Freeze hits before collecting both blocks of each crossing miss.
+        const bool cached = use_cache && !cache_keys.empty();
+        std::vector<uint32_t> row_slots;
+        if (cached) row_slots.resize(n, UINT32_MAX);
         std::vector<uint32_t> blocks_v;
         blocks_v.reserve(n * 2);
         for (size_t i = 0; i < n; ++i) {
             int64_t r = rows[i];
             if (r < 0 || (uint64_t)r >= rows_total) { err = "row index out of range"; return false; }
+            if (cached) {
+                auto it = cache_map.find((uint32_t)r);
+                if (it != cache_map.end()) {
+                    row_slots[i] = it->second;
+                    ++stat_row_hits;
+                    continue;
+                }
+            }
             uint64_t off = tensor_off + (uint64_t)r * row_bytes;
             blocks_v.push_back((uint32_t)(off / alg));
             if (off % alg + row_bytes > alg) blocks_v.push_back((uint32_t)(off / alg + 1));
         }
         std::sort(blocks_v.begin(), blocks_v.end());
         blocks_v.erase(std::unique(blocks_v.begin(), blocks_v.end()), blocks_v.end());
-        if (blocks_v.empty()) { err = "no blocks"; return false; }
-        // 2. ensure arena
-        if (arena_blocks < blocks_v.size()) {
-            free(arena);
-            arena_blocks = blocks_v.size();
-            if (posix_memalign((void**)&arena, alg, arena_blocks * (size_t)alg) != 0) {
-                arena = nullptr; arena_blocks = 0;
-                err = "failed to allocate direct-I/O arena";
-                return false;
+        if (!blocks_v.empty()) {
+            // 2. ensure arena
+            if (arena_blocks < blocks_v.size()) {
+                free(arena);
+                arena_blocks = blocks_v.size();
+                if (posix_memalign((void**)&arena, alg, arena_blocks * (size_t)alg) != 0) {
+                    arena = nullptr; arena_blocks = 0;
+                    err = "failed to allocate direct-I/O arena";
+                    return false;
+                }
             }
+            // Keep the extra I/O workers asleep for small decode/verify batches.
+            const bool bulk = blocks_v.size() >= 256;
+            const size_t participants = bulk ? workers.size() : small_workers;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                next_idx.store(0);
+                done_cnt.store(0);
+                gen++;
+                bulk_batch = bulk;
+                blocks = &blocks_v;
+                cv_work.notify_all();
+                if (bulk) cv_bulk.notify_all();
+            }
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_done.wait(lk, [&] { return done_cnt.load() == participants; });
+            }
+            if (io_failed) { err = io_err; return false; }
+            stat_blocks_read += blocks_v.size();
         }
-        // Keep the extra I/O workers asleep for small decode/verify batches.
-        const bool bulk = blocks_v.size() >= 256;
-        const size_t participants = bulk ? workers.size() : small_workers;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            next_idx.store(0);
-            done_cnt.store(0);
-            gen++;
-            bulk_batch = bulk;
-            blocks = &blocks_v;
-            cv_work.notify_all();
-            if (bulk) cv_bulk.notify_all();
-        }
-        {
-            std::unique_lock<std::mutex> lk(mu);
-            cv_done.wait(lk, [&] { return done_cnt.load() == participants; });
-        }
-        if (io_failed) { err = io_err; return false; }
-        // 4. assemble rows into the caller's (pinned) staging buffer
+        // 3. assemble rows into the caller's (pinned) staging buffer; cache hits come
+        //    from the row cache, misses from the arena.
         for (size_t i = 0; i < n; ++i) {
-            uint64_t off = tensor_off + (uint64_t)rows[i] * row_bytes;
+            int64_t r = rows[i];
+            uint8_t* d = dst + i * row_bytes;
+            if (cached && row_slots[i] != UINT32_MAX) {
+                memcpy(d, cache_data.data() + (size_t)row_slots[i] * row_bytes, row_bytes);
+                continue;
+            }
+            uint64_t off = tensor_off + (uint64_t)r * row_bytes;
             uint64_t b0 = off / alg;
             size_t   in  = (size_t)(off % alg);
             size_t   slot = (size_t)(std::lower_bound(blocks_v.begin(), blocks_v.end(), (uint32_t)b0) - blocks_v.begin());
             const uint8_t* src = arena + slot * alg + in;
-            uint8_t* d = dst + i * row_bytes;
             if (in + row_bytes <= alg) {
                 memcpy(d, src, row_bytes);
             } else {
@@ -509,9 +559,26 @@ struct PleDirect {
                 memcpy(d + first, arena + (slot + 1) * alg, row_bytes - first);
             }
         }
+        // 4. insert this batch's misses only after every row was assembled, so cache
+        //    eviction can never overwrite a hit slot still pending in step 3.
+        if (cached) {
+            for (size_t i = 0; i < n; ++i) {
+                if (row_slots[i] != UINT32_MAX) continue;
+                uint32_t row = (uint32_t)rows[i];
+                if (cache_map.find(row) != cache_map.end()) continue;
+                uint32_t old = cache_keys[cache_next];
+                if (old != UINT32_MAX) cache_map.erase(old);
+                memcpy(cache_data.data() + cache_next * row_bytes, dst + i * row_bytes, row_bytes);
+                cache_keys[cache_next] = row;
+                cache_map.emplace(row, (uint32_t)cache_next);
+                cache_next = (cache_next + 1) % cache_keys.size();
+            }
+        }
         return true;
     }
+
 };
+
 
 #else  // !__linux__
 
@@ -520,8 +587,12 @@ struct PleDirect {
         err = "PLE direct I/O requires Linux (O_DIRECT)";
         return false;
     }
+    bool set_row_cache(size_t, std::string&) { return false; }
+    uint64_t stat_row_hits() const { return 0; }
+    uint64_t stat_blocks_read() const { return 0; }
+    size_t row_cache_rows() const { return 0; }
     void close() {}
-    bool read_rows(const int64_t*, size_t, uint8_t*, std::string& err) { err = "direct I/O unavailable"; return false; }
+    bool read_rows(const int64_t*, size_t, uint8_t*, std::string& err, bool = true) { err = "direct I/O unavailable"; return false; }
 };
 
 #endif  // __linux__

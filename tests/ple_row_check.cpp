@@ -241,9 +241,12 @@ int main(int argc, char** argv) {
         } else {
             std::vector<int64_t> probe{0, 1, 2, (int64_t)info.rows - 2, (int64_t)info.rows - 1};
             size_t crossings = 0;
+            int64_t crossing_row = -1;
             for (uint64_t off = pd.alg; off < info.data_off + info.table_bytes; off += pd.alg) {
                 if (off > info.data_off && (off - info.data_off) % info.row_bytes != 0) {
-                    probe.push_back((int64_t)((off - info.data_off) / info.row_bytes));
+                    const int64_t r = (int64_t)((off - info.data_off) / info.row_bytes);
+                    probe.push_back(r);
+                    if (crossing_row < 0) crossing_row = r;
                     ++crossings;
                 }
             }
@@ -255,6 +258,7 @@ int main(int argc, char** argv) {
             probe.erase(std::unique(probe.begin(), probe.end()), probe.end());
 
             std::vector<uint8_t> staged((size_t)probe.size() * info.row_bytes);
+            std::vector<uint8_t> direct_ref;
             if (!pd.read_rows(probe.data(), probe.size(), staged.data(), err)) {
                 check(false, std::string("direct read_rows: ") + err);
             } else {
@@ -268,6 +272,7 @@ int main(int argc, char** argv) {
                 fclose(bf);
                 const bool identical = staged == ref;
                 check(identical, std::string("direct-vs-buffered row bytes ") + fmts[fi]);
+                if (identical) direct_ref = staged;
                 if (g.fmt == PLE_FMT_BF16) {
                     // Alternate >256 distinct blocks with single-row reads on the same pool.
                     for (int pass = 0; pass < 12; ++pass) {
@@ -282,6 +287,51 @@ int main(int argc, char** argv) {
                                       fmts[fi], probe.size(), crossings, pd.alg);
             }
             pd.close();
+
+            // Bounded row cache: cold/warm byte identity, all-hit accounting, and
+            // eviction with a tiny capacity (crossing rows included in probe).
+            PleDirect cd;
+            if (cd.open(fx(dir, g.gguf), info, err)) {
+                check(!cd.set_row_cache(PLE_DIRECT_CACHE_MAX + 1, err),
+                      std::string("reject excessive row cache ") + fmts[fi]);
+                check(cd.set_row_cache(probe.size(), err), std::string("row cache alloc ") + fmts[fi]);
+                std::vector<uint8_t> got((size_t)probe.size() * info.row_bytes);
+                const bool cold = cd.read_rows(probe.data(), probe.size(), got.data(), err);
+                check(cold && got == direct_ref, std::string("cache cold read ") + fmts[fi]);
+                const uint64_t blocks1 = cd.stat_blocks_read, hits1 = cd.stat_row_hits;
+                std::fill(got.begin(), got.end(), 0);
+                const bool warm = cd.read_rows(probe.data(), probe.size(), got.data(), err);
+                check(warm && got == direct_ref, std::string("cache warm read ") + fmts[fi]);
+                check(cd.stat_row_hits == hits1 + probe.size(),
+                      std::string("cache warm rows all hit ") + fmts[fi]);
+                check(cd.stat_blocks_read == blocks1,
+                      std::string("cache warm read skips blocks ") + fmts[fi]);
+
+                // 4-row FIFO with 8 distinct rows: two passes must still be byte-exact.
+                check(cd.set_row_cache(4, err), std::string("row cache resize ") + fmts[fi]);
+                std::vector<int64_t> ev{crossing_row};
+                for (int64_t r : probe) {
+                    if (r != crossing_row) ev.push_back(r);
+                    if (ev.size() == 8) break;
+                }
+                std::vector<uint8_t> eg(ev.size() * info.row_bytes), er(eg.size());
+                for (int pass = 0; pass < 2; ++pass) {
+                    check(cd.read_rows(ev.data(), ev.size(), eg.data(), err),
+                          std::string("cache eviction read ") + fmts[fi]);
+                    FILE* bf2 = fopen(fx(dir, g.gguf).c_str(), "rb");
+                    for (size_t i = 0; i < ev.size(); ++i) {
+                        fseeko(bf2, (int64_t)(info.data_off + (uint64_t)ev[i] * info.row_bytes), SEEK_SET);
+                        if (fread(er.data() + i * info.row_bytes, 1, info.row_bytes, bf2) != info.row_bytes)
+                            { check(false, "cache eviction ref read"); break; }
+                    }
+                    fclose(bf2);
+                    check(eg == er, std::string("cache eviction bytes ") + fmts[fi]);
+                }
+                check(cd.stat_row_hits > hits1 + probe.size(),
+                      std::string("cache eviction produced hits ") + fmts[fi]);
+                cd.close();
+                printf("%s row cache: cold/warm/hit/evict PASS\n", fmts[fi]);
+            }
         }
 
         // Pool regression stress (lost-wakeup guard): random batches, byte-identical to pread,
