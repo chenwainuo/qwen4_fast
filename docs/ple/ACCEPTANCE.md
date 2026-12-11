@@ -211,3 +211,36 @@ six-prompt greedy parity for nospec/DFlash2/hybrid, fixed-width tree/linear and
 confidence verification, and IQ4_NL direct at 32,768 input tokens. IQ4_NL and Q8_0
 each produced byte-identical RAM/direct logits. See the [validation log](../../benchmarks/rtx3080ti_ple_direct_prefill/validation.log)
 for binary hashes and results.
+
+## Prefill tuning track (opt-in cache + lookahead)
+
+Branch `perf/ple-direct-prefill` (base `a71e645`, commit `713980a`) adds, both
+default-off and requiring `--ple-io direct`: a bounded exact-row cache
+(`--ple-direct-cache N`, ≤262144) and one-chunk-ahead prefetch
+(`--ple-prefetch`). Tested on an RTX 3080 Ti (sm_86), IQ4_NL direct (NVMe),
+`pf_chunk=8192`, `--kv int8 --vram-reserve-mb 192`, fresh process per request
+(cold), `--ids-file`, 384 generated tokens, 3 samples per cell. Control binary
+SHA-256 `b0e1e6e9c4ef55cb72b75145cfdd33132d1d64bd54943c6f368a29a8350b3865`;
+candidate SHA-256 `b0190f04f090152f1bc1bf947e670a00cf7728b2a73b2074ca341289ed796f15`.
+
+Cold effective config (engine-logged): `max_seq=131072`, 5575 resident
+experts, 11.48/11.65 GiB VRAM. Means (tok/s):
+
+| prompt (40,962 ids) | control prefill | cache-only | lookahead-only | combined | hybrid decode (control → combined) | accept |
+|---|---:|---:|---:|---:|---:|---:|
+| historical | 3870 | 4533 (+17.1%) | 4871 (+25.9%) | 4869 (+25.8%) | 216.0 → 220.3 (+2.0%) | 2.775 (all arms) |
+| documents (low reuse) | 3923 | 4069 (+3.7%) | 4973 (+26.8%) | 4987 (+27.1%) | 290.2 → 307.4 (+5.9%) | 4.031 (all arms) |
+
+All 384-token streams are identical per prompt across arms (historical SHA
+`c2e55f8f04dbf868…`, documents `e12de2d5255ce000…`). VmHWM means differ by
+less than 0.4% between arms; the cache payload is 18.0/34.0/64.0 MiB
+(IQ4_NL/Q8_0/BF16) plus an ~8 MiB index, and the lookahead stage mirrors the
+9.0 MiB mapped staging at pf8192 (IQ4_NL). The warm GEN_S board (resident
+process, `max_seq=262144`, 4323 experts, 3 passes × 15 prompt/mode combos,
+short prompt ending at EOS with 374 tokens) shows token-identical results
+with decode means nospec 125.6→127.8, dflash2 246.3→259.9, hybrid
+250.7→274.4 tok/s. Reader-level distinct-block counts (8192 chunk) fall
+59.6% (historical) and 19.1% (documents) for the 262144-row cache, verified
+against the reader's own counters for all three formats. Defaults are
+unchanged; see `docs/ple/IMPLEMENTATION.md`. Evidence:
+`/mnt/ssassd/evaluations/qwen4-prefill-tuning-20261212/direct/`.

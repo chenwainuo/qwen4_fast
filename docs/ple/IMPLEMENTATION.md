@@ -43,6 +43,32 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
 
 ### `csrc/engine_iq.cu`
 - `--ple-io ram|direct` (default `ram` = today's production path, byte-identical).
+- **Optional direct-mode tuning (defaults off, branch `perf/ple-direct-prefill`
+  based on `a71e645`)**: `--ple-direct-cache N` (rows, `0..262144`, default 0)
+  enables the bounded exact-row FIFO cache in `PleDirect` (hits frozen per
+  batch, both blocks of crossing misses read, insertion only after assembly).
+  `--ple-prefetch` starts the next prefill chunk's reads while the current
+  chunk runs, into a pageable host buffer; at the next chunk it waits for that
+  read, synchronizes the staging event, and copies the rows into mapped
+  staging (no re-read). Both require `--ple-io direct`; parse errors
+  (non-integer, >262144, or combined with `--ple-io ram`) exit nonzero.
+  Enabling the cache also accelerates decode staging because `read_rows`
+  defaults to `use_cache=true`. Lookahead is skipped for tiny chunks
+  (`nb <= 64`) so decode graphs are untouched.
+
+### `csrc/ple_table_iq.hpp` (bounded row cache)
+- `PleDirect::set_row_cache(cap, err)` allocates `cap` FIFO slots of
+  `row_bytes` plus a row→slot `unordered_map`; `cap` is bounded by
+  `PLE_DIRECT_CACHE_MAX = 262144`, and allocation failure reports an error.
+- `read_rows(..., use_cache=true)`: cache hits are frozen at batch start
+  (each becomes an exact-row copy, no block read); misses read the union of
+  *all* blocks they touch (crossing rows need both blocks) into the existing
+  arena; rows are inserted into the FIFO only after the batch is assembled
+  (a crossing row is never half-cached, and eviction cannot overwrite a hit
+  still pending in the same batch). Counters `stat_row_hits` and
+  `stat_blocks_read` expose reader-observed reads/hits for tests.
+- Memory at the 262144 cap: 18.0 MiB payload (72 B) / 34.0 MiB (136 B) /
+  64.0 MiB (256 B), plus the unordered_map index (~8 MiB).
 - Direct mode allocates one mapped pinned staging buffer of `max(pf_chunk, max_verify_T, 8) × 16`
   rows. One CUDA event tracks that buffer. The host waits on the event before overwriting the
   buffer and records it on the consumer stream after submitting the lookup, forward pass or
