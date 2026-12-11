@@ -283,7 +283,7 @@ struct PleDirect {
     uint64_t rows_total = 0;
     uint64_t file_size = 0;
     uint32_t row_bytes = 0;
-    uint32_t alg = 4096;          // logical block alignment (STATX_DIOALIGN when available)
+    uint32_t alg = 4096;          // logical read block size and arena stride
     uint32_t fmt = PLE_FMT_IQ4_NL;
 
     // bounded read arena (n_blocks * alg) + staging happens in caller-owned pinned buffer
@@ -307,26 +307,40 @@ struct PleDirect {
         file_size = info.file_size;
         row_bytes = info.row_bytes;
         fmt = ple_fmt_of_type(info.ggml_type);
-        if (row_bytes > alg) { err = "row_bytes > I/O alignment unsupported"; return false; }
-        fd_buf = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
         fd = ::open(p.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (fd < 0) {
             err = "open(O_DIRECT) failed for " + p + ": " + strerror(errno) +
                   " (filesystem does not support O_DIRECT? use --ple-io ram)";
             return false;
         }
-#if defined(SYS_statx) && defined(STATX_DIOALIGN)
-        {
-            struct statx stx;
-            memset(&stx, 0, sizeof(stx));
-            if (::syscall(SYS_statx, fd, "", AT_FDCWD, STATX_DIOALIGN, &stx) == 0 &&
-                (stx.stx_mask & STATX_DIOALIGN) && stx.stx_dio_mem_align > 0) {
-                uint32_t a = stx.stx_dio_mem_align > stx.stx_dio_offset_align
-                                 ? stx.stx_dio_mem_align : stx.stx_dio_offset_align;
-                if (a > 1 && a <= 65536) alg = a;
+        alg = 4096;
+#if defined(__linux__) && defined(STATX_DIOALIGN) && defined(AT_EMPTY_PATH)
+        struct statx stx{};
+        if (::statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
+            (stx.stx_mask & STATX_DIOALIGN) && stx.stx_dio_mem_align && stx.stx_dio_offset_align) {
+            const uint32_t mem = stx.stx_dio_mem_align, off = stx.stx_dio_offset_align;
+            alg = std::max({alg, mem, off});
+            // Every block's address and file offset advance by the same stride.
+            if (alg > 65536 || (alg & (alg - 1)) || alg % sizeof(void*) || alg % mem || alg % off) {
+                err = "unsupported direct-I/O alignment (memory=" + std::to_string(mem) +
+                      ", offset=" + std::to_string(off) + "): " + p;
+                return false;
             }
         }
 #endif
+        if (row_bytes == 0 || row_bytes > alg) {
+            err = "PLE row size does not fit direct-I/O block size " + std::to_string(alg);
+            return false;
+        }
+        if ((tensor_off + info.table_bytes - 1) / alg > UINT32_MAX) {
+            err = "PLE table exceeds direct-I/O block index range: " + p;
+            return false;
+        }
+        fd_buf = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_buf < 0) {
+            err = "cannot open buffered PLE tail reader for " + p + ": " + strerror(errno);
+            return false;
+        }
         int nthr = (int)std::min<size_t>(8, std::max<size_t>(2, std::thread::hardware_concurrency() / 2));
         for (int i = 0; i < nthr; ++i) workers.emplace_back([this]() { worker_loop(); });
         return true;

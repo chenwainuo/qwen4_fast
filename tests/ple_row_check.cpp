@@ -226,11 +226,19 @@ int main(int argc, char** argv) {
                 check(false, std::string("direct open: ") + err);
         } else {
             std::vector<int64_t> probe{0, 1, 2, (int64_t)info.rows - 2, (int64_t)info.rows - 1};
-            for (uint64_t off = 4096 - info.row_bytes + 1; off < (uint64_t)info.rows * info.row_bytes; off += 4096)
-                probe.push_back((int64_t)(off / info.row_bytes));
+            size_t crossings = 0;
+            for (uint64_t off = pd.alg; off < info.data_off + info.table_bytes; off += pd.alg) {
+                if (off > info.data_off && (off - info.data_off) % info.row_bytes != 0) {
+                    probe.push_back((int64_t)((off - info.data_off) / info.row_bytes));
+                    ++crossings;
+                }
+            }
+            const uint64_t last_row_off = info.data_off + (info.rows - 1) * info.row_bytes;
+            check(crossings > 0, std::string("fixture crosses read blocks ") + fmts[fi]);
+            check(info.file_size % pd.alg && last_row_off + info.row_bytes > info.file_size / pd.alg * pd.alg,
+                  std::string("fixture reads EOF tail ") + fmts[fi]);
             std::sort(probe.begin(), probe.end());
             probe.erase(std::unique(probe.begin(), probe.end()), probe.end());
-            for (size_t i = 0; i < probe.size(); ++i) probe[i] %= (int64_t)info.rows;
 
             std::vector<uint8_t> staged((size_t)probe.size() * info.row_bytes);
             if (!pd.read_rows(probe.data(), probe.size(), staged.data(), err)) {
@@ -244,8 +252,10 @@ int main(int argc, char** argv) {
                         { check(false, "buffered row read"); break; }
                 }
                 fclose(bf);
-                check(!memcmp(staged.data(), ref.data(), ref.size()),
-                      std::string("direct-vs-buffered row bytes ") + fmts[fi]);
+                const bool identical = staged == ref;
+                check(identical, std::string("direct-vs-buffered row bytes ") + fmts[fi]);
+                if (identical) printf("%s direct reads: %zu rows including %zu crossings and EOF tail, block=%u\n",
+                                      fmts[fi], probe.size(), crossings, pd.alg);
             }
             pd.close();
         }
