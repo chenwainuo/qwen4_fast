@@ -2691,13 +2691,25 @@ struct Qwen4IQEngine {
     }
     void profile_step_latency() {
         PoolGuard _pg(cpu_pool, hybrid_offload);
-        if (ple_direct_mode) {
-            const std::vector<int64_t> ids(max_verify_T, 1);
-            CUDA_CHECK(cudaMemcpy(d_tok_ids, ids.data(), ids.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
-            ple_stage_batch(ids.data(), max_verify_T, nullptr);
-        }
-        auto bench = [&](const char* name, auto fn, int iters) {
-            for (int i = 0; i < 3; ++i) fn();
+        // T=1 commits its input token. Seed both histories with that token so every replay stays stable.
+        const std::vector<int64_t> ids(max_verify_T, 1);
+        h_ple_prev_cpu[0] = h_ple_prev_cpu[1] = ids.front();
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data(), ids.size() * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, h_ple_prev_cpu, sizeof(h_ple_prev_cpu), cudaMemcpyHostToDevice, stream));
+        ple_stage_batch(ids.data(), max_verify_T, nullptr);
+        auto ple_input_hash = [&](int width) {
+            std::vector<uint16_t> input((size_t)width * PLE_IN_DIM);
+            CUDA_CHECK(cudaMemcpyAsync(input.data(), d_ple_emb, input.size() * sizeof(input[0]),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            uint64_t hash = 14695981039346656037ULL;
+            for (uint16_t word : input) hash = (hash ^ word) * 1099511628211ULL;
+            return hash;
+        };
+        auto bench = [&](const char* name, auto fn, int iters, int ple_width = 0) {
+            fn();
+            const uint64_t first = ple_width ? ple_input_hash(ple_width) : 0;
+            for (int i = 1; i < 3; ++i) fn();
             CUDA_CHECK(cudaStreamSynchronize(stream));
             cudaEvent_t e0, e1;
             CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
@@ -2708,23 +2720,28 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaEventSynchronize(e1));
             float ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
             CUDA_CHECK(cudaEventDestroy(e0)); CUDA_CHECK(cudaEventDestroy(e1));
-            printf("  [PROFILE] %-22s: %.3f ms\n", name, ms / iters);
+            printf("  [PROFILE] %-22s: %.3f ms GPU graph time\n", name, ms / iters);
+            if (ple_width) {
+                const uint64_t last = ple_input_hash(ple_width);
+                printf("  [PROFILE PLE] T=%d first=%016llx last=%016llx\n", ple_width,
+                       (unsigned long long)first, (unsigned long long)last);
+            }
         };
         int p0 = 64;
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
-        bench("T=1 dense (graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t1_dense, stream)); }, 30);
-        bench("T=8 verify (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t8_dense, stream)); }, 20);
-        if (graph_t16_dense) bench("T=16 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t16_dense, stream)); }, 15);
-        if (graph_t32_dense) bench("T=32 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t32_dense, stream)); }, 10);
-        if (graph_t64_dense) bench("T=64 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t64_dense, stream)); }, 10);
-        if (graph_t128_dense) bench("T=128 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t128_dense, stream)); }, 8);
+        bench("T=1 dense (graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t1_dense, stream)); }, 30, 1);
+        bench("T=8 verify (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t8_dense, stream)); }, 20, 8);
+        if (graph_t16_dense) bench("T=16 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t16_dense, stream)); }, 15, 16);
+        if (graph_t32_dense) bench("T=32 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t32_dense, stream)); }, 10, 32);
+        if (graph_t64_dense) bench("T=64 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t64_dense, stream)); }, 10, 64);
+        if (graph_t128_dense) bench("T=128 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t128_dense, stream)); }, 8, 128);
         if (has_dflash) {
             bench("DFlash2 draft (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream)); }, 50);
-            // The fused graph drafts tokens internally and cannot use host-staged rows.
+            bench("commit(acc=5, graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_commit[4], stream)); }, 30);
+            // The RAM-only fused graph overwrites d_tok_ids, so run it after the shared cases.
             if (!ple_direct_mode)
                 bench("DF+Verify mega (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_verify_dense, stream)); }, 20);
-            bench("commit(acc=5, graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_commit[4], stream)); }, 30);
         }
         reset_state();
     }
