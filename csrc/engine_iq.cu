@@ -2691,12 +2691,16 @@ struct Qwen4IQEngine {
     }
     void profile_step_latency() {
         PoolGuard _pg(cpu_pool, hybrid_offload);
-        // T=1 commits its input token. Seed both histories with that token so every replay stays stable.
         const std::vector<int64_t> ids(max_verify_T, 1);
-        h_ple_prev_cpu[0] = h_ple_prev_cpu[1] = ids.front();
-        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data(), ids.size() * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, h_ple_prev_cpu, sizeof(h_ple_prev_cpu), cudaMemcpyHostToDevice, stream));
-        ple_stage_batch(ids.data(), max_verify_T, nullptr);
+        auto prepare_ple = [&](int width) {
+            if (!width) return;
+            h_ple_prev_cpu[0] = h_ple_prev_cpu[1] = ids.front();
+            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data(), (size_t)width * sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, h_ple_prev_cpu, sizeof(h_ple_prev_cpu),
+                                       cudaMemcpyHostToDevice, stream));
+            ple_stage_batch(ids.data(), width, nullptr);
+        };
         auto ple_rows_hash = [&](int width) {
             const size_t count = (size_t)width * PLE_NUM_HEADS;
             std::vector<int64_t> ram_rows;
@@ -2718,6 +2722,7 @@ struct Qwen4IQEngine {
             return hash;
         };
         auto bench = [&](const char* name, auto fn, int iters, int ple_width = 0) {
+            prepare_ple(ple_width);
             const uint64_t first = ple_width ? ple_rows_hash(ple_width) : 0;
             for (int i = 0; i < 3; ++i) fn();
             CUDA_CHECK(cudaStreamSynchronize(stream));
