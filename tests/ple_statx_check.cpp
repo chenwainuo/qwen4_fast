@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
         {4096, 16384, STATX_DIOALIGN, 0, 16384},
         {131072, 512, STATX_DIOALIGN, 0, 0, "unsupported direct-I/O alignment"},
         {4096, 768, STATX_DIOALIGN, 0, 0, "unsupported direct-I/O alignment"},
-        {0, 0, 0, 0, 4096},
+        {131072, 512, 0, 0, 4096},
         {0, 0, STATX_DIOALIGN, -1, 4096},
         {0, 0, STATX_DIOALIGN, 0, 0, "does not support direct I/O"},
         {8, 0, STATX_DIOALIGN, 0, 0, "inconsistent direct-I/O alignment"},
