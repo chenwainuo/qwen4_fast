@@ -1,0 +1,18 @@
+gen-IQ4_NL-ram-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-IQ4_NL-ram-hybrid-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-IQ4_NL-direct-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-IQ4_NL-direct-hybrid-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-IQ4_NL-direct-tree-fixed-width rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-IQ4_NL-direct-linear-fixed-width rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-IQ4_NL-direct-confidence rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+IQ4_NL logits RAM/direct cmp rc=0
+gen-Q8_0-ram-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-Q8_0-ram-hybrid-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-Q8_0-direct-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-Q8_0-direct-hybrid-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+Q8_0 logits RAM/direct cmp rc=0
+gen-BF16-direct-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+gen-BF16-direct-hybrid-both rc=0, pf_chunk=4096, inputs=[9, 24, 512, 1536, 3072, 8192], outputs=64 tokens each, all equal
+32k-IQ4_NL-direct-both rc=0, pf_chunk=4096, inputs=[32768], outputs=16 tokens each, all equal
+32k-IQ4_NL-direct-hybrid-both rc=0, pf_chunk=4096, inputs=[32768], outputs=16 tokens each, all equal
+Independent final checks passed

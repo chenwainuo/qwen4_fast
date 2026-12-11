@@ -1,0 +1,11 @@
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2026 NVIDIA Corporation
+Built on Thu_Nov_26_13:04:48_PST_2026
+Cuda compilation tools, release 13.5, V13.5.79
+Build cuda_13.5.r13.5/compiler.39514324_0
+g++-14 (GCC) 14.3.1 20260214
++ nvcc -ccbin /usr/bin/g++-14 -O3 -std=c++17 --use_fast_math -Icsrc -gencode arch=compute_86,code=sm_86 /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11/engine_iq_staging_before.cu -lcublas -o /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11/staging-before
++ rc=0
++ set +x
+nvcc_rc=0
+f2356ee08a36d91b8bae043985a3d52e638c36b8593d8254f3166c8300a4f2d4  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11/staging-before

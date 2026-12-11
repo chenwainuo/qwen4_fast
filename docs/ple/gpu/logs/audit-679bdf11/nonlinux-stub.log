@@ -1,0 +1,8 @@
++ python3 tools/ple_row_golden.py --write-fixtures /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11-final/nonlinux-fixtures
+fixtures written to /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11-final/nonlinux-fixtures
++ g++ -U__linux__ -std=c++17 -O2 -I. -pthread tests/ple_row_check.cpp -o /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11-final/ple_row_check_nonlinux
++ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11-final/ple_row_check_nonlinux /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11-final/nonlinux-fixtures
+ple_row_check: ALL PASS
++ rc=0
++ set +x
+nonlinux_stub_check_rc=0

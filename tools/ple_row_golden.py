@@ -210,17 +210,18 @@ def dequant_row(fmt_name, row):
 # ----------------------------------------------------------------------------
 def write_fixtures(d):
     os.makedirs(d, exist_ok=True)
-    # The first descriptor ends at byte 124 (rounded up to 128). The
-    # auxiliary descriptor ends at 161, so tensor data starts at 192.
+    # The first descriptor ends at byte 172 (rounded up to 192). The
+    # auxiliary descriptor ends at 209, so tensor data starts at 256.
     alignment = 64
-    header = struct.pack("<4sIQQ", GGUF_MAGIC, GGUF_VERSION, 2, 1)
+    header = struct.pack("<4sIQQ", GGUF_MAGIC, GGUF_VERSION, 2, 2)
     header += struct.pack("<Q17sII", 17, b"general.alignment", 4, alignment)
+    header += struct.pack("<Q20sIQ8s", 20, b"general.architecture", 8, 8, b"qwen4moe")
     name = TENSOR_NAME.encode()
     header += struct.pack("<Q", len(name)) + name
     header += struct.pack("<IQQIQ", 2, HEAD_DIM, 1, GGML_TYPE["BF16"], 0)
     header += struct.pack("<Q5sIQIQ", 5, b"extra", 1, 32, GGML_TYPE["BF16"], 256)
     with open(os.path.join(d, "two_tensors.gguf"), "wb") as f:
-        f.write(header.ljust(192, b"\x00"))
+        f.write(header.ljust(256, b"\x00"))
         f.write(struct.pack("<128H", *(0x3F80 + i for i in range(128))))
         f.write(struct.pack("<32H", *([0x4000] * 32)))
 

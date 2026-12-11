@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
         const auto path = fx(dir, "two_tensors.gguf");
         PleGgufInfo info;
         check(ple_parse_gguf(path, info, true), "parse two-tensor GGUF");
-        check(info.data_off == 192 && info.rows == 1 && info.row_bytes == 256,
+        check(info.data_off == 256 && info.rows == 1 && info.row_bytes == 256,
               "two-tensor GGUF absolute offset and row shape (offset " + std::to_string(info.data_off) + ")");
         uint16_t row[PLE_HEAD_DIM]{};
         FILE* f = fopen(path.c_str(), "rb");

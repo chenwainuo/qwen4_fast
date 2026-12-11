@@ -1,0 +1,14 @@
++ g++ -std=c++17 -O2 -I. -pthread -Wl,--wrap=statx /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11/statx_cases.cpp -o /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11/statx_cases
++ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11/statx_cases /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf
+DIOALIGN mock rc=0 mask=0x2000 mem=4 offset=512: 4096
+DIOALIGN mock rc=0 mask=0x2000 mem=8192 offset=512: 8192
+DIOALIGN mock rc=0 mask=0x2000 mem=4096 offset=16384: 16384
+DIOALIGN mock rc=0 mask=0x2000 mem=131072 offset=512: unsupported direct-I/O alignment (memory=131072, offset=512): /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf
+DIOALIGN mock rc=0 mask=0x2000 mem=4096 offset=768: unsupported direct-I/O alignment (memory=4096, offset=768): /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf
+DIOALIGN mock rc=0 mask=0x0 mem=8 offset=131072: 4096
+DIOALIGN mock rc=0 mask=0x2000 mem=0 offset=0: 4096
+DIOALIGN mock rc=0 mask=0x2000 mem=8 offset=0: 4096
+DIOALIGN mock rc=-1 mask=0x0 mem=0 offset=0: 4096
++ rc=0
++ set +x
+statx_cases_rc=0
