@@ -2537,9 +2537,7 @@ struct Qwen4IQEngine {
                         return n_btiles;
                     };
 
-                    // Queue HOT tile metadata before the large cold H2D: copy-engine work is ordered, so
-                    // metadata queued behind a cold batch delays the HOT kernels by the whole batch DMA.
-                    // Submitting it first lets HOT compute overlap the cold staging instead.
+                    // Queue HOT metadata first: on the measured GPU, cold DMA delayed its upload.
                     if (n_hot_tiles > 0) {
                         hot_exp[3 * PF_TILE_CAP] = n_hot_tiles;
                         CUDA_CHECK(cudaMemcpyAsync(d_tile_exp,   hot_exp,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -2547,14 +2545,14 @@ struct Qwen4IQEngine {
                         CUDA_CHECK(cudaMemcpyAsync(d_tile_cnt,   hot_cnt,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(d_n_tiles,    &hot_exp[3 * PF_TILE_CAP], sizeof(int), cudaMemcpyHostToDevice, stream));
                     }
-                    // 1. Kick off Batch 0 DMA on stream_copy FIRST so it overlaps 100% behind HOT VRAM MoE!
+                    // 1. Stage the first cold batch on stream_copy for overlap with HOT compute.
                     int n_batches = (n_cold_act + PF_STAGE_CAP - 1) / PF_STAGE_CAP;
                     int next_ntiles = 0;
                     if (n_batches > 0) {
                         next_ntiles = stage_cold_batch(0, 0, std::min(PF_STAGE_CAP, n_cold_act));
                     }
 
-                    // 2. Upload HOT tiles and launch HOT VRAM MoE on stream (overlapped with Batch 0 DMA!)
+                    // 2. Launch HOT VRAM MoE on stream while Batch 0 is staging.
                     if (n_hot_tiles > 0) {
                         int hot_grid = std::max(1, n_hot_tiles);
                         if (use_stile_gu) {
