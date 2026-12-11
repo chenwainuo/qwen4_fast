@@ -1,0 +1,41 @@
+active
+name, memory.total [MiB], memory.used [MiB], driver_version
+NVIDIA GeForce RTX 3080 Ti, 12288 MiB, 11881 MiB, 620.85.02
+pid, process_name, used_gpu_memory [MiB]
+3295, /usr/bin/kwin_wayland, 18 MiB
+2817832, /home/vincenty/qwen4_fast/qwen4_fast_iq_pf8192, 11770 MiB
+2d8d07377b99bb59ba70f3fd8d0645db0a8d1dad298bc61bcf71375467c28454  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/qwen4_fast_iq_sm86
+42b56eb1a996db30eaed366677403a1908add1d199e22fd7148d120d5ab5debf  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/profiler-before
+[window] stopping qwen4-pf8192-restored.service for bounded GPU window (1200s)
+[window] GPU now: 61 MiB, 0 %
+[window] running: python3 -u /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/check_gpu.py
+42b56eb1a996db30eaed366677403a1908add1d199e22fd7148d120d5ab5debf  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/profiler-before
+profile-before-ram $ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/profiler-before --model /home/vincenty/.qwen4_fast/models/iq3_xxs/qwen4_iq.q4iq --dflash /home/vincenty/.qwen4_fast/models/iq3_xxs/dflash2_q4.q4iq --expert-profile /home/vincenty/qwen4_fast/profiles/expert_profile_q4ep.bin --max-seq 131072 --kv int8 --vram-reserve-mb 192 --temp 0 --quiet --ple-gguf /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf --ple-io ram --profile-step --mode nospec --max-new 4
+profile-before-ram rc=0
+profile-before-direct $ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/profiler-before --model /home/vincenty/.qwen4_fast/models/iq3_xxs/qwen4_iq.q4iq --dflash /home/vincenty/.qwen4_fast/models/iq3_xxs/dflash2_q4.q4iq --expert-profile /home/vincenty/qwen4_fast/profiles/expert_profile_q4ep.bin --max-seq 131072 --kv int8 --vram-reserve-mb 192 --temp 0 --quiet --ple-gguf /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf --ple-io direct --profile-step --mode nospec --max-new 4
+profile-before-direct rc=0
+FAIL T=1 RAM a69769d2a462f864/a35a880e2760a287 direct a69769d2a462f864/38006935ac6a9589
+FAIL T=8 RAM 0e488d8c6e395d5e/0e488d8c6e395d5e direct cf05720ed788a98f/cf05720ed788a98f
+profiler_before_check_rc=1 expected=1
+2d8d07377b99bb59ba70f3fd8d0645db0a8d1dad298bc61bcf71375467c28454  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/qwen4_fast_iq_sm86
+profile-after-ram $ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/qwen4_fast_iq_sm86 --model /home/vincenty/.qwen4_fast/models/iq3_xxs/qwen4_iq.q4iq --dflash /home/vincenty/.qwen4_fast/models/iq3_xxs/dflash2_q4.q4iq --expert-profile /home/vincenty/qwen4_fast/profiles/expert_profile_q4ep.bin --max-seq 131072 --kv int8 --vram-reserve-mb 192 --temp 0 --quiet --ple-gguf /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf --ple-io ram --profile-step --mode nospec --max-new 4
+profile-after-ram rc=0
+profile-after-direct $ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/qwen4_fast_iq_sm86 --model /home/vincenty/.qwen4_fast/models/iq3_xxs/qwen4_iq.q4iq --dflash /home/vincenty/.qwen4_fast/models/iq3_xxs/dflash2_q4.q4iq --expert-profile /home/vincenty/qwen4_fast/profiles/expert_profile_q4ep.bin --max-seq 131072 --kv int8 --vram-reserve-mb 192 --temp 0 --quiet --ple-gguf /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf --ple-io direct --profile-step --mode nospec --max-new 4
+profile-after-direct rc=0
+FAIL T=1 RAM b9bae35493866b48/ff58fc2125e4b683 direct b9bae35493866b48/ff58fc2125e4b683
+PASS T=8 RAM f406af19d295c040/f406af19d295c040 direct f406af19d295c040/f406af19d295c040
+profiler_after_check_rc=1 expected=0
+FAIL profiler input check after
+gen-IQ4_NL-direct-tree-fixed-width $ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/qwen4_fast_iq_sm86 --model /home/vincenty/.qwen4_fast/models/iq3_xxs/qwen4_iq.q4iq --dflash /home/vincenty/.qwen4_fast/models/iq3_xxs/dflash2_q4.q4iq --expert-profile /home/vincenty/qwen4_fast/profiles/expert_profile_q4ep.bin --max-seq 131072 --kv int8 --vram-reserve-mb 192 --temp 0 --quiet --ple-gguf /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf --ple-io direct --mode both --max-new 64 --ids-file docs/ple/gpu/prompts_full.txt --tree-stop-p 0
+gen-IQ4_NL-direct-tree-fixed-width rc=0
+gen-IQ4_NL-direct-tree-fixed-width pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-direct-linear-fixed-width $ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/qwen4_fast_iq_sm86 --model /home/vincenty/.qwen4_fast/models/iq3_xxs/qwen4_iq.q4iq --dflash /home/vincenty/.qwen4_fast/models/iq3_xxs/dflash2_q4.q4iq --expert-profile /home/vincenty/qwen4_fast/profiles/expert_profile_q4ep.bin --max-seq 131072 --kv int8 --vram-reserve-mb 192 --temp 0 --quiet --ple-gguf /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf --ple-io direct --mode both --max-new 64 --ids-file docs/ple/gpu/prompts_full.txt --no-tree --df-conf 0
+gen-IQ4_NL-direct-linear-fixed-width rc=0
+gen-IQ4_NL-direct-linear-fixed-width pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-direct-confidence $ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/qwen4_fast_iq_sm86 --model /home/vincenty/.qwen4_fast/models/iq3_xxs/qwen4_iq.q4iq --dflash /home/vincenty/.qwen4_fast/models/iq3_xxs/dflash2_q4.q4iq --expert-profile /home/vincenty/qwen4_fast/profiles/expert_profile_q4ep.bin --max-seq 131072 --kv int8 --vram-reserve-mb 192 --temp 0 --quiet --ple-gguf /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf --ple-io direct --mode both --max-new 64 --ids-file docs/ple/gpu/prompts_full.txt --df-conf 0.5
+Done                       timeout "$TMO" "$@" 2>&1 | tee "$LOG"
+[window] command rc=143 (log /mnt/ssassd/build-cache/tmp/opencode/ple-window-audit-cafe772.log)
+[window] restoring qwen4-pf8192-restored.service
+chat.completion tokens: 1
+[window] RESTORE OK: loopback chat completion works
+gpu_window_rc=143

@@ -1,6 +1,83 @@
 # PLE acceptance on Linux and RTX 3080 Ti
 
-## Audit of `679bdf11`
+## Second audit on `cafe772`
+
+### CPU regressions
+
+- `4f058e3` distinguishes missing alignment metadata from a returned `STATX_DIOALIGN` result.
+  `0b13298` makes the mask-missing test return nonzero mock fields. The control accepted both
+  zero fields and either individual zero field, so the new assertions exited 1. The fixed reader
+  rejects those three results with the file name and reason. An absent mask, even with nonzero
+  fields, or a failed probe still falls back to 4096 B. Valid larger alignment requirements
+  still select 8192 or 16384 B in the mock, and incompatible requirements are rejected. All
+  three actual PLE files reported 4 B memory alignment and 512 B file-offset alignment. The
+  fixed reader selected 4096 B for each. [Mock control](gpu/logs/audit-cafe772/statx-before.log) ·
+  [Actual files](gpu/logs/audit-cafe772/real-statx.log)
+- `1419463` validates each other tensor's actual length with the project's GGML block sizes
+  and dimensions. It rejects overlap with PLE in either direction using half-open ranges.
+  The baseline accepted both overlap fixtures and all three indeterminate or invalid extents.
+  The fixed parser rejected those five fixtures for the expected reasons. The overlap fixtures
+  hold both claimed ranges within EOF. Both adjacent fixtures still return the expected BF16
+  row bytes, including the Q8_0 auxiliary tensor before PLE in data order and after it in
+  descriptor order. The first PLE offset in that fixture is 1,344 B absolute and 1,088 B relative.
+  [Control](gpu/logs/audit-cafe772/gguf-before.log) · [Fixed suite](gpu/logs/audit-cafe772/tmpdir-default.log)
+- `4a624d9` defaults the CPU runner to `/tmp`. With `TMPDIR` unset the previous runner exited
+  0 on this host but placed its fixtures under the workstation build cache, failing the path
+  check. The new runner exited 0 under both `env -u TMPDIR bash tests/run_ple_row_check.sh` and an
+  explicit, fresh writable `TMPDIR`. Each run checked all formats, legal and malformed layouts,
+  cross-block rows, EOF tails and 1,500 random direct reads. Each unique child directory was
+  removed at exit. The logits artifact selftest also exited 0 after rejecting empty, truncated,
+  oversized and missing files. [Old path](gpu/logs/audit-cafe772/tmpdir-before.log) ·
+  [Default temp](gpu/logs/audit-cafe772/tmpdir-default.log) · [Explicit temp](gpu/logs/audit-cafe772/tmpdir-explicit.log) ·
+  [Logits selftest](gpu/logs/audit-cafe772/logits-selftest.log)
+
+### Profiler and sm_86 validation
+
+- The probe resolves RAM row IDs from the device token and history buffers and compares them
+  with direct-mode staged row IDs. The `cafe772` control adds the same measurement without
+  changing its inputs. At T=1 its RAM hash changed after warmup while direct kept the initial
+  hash. At T=8 the two modes used different history. The comparison exited 1 as expected.
+  The final build held the same hash in both modes before warmup, before timing and after
+  timing for each width (`3a9426ba8876ca9c` at T=1, `ca8602f2dd54e9b5` at T=8). The comparison
+  and independent Python row resolver both exited 0. All four profiler invocations completed
+  four-token nospec generation. [Control build](gpu/logs/audit-cafe772/build-profiler-before-cafe772.log) ·
+  [Control patch](gpu/logs/audit-cafe772/profile-control-cafe772.patch) ·
+  [Final comparison](gpu/logs/audit-cafe772/profile-after-check.log) ·
+  [Python reference](gpu/logs/audit-cafe772/profile-oracle.log)
+- The final binary was built from `81c898c` with CUDA 13.5.79 and GCC 14.3.1. The binary SHA-256
+  matched at build and test time. Resource usage reported `STACK:0 LOCAL:0` for the PLE lookup.
+  The stack and local sizes matched for all 686 functions in the comparison against the
+  separately built input-preparation control. `k_moe_gu_silu_q8_pf<12>` retained `STACK:8 LOCAL:0`.
+  [Final build](gpu/logs/audit-cafe772/build-sm86.log) ·
+  [Resource check](gpu/logs/audit-cafe772/resources-summary.log)
+- All five `--ple-row-check` cases matched 16,384 GPU and CPU BF16 values per run. IQ4_NL and
+  Q8_0 ran in RAM and direct modes, and BF16 ran in direct mode. At `--temp 0`, each case
+  matched nospec, DFlash2 and hybrid on all six board prompts, 64 output tokens per prompt.
+  IQ4_NL direct also matched with fixed-width tree (`--tree-stop-p 0`), fixed-width linear
+  (`--no-tree --df-conf 0`) and confidence-limited verification (`--df-conf 0.5`). With
+  `pf_chunk=4096`, the 8192-token board prompt used two chunks. The 32,768-token IQ4_NL direct
+  prompt used eight chunks and matched all 16 output tokens across the three modes.
+- Each of the five logits dumps contained 16,389,136 bytes, with 33 × 248,320 finite FP16
+  values and a nonconstant vector for each input token. IQ4_NL and Q8_0 were byte-identical
+  across RAM and direct. BF16 direct passed the size, header and contents checks.
+  [GPU window](gpu/logs/audit-cafe772/gpu-window.log) ·
+  [Saved artifact verification](gpu/logs/audit-cafe772/final-artifacts.log)
+
+The two windows ran sequentially under the same exclusive lock. The first exited 143 and
+restored the service. The final window used the instrumented `cafe772` control and the final
+engine. It exited 0 and restored `qwen4-pf8192-restored.service`. A follow-up check confirmed
+its original launcher and received HTTP 200 with eight completion tokens from
+`/v1/chat/completions`. [First window](gpu/logs/audit-cafe772/gpu-window-initial.log) ·
+[Service check](gpu/logs/audit-cafe772/service-restored.log)
+
+The full token streams, logits artifacts and binaries are under
+`/mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final`. This audit covers Linux/sm_86
+with greedy decoding up to 32,768 input tokens, plus the non-Linux CPU stub built with
+`-U__linux__`. It did not run BF16 RAM, other GPU architectures, native Windows or macOS,
+sampled rejection parity, or external accuracy/KLD.
+[Non-Linux stub](gpu/logs/audit-cafe772/nonlinux-stub.log)
+
+## First audit on `679bdf11`
 
 ### Findings and regressions
 

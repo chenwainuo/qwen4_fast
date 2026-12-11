@@ -11,7 +11,10 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
   `general.alignment`. The reader adds the first tensor's offset to that data start. It validates
   the first tensor's name (`per_layer_token_embd.weight`), two-dimensional shape with `ne[0]==128`,
   type (IQ4_NL, Q8_0, BF16), and file extent before multiplying row count by row stride
-  (72, 136, or 256 B). Engine init also checks row count against `PLE_N_ROWS`.
+  (72, 136, or 256 B). It also computes the byte extent of each other tensor using the existing
+  GGML block sizes and dimensions, then rejects unknown extents, out-of-file ranges, and overlap
+  with PLE. Adjacent ranges and descriptors ordered differently from their payloads are valid.
+  Engine init also checks row count against `PLE_N_ROWS`.
 - **CPU row resolution** (`ple_resolve_rows`): exact mirror of the GPU hash in
   `k_ple_lookup_iq` — linear sliding window with `prev2` fallback, EOS boundary reset
   (`t1==EOS ⇒ t2=EOS`), and TreeSpec `ple_prev[b][2]` indirection (`<0 ⇒ prev_toks[2+idx]`).
@@ -20,10 +23,12 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
   Q8_0 (f16 scale + int8), BF16 (raw bf16) — f32-bit-exact vs the device kernels
   (`ple_f16_to_f32` is a host mirror of `__half2float`; the scale field is ggml_half, not bf16).
 - **Linux O_DIRECT reader** (`PleDirect`): queries `STATX_DIOALIGN` with `AT_EMPTY_PATH` on the
-  open direct fd. A 4096 B logical block is the starting size and the fallback when no usable
-  alignment is reported. A reported requirement can enlarge the block. The selected size must
-  satisfy both reported alignments, the allocator and the two-block row assembly. Unsupported
-  reported requirements yield an error. A separate buffered fd reads partial EOF blocks.
+  open direct fd. A 4096 B logical block is the starting size and the fallback when statx or
+  `STATX_DIOALIGN` is unavailable. A reported requirement can enlarge the block. The selected
+  size must satisfy both reported alignments, the allocator and the two-block row assembly.
+  A reported pair of zero values means direct I/O is unsupported. A single zero means the
+  result is inconsistent. Both cases and unsatisfiable alignment requirements yield an error.
+  A separate buffered fd reads partial EOF blocks.
   The non-Linux stub reports that direct I/O requires Linux.
 
 ### `csrc/kernels_iq_sm86.cuh`
@@ -37,9 +42,14 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
 - Direct mode allocates one mapped pinned staging buffer of `max(pf_chunk, max_verify_T, 8) × 16`
   rows. One CUDA event tracks that buffer. The host waits on the event before overwriting the
   buffer and records it on the consumer stream after submitting the lookup, forward pass or
-  graph replay. An unrecorded event is complete, so the first fill can proceed. The profiler
-  stages dummy rows once for its fixed-input replays and skips the fused draft/verify benchmark
-  in direct mode.
+  graph replay. An unrecorded event is complete, so the first fill can proceed.
+- Before each shared `--profile-step` case, both modes receive repeated token `1` and history
+  `[1, 1]`. T=1 commits keep that history stable, and verify replays retain it. Direct stages
+  the rows for that width before warmup. The profiler hashes row IDs before warmup, before timing, and after timing.
+  The direct check uses the staged row IDs. The RAM check resolves rows from the device's tokens
+  and history. The hashes can be compared with `tests/check_ple_profile.py`. The timings cover
+  CUDA graph execution.
+  The RAM-only fused draft/verify benchmark runs after the shared cases.
 - **CPU mirror of `k_ple_prev_commit_iq`** (prefill chunks, nospec steps, verify commits —
   linear and tree paths) so host-side row resolution tracks `d_ple_prev` exactly.
 - **Mega-graph split in direct mode**: the draft+verify fused graph cannot stage rows for

@@ -1,0 +1,11 @@
++ g++ -std=c++17 -O2 -I. -pthread /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11/probe_dioalign.cpp -o /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/probe_dioalign
++ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772/probe_dioalign /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf /mnt/ssassd/PolyStrata-data/models/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf /mnt/ssassd/PolyStrata-data/models/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
+/home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf
+  old_rc=-1 old_errno=22 new_rc=0 mask=0x2373f mem=4 offset=512 logical_block=4096 row_bytes=72 tensor_off=192
+/mnt/ssassd/PolyStrata-data/models/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf
+  old_rc=-1 old_errno=22 new_rc=0 mask=0x2373f mem=4 offset=512 logical_block=4096 row_bytes=136 tensor_off=192
+/mnt/ssassd/PolyStrata-data/models/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
+  old_rc=-1 old_errno=22 new_rc=0 mask=0x2373f mem=4 offset=512 logical_block=4096 row_bytes=256 tensor_off=192
++ rc=0
++ set +x
+real_statx_rc=0

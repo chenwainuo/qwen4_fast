@@ -1,0 +1,25 @@
+build=build-profiler-before
+## feature/ple-direct-formats...skygunner/feature/ple-direct-formats [ahead 11]
+ M docs/ple/ACCEPTANCE.md
+ M docs/ple/IMPLEMENTATION.md
+0135533a16c56f778f5c9af94553085d4865def3
+provenance=cafe772 sources with only profiler row-ID measurement instrumentation (profile-control.patch). The repository HEAD above is working-directory context.
+1edb76829c68c1615175bedf7c6e4ded5ccacf920a1a115c7b3fd61a597ab82d  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/baseline/csrc/engine_iq.cu
+665a1b0ab1f22e4d707baffdd2c9d03bb93945f6fb7e4fc3afec3ad3396c4818  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/baseline/csrc/ple_table_iq.hpp
+0752eeee7c4821db4dfc8c88679d03d1ba09e42084e1ffcba9b5952644a052d2  csrc/model_format_iq.hpp
+276b4f701c56e3affea78427d725a7d65ef10aabee49430e034d581b4aec48bd  csrc/kernels_iq_sm86.cuh
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2026 NVIDIA Corporation
+Built on Thu_Nov_26_13:04:48_PST_2026
+Cuda compilation tools, release 13.5, V13.5.79
+Build cuda_13.5.r13.5/compiler.39514324_0
+g++-14 (GCC) 14.3.1 20260214
+name, compute_cap, driver_version
+NVIDIA GeForce RTX 3080 Ti, 8.6, 620.85.02
++ nvcc -ccbin /usr/bin/g++-14 -O3 -std=c++17 --use_fast_math -Icsrc -gencode arch=compute_86,code=sm_86 /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/baseline/csrc/engine_iq.cu -lcublas -o /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/profiler-before
++ set +x
+nvcc_rc=0
+73337bf3af43fd9220a2d2a2942e78fc4592796777cf2d0ffe1695427573df25  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/profiler-before
+size=5767656 bytes
+ Function _ZN4q4iq15k_ple_lookup_iqEPKhjjPKlS3_S3_S3_S3_P13__nv_bfloat16PKNS_10TreeSpecIQE:
+  REG:26 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:424 TEXTURE:0 SURFACE:0 SAMPLER:0

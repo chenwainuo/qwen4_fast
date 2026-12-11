@@ -1,0 +1,13 @@
++ g++ -U__linux__ -std=c++17 -O2 -I. -pthread tests/ple_row_check.cpp -o /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/ple_row_check_nonlinux
++ /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/ple_row_check_nonlinux /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/nonlinux-fixtures
+Read adjacent tensors in two_tensors.gguf at offset 256
+Read adjacent tensors in two_adjacent_reversed.gguf at offset 1344
+Rejected two_overlap_start.gguf: tensor at relative offset 64 overlaps PLE: /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/nonlinux-fixtures/two_overlap_start.gguf
+Rejected two_overlap_from_before.gguf: tensor at relative offset 0 overlaps PLE: /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/nonlinux-fixtures/two_overlap_from_before.gguf
+Rejected two_unknown_extent.gguf: cannot determine GGUF tensor extent for 'extra': /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/nonlinux-fixtures/two_unknown_extent.gguf
+Rejected two_bad_block_width.gguf: cannot determine GGUF tensor extent for 'extra': /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/nonlinux-fixtures/two_bad_block_width.gguf
+Rejected two_overflow_extent.gguf: tensor 'extra' exceeds GGUF file extent: /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/nonlinux-fixtures/two_overflow_extent.gguf
+ple_row_check: ALL PASS
++ rc=0
++ set +x
+nonlinux_cpu_rc=0

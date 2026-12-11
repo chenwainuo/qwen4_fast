@@ -1,0 +1,29 @@
+PASS before build/run SHA-256: 73337bf3af43fd9220a2d2a2942e78fc4592796777cf2d0ffe1695427573df25  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/profiler-before
+PASS before ram: complete T=1/T=8 profiles and 4 nospec tokens
+PASS before direct: complete T=1/T=8 profiles and 4 nospec tokens
+PASS after build/run SHA-256: caa646a179b89fac81a60ca1fa36d1b5edcff8d0c0092f76e7bc34aa272e03e8  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/qwen4_fast_iq_sm86
+PASS after ram: complete T=1/T=8 profiles and 4 nospec tokens
+PASS after direct: complete T=1/T=8 profiles and 4 nospec tokens
+gen-IQ4_NL-direct-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-direct-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-IQ4_NL-direct bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=bca009f8e1a7caa34fdb59e0af0e8caf44deb78d33a27d0ba8c8c0d0841ce749
+gen-IQ4_NL-ram-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-ram-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-IQ4_NL-ram bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=bca009f8e1a7caa34fdb59e0af0e8caf44deb78d33a27d0ba8c8c0d0841ce749
+PASS IQ4_NL RAM/direct token streams and logits bytes match
+gen-IQ4_NL-direct-tree-fixed-width pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-direct-linear-fixed-width pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-IQ4_NL-direct-confidence pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-Q8_0-direct-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-Q8_0-direct-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-Q8_0-direct bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=b5f351277278b16353a5f5ab501b22f67891c9b57725ac3fe34d7d670b3cb53e
+gen-Q8_0-ram-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-Q8_0-ram-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-Q8_0-ram bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=b5f351277278b16353a5f5ab501b22f67891c9b57725ac3fe34d7d670b3cb53e
+PASS Q8_0 RAM/direct token streams and logits bytes match
+gen-BF16-direct-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+gen-BF16-direct-hybrid-both pf_chunk=4096, prefill lengths=[9, 24, 512, 1536, 3072, 8192], chunks=[1, 1, 1, 1, 1, 2], 6 x 64 tokens exact
+logits-BF16-direct bytes=16389136 Q4LG 33x248320 fp16, finite/nonconstant rows, sha256=284502127f9cd5f442e347005bd0b87c117f9410d2aab76a3e99b9ed53b21794
+32k-IQ4_NL-direct-both pf_chunk=4096, prefill lengths=[32768], chunks=[8], 1 x 16 tokens exact
+32k-IQ4_NL-direct-hybrid-both pf_chunk=4096, prefill lengths=[32768], chunks=[8], 1 x 16 tokens exact
+Saved artifact checks passed.

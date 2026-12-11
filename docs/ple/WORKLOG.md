@@ -95,3 +95,25 @@ The script `exec`s serve.py with the configured API key and the production binar
   `k_moe_gu_silu_q8_pf<12>`, byte-identical resource usage in the production binary).
 
 13:10 AEST: PM verified all five remaining generation cases, committed the raw logs and signed off local features. See ACCEPTANCE.md. Production remains on the original pf8192 binary.
+
+### Second audit on `cafe772`
+
+- Started from a clean `feature/ple-direct-formats` at `cafe772`. The Linux CPU controls reproduced
+  the statx zero-field acceptance and both GGUF overlap directions. The two temp-directory runs
+  and logits artifact selftest passed before the GPU windows. [CPU evidence](gpu/logs/audit-cafe772/)
+- The first profiler measurement read a scratch buffer after graph execution. On the 12 GB profile
+  that allocation is reused, so the measurement could change with later work in the graph. The
+  first window ended with exit 143 and the original service returned a real HTTP 200 completion.
+  The replacement probe uses RAM device history and tokens or the direct reader's staged row IDs.
+  [First window](gpu/logs/audit-cafe772/gpu-window-initial.log) ·
+  [First restoration](gpu/logs/audit-cafe772/service-initial.log)
+- The final exclusive GPU window ran the `81c898c` engine. The script selected the earlier
+  instrumented `cafe772` control. Its runtime SHA-256 matches the archived build log and the
+  control reproduced the history mismatch in both widths. The final engine matched the
+  independent row reference before warmup, before timing and after timing. Offline checks
+  confirmed the profiler output counts and rechecked the saved token streams and logits.
+  [Final window](gpu/logs/audit-cafe772/gpu-window.log) ·
+  [Artifact verification](gpu/logs/audit-cafe772/final-artifacts.log)
+- The final window exited 0. The original pf8192 launcher returned to active service, and a
+  subsequent chat completion returned HTTP 200 with eight output tokens.
+  [Service verification](gpu/logs/audit-cafe772/service-restored.log)

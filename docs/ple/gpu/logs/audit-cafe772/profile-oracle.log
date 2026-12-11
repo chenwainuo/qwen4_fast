@@ -1,0 +1,5 @@
+PASS before T=1: independent GGUF row resolver predicts EOS=0616b593f1b04028 seeded=3a9426ba8876ca9c
+PASS before T=8: independent GGUF row resolver predicts EOS=85f39ba79a1a881e seeded=ca8602f2dd54e9b5
+PASS after T=1: independent GGUF row resolver predicts EOS=0616b593f1b04028 seeded=3a9426ba8876ca9c
+PASS after T=8: independent GGUF row resolver predicts EOS=85f39ba79a1a881e seeded=ca8602f2dd54e9b5
+oracle_rc=0
