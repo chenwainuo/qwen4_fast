@@ -16,6 +16,7 @@ Supports:
   - POST /v1/search (optional privacy-first web search for the chat UI; stdlib DuckDuckGo HTML, opt-in only)
   - Qwen4 <think>...</think> -> OpenAI `reasoning_content` / Anthropic `thinking`
   - Qwen4 <tool_call><function=...><parameter=...> -> OpenAI `tool_calls` (multi-turn safe)
+  - Optional thinking budget (`--thinking-budget`, request `thinking_budget`): thinking that overruns is closed and answered
 """
 from __future__ import annotations
 
@@ -49,6 +50,10 @@ TOK_THINK_START = 248068        # <think>
 TOK_THINK_END = 248069          # </think>
 
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
+CONTEXT_MARGIN_TOKENS = 16      # Same headroom below --max-seq as the request paths and the engine keep
+# Thinking budget (--thinking-budget): what a reply keeps for its answer / tool call when thinking is cut short.
+THINK_BUDGET_MIN_ANSWER_TOKENS = 2048
+DEFAULT_THINK_BUDGET_NOTE = "I have thought enough; I will act now."
 VALID_DECODE_MODES = ("hybrid", "dflash2", "nospec")
 
 
@@ -662,6 +667,8 @@ class ServerContext:
         default_temp: Optional[float] = None,
         default_top_p: float = 0.95,
         default_top_k: int = 20,
+        thinking_budget: int = 0,
+        thinking_budget_note: str = "",
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -706,6 +713,14 @@ class ServerContext:
         self.id_tc_start = tok_id("<tool_call>", TOK_TOOL_CALL_START)
         self.id_tc_end = tok_id("</tool_call>", TOK_TOOL_CALL_END)
         self.stop_ids = sorted({self.id_im_end, self.id_eos})
+
+        # Thinking budget: 0 = off. The chat template renders an assistant turn as
+        # `<think>` + reasoning + `</think>` + content with nothing in between, so a forced close is the
+        # optional note (as the last words of the reasoning) followed by `</think>` alone.
+        self.thinking_budget = max(0, int(thinking_budget))
+        self.think_close_note_ids: List[int] = []
+        if thinking_budget_note:
+            self.think_close_note_ids = [int(x) for x in tokenizer.encode("\n\n" + thinking_budget_note, add_special_tokens=False)]
 
     def begin_request(self) -> None:
         with self._stats_lock:
@@ -810,6 +825,152 @@ class ServerContext:
         sd = body.get("seed")
         seed_i = int(sd) if (sd is not None and sd != "") else None
         return temp_f, top_p_f, top_k_i, seed_i
+
+    def extract_thinking_budget(
+        self,
+        body: Dict[str, Any],
+        starts_in_think: bool,
+    ) -> Optional[Tuple[int, float]]:
+        """Thinking budget for this reply as (tokens, answer temperature), or None when no budget applies.
+
+        First field present wins: `thinking_budget`, `thinking_token_budget`, `reasoning.max_tokens`,
+        `chat_template_kwargs.thinking_budget`, Anthropic `thinking.budget_tokens`; else --thinking-budget.
+        A value that is not a positive integer means no budget for this request.
+        """
+        if not starts_in_think:
+            return None
+        reasoning = body.get("reasoning")
+        ctk = body.get("chat_template_kwargs")
+        th = body.get("thinking")
+        budget: Any = self.thinking_budget
+        for raw in (
+            body.get("thinking_budget"),
+            body.get("thinking_token_budget"),
+            reasoning.get("max_tokens") if isinstance(reasoning, dict) else None,
+            ctk.get("thinking_budget") if isinstance(ctk, dict) else None,
+            th.get("budget_tokens") if isinstance(th, dict) else None,
+        ):
+            if raw is not None:
+                budget = raw
+                break
+        if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
+            return None
+        # The answer after a forced close is not thinking: use the non-thinking default unless the request set one
+        return budget, self.extract_sampling(body, starts_in_think=False)[0]
+
+    def stream_reply(
+        self,
+        prompt_ids: List[int],
+        max_tokens: int,
+        think_budget: Optional[Tuple[int, float]] = None,
+        mode: Optional[str] = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        seed: Optional[int] = None,
+    ) -> Iterable[Tuple[str, Any]]:
+        """`worker.stream_tokens` for one reply; with a thinking budget, one event stream over up to two generations."""
+        if think_budget is None:
+            return self.worker.stream_tokens(
+                prompt_ids, max_tokens, self.stop_ids,
+                mode=mode, temperature=temperature, top_p=top_p, top_k=top_k, seed=seed,
+            )
+        return self._stream_reply_budgeted(prompt_ids, max_tokens, think_budget, mode, temperature, top_p, top_k, seed)
+
+    def _stream_reply_budgeted(
+        self,
+        prompt_ids: List[int],
+        max_tokens: int,
+        think_budget: Tuple[int, float],
+        mode: Optional[str],
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        seed: Optional[int],
+    ) -> Iterable[Tuple[str, Any]]:
+        """
+        Generate at most `budget` tokens first. If that ends inside the thinking block, close the block and
+        generate again over prompt + thinking + close (the engine reads the prompt a second time), so the reply
+        still ends in an answer or a tool call. At most one forced close per reply: a thinking block the model re-opens
+        afterwards runs until max_tokens. Yields the same events as `worker.stream_tokens`; the close tokens are
+        yielded like generated ones, so every caller sees one reply and counts its tokens once.
+        """
+        budget, answer_temp = think_budget
+        # Room for the whole reply. Thinking never takes all of it: the answer keeps
+        # THINK_BUDGET_MIN_ANSWER_TOKENS, or half the room when the room is smaller than twice that.
+        room = min(max_tokens, max(1, self.max_seq - len(prompt_ids) - CONTEXT_MARGIN_TOKENS))
+        max_new = max(1, min(budget, max(room - THINK_BUDGET_MIN_ANSWER_TOKENS, room // 2)))
+        written: List[int] = []  # Exactly the tokens yielded so far; the next generation's prompt ends with them
+        phases: List[Tuple[int, Dict[str, Any]]] = []
+        in_think = True
+        in_tool = False
+        stopped = False
+        close_len = 0
+        temp = temperature
+        while True:
+            n_new = 0
+            stats: Dict[str, Any] = {}
+            gen = self.worker.stream_tokens(
+                prompt_ids + written if written else prompt_ids, max_new, self.stop_ids,
+                mode=mode, temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
+            )
+            try:
+                for ev_type, payload in gen:
+                    if ev_type == "done":
+                        stats = payload
+                        break
+                    # A speculative burst must not carry the reply past max_new: drop what would
+                    keep = payload[:max_new - n_new]
+                    if not keep:
+                        continue
+                    for tid in keep:
+                        if tid in self.stop_ids:
+                            stopped = True
+                        elif in_tool:
+                            in_tool = tid != self.id_tc_end
+                        elif tid == self.id_think_start:
+                            in_think = True
+                        elif tid == self.id_think_end:
+                            in_think = False
+                        elif tid == self.id_tc_start:
+                            in_tool = True
+                    n_new += len(keep)
+                    written.extend(keep)
+                    yield ("tokens", keep)
+            finally:
+                gen.close()  # Releases the engine lock (and drains a cancelled generation) before the next one
+            phases.append((n_new, stats))
+            left = room - len(written)
+            if stopped or n_new < max_new or left <= 0:
+                break
+            if in_think and not close_len and left > 1:
+                # Budget reached mid-thought, with room for a close and at least one token after it.
+                # Leave the note out when it would not leave the answer a token.
+                close_ids = (self.think_close_note_ids if left > len(self.think_close_note_ids) + 1 else []) + [self.id_think_end]
+                close_len = len(close_ids)
+                written.extend(close_ids)
+                yield ("tokens", close_ids)
+                in_think = False
+                temp = answer_temp
+            max_new = max(1, room - len(written))
+        if len(phases) == 1:
+            yield ("done", phases[0][1])
+            return
+        # One reply: the first generation's prefill rate, every output token counted once
+        dec_sec = sum(n / float(st.get("decode_tps") or 0.0) for n, st in phases if float(st.get("decode_tps") or 0.0) > 0.0)
+        n_gen = max(1, sum(n for n, _ in phases))
+        (n_first, st_first), (n_last, st_last) = phases[0], phases[-1]
+        sys.stderr.write(
+            f"[gen] thinking-budget think_budget_hit={1 if close_len else 0} budget={budget} room={room} "
+            f"phase1={n_first} close={close_len} phase2={n_last} "
+            f"phase2_prefill={float(st_last.get('prefill_tps', 0.0)):.0f} tok/s\n"
+        )
+        yield ("done", {
+            "completion_tokens": len(written),
+            "prefill_tps": float(st_first.get("prefill_tps", 0.0)),
+            "decode_tps": (n_gen / dec_sec) if dec_sec > 0.0 else 0.0,
+            "avg_accept": sum(n * float(st.get("avg_accept", 1.0)) for n, st in phases) / n_gen,
+        })
 
     def encode_chat(
         self,
@@ -1346,6 +1507,7 @@ def make_handler(ctx: ServerContext):
 
             max_tokens = min(max_tokens, max(1, ctx.max_seq - prompt_tok_count - 16))
             sampling = ctx.extract_sampling(body, starts_in_think=starts_in_think)
+            think_budget = ctx.extract_thinking_budget(body, starts_in_think)
             req_mode = ctx.extract_mode(body)
             if stream:
                 self._handle_stream(
@@ -1353,6 +1515,7 @@ def make_handler(ctx: ServerContext):
                     max_tokens, starts_in_think, tools, stop_strings, include_usage,
                     sampling=sampling,
                     req_mode=req_mode,
+                    think_budget=think_budget,
                 )
             else:
                 self._handle_non_stream(
@@ -1360,6 +1523,7 @@ def make_handler(ctx: ServerContext):
                     max_tokens, starts_in_think, tools, stop_strings,
                     sampling=sampling,
                     req_mode=req_mode,
+                    think_budget=think_budget,
                 )
 
         def _handle_search(self) -> None:
@@ -1536,6 +1700,7 @@ def make_handler(ctx: ServerContext):
                 return
 
             s_temp, s_top_p, s_top_k, s_seed = ctx.extract_sampling(body, starts_in_think=starts_in_think)
+            think_budget = ctx.extract_thinking_budget(body, starts_in_think)
             req_mode = ctx.extract_mode(body)
 
             if not stream:
@@ -1552,8 +1717,8 @@ def make_handler(ctx: ServerContext):
                 ctx.begin_request()
                 try:
                     try:
-                        for ev_type, payload in ctx.worker.stream_tokens(
-                            prompt_ids, max_tokens, ctx.stop_ids,
+                        for ev_type, payload in ctx.stream_reply(
+                            prompt_ids, max_tokens, think_budget,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                         ):
                             if ev_type == "done":
@@ -1689,8 +1854,8 @@ def make_handler(ctx: ServerContext):
 
             ctx.begin_request()
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(
-                    prompt_ids, max_tokens, ctx.stop_ids,
+                for ev_type, payload in ctx.stream_reply(
+                    prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                 ):
                     if ev_type == "done":
@@ -1847,6 +2012,7 @@ def make_handler(ctx: ServerContext):
                 return
 
             s_temp, s_top_p, s_top_k, s_seed = ctx.extract_sampling(body, starts_in_think=starts_in_think)
+            think_budget = ctx.extract_thinking_budget(body, starts_in_think)
             req_mode = ctx.extract_mode(body)
 
             if not stream:
@@ -1857,8 +2023,8 @@ def make_handler(ctx: ServerContext):
                 ctx.begin_request()
                 try:
                     try:
-                        for ev_type, payload in ctx.worker.stream_tokens(
-                            prompt_ids, max_tokens, ctx.stop_ids,
+                        for ev_type, payload in ctx.stream_reply(
+                            prompt_ids, max_tokens, think_budget,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                         ):
                             if ev_type == "done":
@@ -1963,8 +2129,8 @@ def make_handler(ctx: ServerContext):
 
             ctx.begin_request()
             try:
-                for ev_type, payload in ctx.worker.stream_tokens(
-                    prompt_ids, max_tokens, ctx.stop_ids,
+                for ev_type, payload in ctx.stream_reply(
+                    prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                 ):
                     if ev_type == "done":
@@ -2060,6 +2226,7 @@ def make_handler(ctx: ServerContext):
             include_usage: bool,
             sampling: Tuple[float, float, int, Optional[int]] = (0.0, 1.0, 0, None),
             req_mode: Optional[str] = None,
+            think_budget: Optional[Tuple[int, float]] = None,
         ) -> None:
             self.send_response(200)
             self._send_cors()
@@ -2106,8 +2273,8 @@ def make_handler(ctx: ServerContext):
             ctx.begin_request()
             try:
                 s_temp, s_top_p, s_top_k, s_seed = sampling
-                for ev_type, payload in ctx.worker.stream_tokens(
-                    prompt_ids, max_tokens, ctx.stop_ids,
+                for ev_type, payload in ctx.stream_reply(
+                    prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                 ):
                     if ev_type == "done":
@@ -2290,6 +2457,7 @@ def make_handler(ctx: ServerContext):
             stop_strings: List[str],
             sampling: Tuple[float, float, int, Optional[int]] = (0.0, 1.0, 0, None),
             req_mode: Optional[str] = None,
+            think_budget: Optional[Tuple[int, float]] = None,
         ) -> None:
             in_think = starts_in_think
             in_tool = False
@@ -2305,8 +2473,8 @@ def make_handler(ctx: ServerContext):
             try:
                 try:
                     s_temp, s_top_p, s_top_k, s_seed = sampling
-                    for ev_type, payload in ctx.worker.stream_tokens(
-                        prompt_ids, max_tokens, ctx.stop_ids,
+                    for ev_type, payload in ctx.stream_reply(
+                        prompt_ids, max_tokens, think_budget,
                         mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                     ):
                         if ev_type == "done":
@@ -2443,6 +2611,8 @@ def main() -> None:
     ap.add_argument("--default-temp", type=float, default=None, help="Override default sampling temperature when omitted by client (default: Qwen4 official 1.0 thinking / 0.7 non-thinking)")
     ap.add_argument("--default-top-p", type=float, default=0.95, help="Default top_p when omitted by client (Qwen4 official: 0.95)")
     ap.add_argument("--default-top-k", type=int, default=20, help="Default top_k when omitted by client (Qwen4 official: 20)")
+    ap.add_argument("--thinking-budget", type=int, default=0, help="Thinking tokens allowed per reply before the server closes the thinking block and lets the model answer (default: 0 = off; a request can set its own with `thinking_budget`)")
+    ap.add_argument("--thinking-budget-note", default=DEFAULT_THINK_BUDGET_NOTE, help="Sentence written at the end of thinking that the budget cuts short ('' = none)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
 
@@ -2558,6 +2728,8 @@ def main() -> None:
         default_temp=args.default_temp,
         default_top_p=args.default_top_p,
         default_top_k=args.default_top_k,
+        thinking_budget=args.thinking_budget,
+        thinking_budget_note=args.thinking_budget_note,
     )
     httpd.RequestHandlerClass = make_handler(ctx)
 
@@ -2587,7 +2759,8 @@ def main() -> None:
         f"  Model ID : {args.model_id}\n"
         f"  Backend  : {backend_desc}\n"
         f"  Context  : {eff_max_seq:,} tok · Mode: {args.mode} · reasoning={args.reasoning_effort}\n"
-        f"  Sampling : {samp_desc}\n",
+        f"  Sampling : {samp_desc}\n"
+        + (f"  Thinking : budget {ctx.thinking_budget:,} tok per reply, then a forced close\n" if ctx.thinking_budget > 0 else ""),
         flush=True,
     )
     if args.open:
