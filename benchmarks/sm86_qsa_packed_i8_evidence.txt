@@ -1,0 +1,122 @@
+sm86 QSA INT8 prefill dequantization
+======================================
+
+Test date: 2026-12-12 (UTC+10)
+Device: NVIDIA GeForce RTX 3080 Ti (sm_86)
+Build: CUDA 13.5, GCC 14, -O3 --use_fast_math, compute_86/sm_86
+Model config: IQ3_XXS GSQ RCO, INT8 KV, IQ4_NL PLE in RAM, DFlash2 loaded
+
+Every timed and phase engine log reports pf_chunk=8192. This benchmark-only
+chunk differs from the upstream 4,096-token tier default and was identical
+between the two variants.
+
+The packed conversion is restricted to sm86 INT8 multi-token prefill
+outside verify (`!exact_path`, host positions, B>64). For each signed code
+`c`, it forms `1024 + (uint8(c) ^ 128)`, extracts the FP16 mantissa bits, and
+subtracts 1152 in packed half arithmetic. All 256 possible INT8 values
+produce the same FP16 bits as the original scalar conversion, before the
+original per-32-dimension FP16 scale multiply.
+
+Exactness on the measured binary:
+- Four deterministic attention fixtures at positions 0, 2046, 8079, and
+  40958, with dense and sparse selection, matched all 532,512 FP32
+  accumulators, softmax maxima, and sums in each case.
+- After a real 8,192-token and a real 40,962-token prefill, all 248,320
+  FP32 vocabulary logits matched:
+    8192 tokens  SHA-256 50302e1211ea5b91a05fe4bc1a60913e9500b81f7bff0c2e5086d41841f95b39
+    40962 tokens SHA-256 728fadadf0b72ed27d5479b26c42d8df48f3c0721636746f481fa0a7c40dac5d
+- Every paired generation in the matrix matched by token IDs, mode, and
+  request. The repeated 8K and 40K runs and the short prose runs matched
+  across nospec, DFlash2, and hybrid in both variants.
+- Acceptance was unchanged. Ready logs report the same 11.48 GiB VRAM use
+  and 5548 resident experts for both variants.
+
+Primary timings use three paired rounds with alternating variant order at
+pf_chunk=8192. Percentages below distinguish the ratio of three-sample
+medians from the mean of the three paired ratios.
+
+End-to-end long prompts, requiring 384 new tokens:
+                    Median-ratio    Paired-mean
+  40962 nospec      +0.90%          +0.82%
+  40962 DFlash2     +1.01%          +0.78%
+  40962 hybrid      +1.09%          +0.93%
+  8192 nospec       +0.92%          +0.69%
+Median prefill values are 5,252.9 -> 5,300.0, 5,216.6 -> 5,269.5, and
+5,205.2 -> 5,261.7 tok/s at 40,962 tokens, and 5,350.8 -> 5,400.0 tok/s at
+8,192. TTFT median ratios are -0.88%, -1.00%, -1.07%, and -0.92%.
+Each packed long-prefill sample was faster in all three pairs.
+
+Long-context phase attribution (one pair at pf_chunk=8192, attention
+product kernel only):
+  Prompt tokens    Control     Packed     Difference
+  8192             218.443     204.225    -6.51%
+  40962            1239.642    1160.026   -6.42%
+The gate kernel is included in the adjacent event interval and changed
+from 5.163 to 5.159 ms at 8,192 tokens and from 25.694 to 25.780 ms at
+40,962. The upstream `qsa.out` interval is a different boundary: it
+starts after the gate and covers the attention output projection.
+
+Decode medians (median ratio / paired mean):
+  40962 nospec   +0.52% / +0.10%
+  40962 DFlash2  +0.61% / +0.19%
+  40962 hybrid   -0.72% / -0.80%
+  8192 nospec    +0.21% / +0.09%
+
+Short 36-token prose, 384 new tokens (median ratio / paired mean):
+  nospec:   prefill +0.04% / +0.22%; decode +0.27% / +0.22%
+  DFlash2:  prefill -0.16% / -0.85%; decode +0.44% / -0.09%
+  hybrid:   prefill +0.15% / +1.31%; decode -1.03% / +0.60%
+
+The first round also ran the four standard IQ board prompts and all 16
+stock A2A prompts (six categories) in all three modes; every token stream
+and acceptance value matched. Its one-sample short-prompt decode medians
+were 0.00% for nospec, -0.06% for DFlash2, and -0.27% for hybrid. The
+worst one-sample result was -4.57% for the stock four-prompt edit prompt
+in hybrid. It had equal input, output, acceptance, prefill throughput,
+and TTFT; its generation took 0.399 s rather than 0.388 s. That result
+did not repeat as a median loss and is recorded as a single-sample
+outlier rather than a sustained regression.
+
+This conversion is therefore a narrow, numerically exact replacement for
+the scalar INT8-to-FP16 expansion in sm86 multi-token INT8 KV prefill. It
+retains the original loads, scale application, sparse order, online
+softmax, and FP16 tensor-core products. It does not exercise or change
+the verify/decode attention path.
+
+Compile-only resource audit for the release kernel specializations:
+  Arch   Control registers  Packed registers  Stack/spills  Shared memory
+  sm_80  68                 69                0             24,224 B
+  sm_86  70                 69                0             24,224 B
+  sm_89  70                 69                0             24,224 B
+  sm_90  56                 56                0             24,224 B
+  sm_120 86                 86                0             24,224 B
+The runtime condition gates the packed specialization to sm_86.
+
+
+40K hybrid follow-up (8 new pairs, analyzed separately from the original 3)
+============================================================================
+Same sm86 benchmark binary and runtime selector, SHA-256
+d1d01d63dbd9c2a22a8de323e60e2c578162f6138715531df246c34c97614c59.
+A = scalar reference, B = packed candidate. Fresh process per arm, 10 seconds
+between arms, 4 AB and 4 BA pairs. Each arm ran the same 40,962-token DFlash2
+request first, then the timed hybrid request (384 greedy tokens each).
+All 16 hybrid sequences matched the original token hash and acceptance 2.775.
+
+pair order baseline_pf candidate_pf pf_delta% baseline_dec candidate_dec dec_delta%
+1 AB 5272.2 5319.6 0.899 263.2 262.3 -0.342
+2 BA 5246.4 5305.7 1.13 261.7 259.8 -0.726
+3 AB 5245.3 5302.5 1.091 261.3 256.3 -1.914
+4 BA 5238.2 5301.1 1.201 260.3 261.0 0.269
+5 AB 5226.8 5294.2 1.29 260.2 259.5 -0.269
+6 BA 5241.9 5299.0 1.089 260.7 261.0 0.115
+7 AB 5242.0 5293.2 0.977 260.4 260.9 0.192
+8 BA 5238.9 5300.4 1.174 261.5 261.9 0.153
+
+Mean paired percent changes with approximate two-sided 95% paired t intervals
+(8 differences, 7 degrees of freedom, one GPU and one prompt):
+  prefill +1.11% [+1.00%, +1.21%], eight faster; AB +1.06%, BA +1.15%.
+  decode  -0.32% [-0.93%, +0.29%], four faster, four slower.
+Prefill is reproducibly faster on this workload. The decode interval includes
+zero and lies within the practical band of +/-1.5% for the mean. One individual
+pair was -1.91%. This does not establish a directional decode regression.
+Mean TTFT was 7.818 -> 7.733 s; full request time was 9.286 -> 9.205 s.
