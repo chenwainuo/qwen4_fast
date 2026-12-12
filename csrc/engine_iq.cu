@@ -12,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +42,20 @@
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
 #include "sampling.cuh"
+
+// ---------------------------------------------------------------------------------------
+// Generation cancellation: the Python server sends SIGUSR1 when the HTTP client disappears
+// mid-stream, so the decode loop can break at the next step instead of burning the remaining
+// max_new tokens while the single engine lock is held (see tools/serve.py request_cancel()).
+#if defined(SIGUSR1)
+static volatile std::sig_atomic_t g_q4_cancel_req = 0;
+static void q4_on_cancel_signal(int) { g_q4_cancel_req = 1; }
+static inline bool q4_cancel_pending() {
+    if (g_q4_cancel_req == 0) return false;
+    g_q4_cancel_req = 0;
+    return true;
+}
+#endif
 
 using namespace q4iq;
 
@@ -2855,6 +2870,9 @@ struct Qwen4IQEngine {
         PoolGuard _pg(cpu_pool, hybrid_offload);
         int ns_steps = 0;
         while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+#if defined(SIGUSR1)
+            if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
+#endif
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
             cudaGraphExec_t g = (cur_pos + 1 > 2051) ? graph_t1_sparse : graph_t1_dense;
@@ -2984,6 +3002,9 @@ struct Qwen4IQEngine {
         }
 
         while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
+#if defined(SIGUSR1)
+            if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
+#endif
             int T = 8;
             bool got_lookup = false;
             SuffixHintIQ suf_hint{};
@@ -3491,6 +3512,12 @@ int main(int argc, char** argv) {
         double wp = 0.0, wd = 0.0, wa = 1.0;
         eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
         if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
+#if defined(SIGUSR1)
+        // Advertise cancellation so tools/serve.py knows SIGUSR1 is safe to send.
+        std::signal(SIGUSR1, q4_on_cancel_signal);
+        printf("CAPS cancel_sigusr1\n");
+        fflush(stdout);
+#endif
         printf("READY\n");
         fflush(stdout);
         std::string line;

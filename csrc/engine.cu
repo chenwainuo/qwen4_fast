@@ -14,6 +14,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cublasLt.h>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -58,6 +59,20 @@
 #include "kernels_w23_pf.cuh"
 #include "sampling.cuh"
 #include "kernels_w24_jmeans_topk.cuh"
+
+// ---------------------------------------------------------------------------------------
+// Generation cancellation: the Python server sends SIGUSR1 when the HTTP client disappears
+// mid-stream, so the decode loop can break at the next step instead of burning the remaining
+// max_new tokens while the single engine lock is held (see tools/serve.py request_cancel()).
+#if defined(SIGUSR1)
+static volatile std::sig_atomic_t g_q4_cancel_req = 0;
+static void q4_on_cancel_signal(int) { g_q4_cancel_req = 1; }
+static inline bool q4_cancel_pending() {
+    if (g_q4_cancel_req == 0) return false;
+    g_q4_cancel_req = 0;
+    return true;
+}
+#endif
 
 #define CUBLAS_CHECK(call)                                                        \
     do {                                                                          \
@@ -4133,6 +4148,9 @@ struct Qwen4Engine {
         cudaGraphExec_t b1_g = use_short_graph ? graph_b1_short : graph_b1;
         auto t0 = std::chrono::high_resolution_clock::now();
         for (int step = 1; step < max_new_tokens; ++step) {
+#if defined(SIGUSR1)
+            if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
+#endif
             if (stop_ids.count(next_tok)) break;
             sync_ple_prev2(hist);
             set_pos_async(pos);
@@ -4311,6 +4329,9 @@ struct Qwen4Engine {
         auto t0 = std::chrono::high_resolution_clock::now();
 
         while ((int)gen.size() < max_new_tokens && !stop_ids.count(anchor_tok)) {
+#if defined(SIGUSR1)
+            if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
+#endif
             // Wave 24C/25: O(1) Full-context longest suffix match (4..16-gram) over [hist..., anchor_tok]!
             //   - match_len >= suffix_ngram (default 12): exact verbatim 0-draft bypass!
             //   - 6 <= match_len < suffix_ngram: grafted into Lattice-DDTree (cures 2K DFlash2 window blindness!)
@@ -5714,6 +5735,12 @@ int main(int argc, char** argv) {
     if (serve_stdin) {
         const auto default_stops = eng.stop_ids;
         const auto default_sample = eng.sample_cfg;
+#if defined(SIGUSR1)
+        // Advertise cancellation so tools/serve.py knows SIGUSR1 is safe to send.
+        std::signal(SIGUSR1, q4_on_cancel_signal);
+        printf("CAPS cancel_sigusr1\n");
+        fflush(stdout);
+#endif
         printf("READY\n");
         fflush(stdout);
         std::string line;
