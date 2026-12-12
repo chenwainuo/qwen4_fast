@@ -2379,20 +2379,23 @@ struct Qwen4IQEngine {
                         return n_btiles;
                     };
 
-                    // 1. Kick off Batch 0 DMA on stream_copy FIRST so it overlaps 100% behind HOT VRAM MoE!
-                    int n_batches = (n_cold_act + PF_STAGE_CAP - 1) / PF_STAGE_CAP;
-                    int next_ntiles = 0;
-                    if (n_batches > 0) {
-                        next_ntiles = stage_cold_batch(0, 0, std::min(PF_STAGE_CAP, n_cold_act));
-                    }
-
-                    // 2. Upload HOT tiles and launch HOT VRAM MoE on stream (overlapped with Batch 0 DMA!)
+                    // Queue HOT metadata first: on the measured GPU, cold DMA delayed its upload.
                     if (n_hot_tiles > 0) {
                         hot_exp[3 * PF_TILE_CAP] = n_hot_tiles;
                         CUDA_CHECK(cudaMemcpyAsync(d_tile_exp,   hot_exp,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(d_tile_start, hot_start, n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(d_tile_cnt,   hot_cnt,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(d_n_tiles,    &hot_exp[3 * PF_TILE_CAP], sizeof(int), cudaMemcpyHostToDevice, stream));
+                    }
+                    // 1. Stage the first cold batch on stream_copy for overlap with HOT compute.
+                    int n_batches = (n_cold_act + PF_STAGE_CAP - 1) / PF_STAGE_CAP;
+                    int next_ntiles = 0;
+                    if (n_batches > 0) {
+                        next_ntiles = stage_cold_batch(0, 0, std::min(PF_STAGE_CAP, n_cold_act));
+                    }
+
+                    // 2. Launch HOT VRAM MoE on stream while Batch 0 is staging.
+                    if (n_hot_tiles > 0) {
                         int hot_grid = std::max(1, n_hot_tiles);
                         if (use_stile_gu) {
                             #define CALL_MOE_GU_HOT(GT) k_moe_gu_silu_s8tc_pf_stile<GT><<<dim3(hot_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off)
