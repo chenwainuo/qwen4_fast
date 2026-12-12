@@ -1,0 +1,11 @@
+PASS statx rc=0 mask=0x2000 mem=4 offset=512: 4096
+PASS statx rc=0 mask=0x2000 mem=8192 offset=512: 8192
+PASS statx rc=0 mask=0x2000 mem=4096 offset=16384: 16384
+PASS statx rc=0 mask=0x2000 mem=131072 offset=512: unsupported direct-I/O alignment (memory=131072, offset=512): /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf
+PASS statx rc=0 mask=0x2000 mem=4096 offset=768: unsupported direct-I/O alignment (memory=4096, offset=768): /home/vincenty/.qwen4_fast/models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf
+PASS statx rc=0 mask=0x0 mem=0 offset=0: 4096
+PASS statx rc=-1 mask=0x2000 mem=0 offset=0: 4096
+FAIL statx rc=0 mask=0x2000 mem=0 offset=0: 4096
+FAIL statx rc=0 mask=0x2000 mem=8 offset=0: 4096
+FAIL statx rc=0 mask=0x2000 mem=0 offset=512: 4096
+statx_rc=1

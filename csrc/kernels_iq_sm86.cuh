@@ -1841,17 +1841,23 @@ __global__ void __launch_bounds__(32) k_swiglu_512_to_q8(
 }
 
 // ============================================================================
-// 6. Zero-Copy UVA IQ4_NL PLE N-Gram Lookup (11.52 GB pinned host RAM!)
-//    Exact Qwen4 PLE n-gram hash matching modeling_qwen4_moe.py & kernels_ops.cuh!
+// 6. PLE N-Gram Lookup — unified kernel for all table formats and both I/O modes!
+//    RAM mode (--ple-io ram):   full table in zero-copy UVA pinned RAM, hash on GPU.
+//    direct mode (--ple-io direct): rows staged by the CPU (O_DIRECT) into a pinned
+//    buffer laid out [B*16 rows]; multipliers==nullptr selects the staged slot index.
+//    Exact Qwen4 PLE n-gram hash matching modeling_qwen4_moe.py (former
+//    k_ple_iq4_nl_lookup; IQ4_NL math preserved bit for bit).
 //    Grid: (B, 16), Block: (128) -> 1 block per (b, head), 1 thread per dim 0..127!
 // ============================================================================
-__global__ void __launch_bounds__(128) k_ple_iq4_nl_lookup(
-    const int64_t* __restrict__ token_ids,     // [B]
+__global__ void __launch_bounds__(128) k_ple_lookup_iq(
+    const uint8_t* __restrict__ ple_base,      // RAM: [rows, row_bytes] table | direct: staged rows
+    uint32_t ple_fmt,                          // PLE_FMT_IQ4_NL / Q8_0 / BF16
+    uint32_t ple_row_bytes,                    // 72 / 136 / 256
+    const int64_t* __restrict__ multipliers,   // RAM mode only (nullptr -> direct staged slot)
+    const int64_t* __restrict__ offsets,
+    const int64_t* __restrict__ vocab_sizes,
     const int64_t* __restrict__ prev_toks,     // [2] (t-2, t-1 before current batch)
-    const int64_t* __restrict__ multipliers,   // [3]
-    const int64_t* __restrict__ offsets,       // [16]
-    const int64_t* __restrict__ vocab_sizes,   // [16]
-    const block_iq4_nl* __restrict__ ple_tbl,  // [160003584, 4] in zero-copy UVA pinned RAM!
+    const int64_t* __restrict__ token_ids,     // [B]
     __nv_bfloat16* __restrict__ ple_emb_out,   // [B, 2048]
     const TreeSpecIQ* __restrict__ tree_spec = nullptr
 ) {
@@ -1859,33 +1865,49 @@ __global__ void __launch_bounds__(128) k_ple_iq4_nl_lookup(
     int h = blockIdx.y; // 0..15 (0..7 = 2-gram, 8..15 = 3-gram)
     int d = threadIdx.x; // 0..127
 
-    int64_t t0 = token_ids[b];
-    int64_t t1, t2;
-    if (tree_spec != nullptr && !tree_spec->is_linear) {
-        int p0 = (int)tree_spec->ple_prev[b][0];
-        int p1 = (int)tree_spec->ple_prev[b][1];
-        t2 = (p0 >= 0) ? token_ids[p0] : prev_toks[2 + p0];
-        t1 = (p1 >= 0) ? token_ids[p1] : prev_toks[2 + p1];
+    uint64_t row;
+    if (multipliers != nullptr) {
+        int64_t t0 = token_ids[b];
+        int64_t t1, t2;
+        if (tree_spec != nullptr && !tree_spec->is_linear) {
+            int p0 = (int)tree_spec->ple_prev[b][0];
+            int p1 = (int)tree_spec->ple_prev[b][1];
+            t2 = (p0 >= 0) ? token_ids[p0] : prev_toks[2 + p0];
+            t1 = (p1 >= 0) ? token_ids[p1] : prev_toks[2 + p1];
+        } else {
+            t1 = (b >= 1) ? token_ids[b - 1] : prev_toks[1];
+            t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_toks[1] : prev_toks[0]);
+        }
+        if (t1 == PLE_EOS_ID) t2 = PLE_EOS_ID;
+
+        int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
+        if (h >= 8) mixed ^= (t2 * multipliers[2]);
+        int64_t vs = vocab_sizes[h];
+        int64_t rem = mixed % vs;
+        if (rem < 0) rem += vs;
+        row = (uint64_t)(rem + offsets[h]);
     } else {
-        t1 = (b >= 1) ? token_ids[b - 1] : prev_toks[1];
-        t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_toks[1] : prev_toks[0]);
+        row = (uint64_t)b * PLE_NUM_HEADS + h;  // direct mode: staged row slot
     }
-    if (t1 == PLE_EOS_ID) t2 = PLE_EOS_ID;
 
-    int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
-    if (h >= 8) mixed ^= (t2 * multipliers[2]);
-    int64_t vs = vocab_sizes[h];
-    int64_t rem = mixed % vs;
-    if (rem < 0) rem += vs;
-    int64_t row = rem + offsets[h];
-
-    int blk = d >> 5;
-    int inb = d & 31;
-    const block_iq4_nl* bp = ple_tbl + (size_t)row * 4 + blk;
-    float scale = __half2float(bp->d);
-    uint8_t byte_q = bp->qs[inb & 15];
-    int nib = (inb < 16) ? (byte_q & 0xF) : (byte_q >> 4);
-    float val = scale * (float)kvalues_iq4nl[nib];
+    const uint8_t* row_ptr = ple_base + row * ple_row_bytes;
+    float val;
+    if (ple_fmt == PLE_FMT_BF16) {
+        uint16_t bits = (uint16_t)row_ptr[(size_t)d * 2] | ((uint16_t)row_ptr[(size_t)d * 2 + 1] << 8);
+        val = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
+    } else {
+        int blk = d >> 5;
+        int inb = d & 31;
+        const uint8_t* bp = row_ptr + (size_t)blk * ((ple_fmt == PLE_FMT_Q8_0) ? 34 : 18);
+        float scale = __half2float(*reinterpret_cast<const __half*>(bp));
+        if (ple_fmt == PLE_FMT_IQ4_NL) {
+            uint8_t byte_q = bp[2 + (inb & 15)];
+            int nib = (inb < 16) ? (byte_q & 0xF) : (byte_q >> 4);
+            val = scale * (float)kvalues_iq4nl[nib];
+        } else {
+            val = scale * (float)(int8_t)bp[2 + inb];
+        }
+    }
     ple_emb_out[(size_t)b * PLE_IN_DIM + h * PLE_HEAD_DIM + d] = __float2bfloat16(val);
 }
 

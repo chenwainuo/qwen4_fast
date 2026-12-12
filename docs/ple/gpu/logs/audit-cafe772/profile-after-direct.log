@@ -1,0 +1,20 @@
+GPU: NVIDIA GeForce RTX 3080 Ti (sm_86, 80 SMs, 11.65 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.68 GiB s8tc_packed + compact DF2-Q4 LM) in 1.75s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+PLE IQ4_NL table (10.73 GiB on disk) via direct I/O (fd 40, alg 4096 B): staging 4.5 MiB/batch, page cache bypassed, table NOT resident in RAM (0.00s)
+Experts resident: 6167/10240 (60.2% VRAM = 6.75 GiB, Hybrid-CPU+DMA RAM = 11.28 GiB, profile=yes, AVX2+AdaptCache) loaded in 8.93s
+Wave 9 Hybrid Offload ON: 10 CPU threads (AVX2+FMA exact-INT8) + 6167-slot Adaptive VRAM Cache + 2x32 DMA Prefill Staging
+Ready! max_seq=131072 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 11.48 / 11.65 GiB (0.17 GiB free)
+CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=4096, commit[1..8], DFlash2+Verify mega, df_vocab=98304, Lattice-DDTree ON)!
+  [PROFILE] T=1 dense (graph)     : 7.251 ms GPU graph time
+  [PROFILE PLE] T=1 first=3a9426ba8876ca9c timed=3a9426ba8876ca9c after=3a9426ba8876ca9c
+  [PROFILE] T=8 verify (graph)    : 9.256 ms GPU graph time
+  [PROFILE PLE] T=8 first=ca8602f2dd54e9b5 timed=ca8602f2dd54e9b5 after=ca8602f2dd54e9b5
+  [PROFILE] DFlash2 draft (graph) : 0.813 ms GPU graph time
+  [PROFILE] commit(acc=5, graph)  : 0.298 ms GPU graph time
+=== PROMPT_IDX 0 (9 tokens) ===
+[NOSPEC]  4 tokens | 121.9 tok/s | prefill=303.7 tok/s (ttft=0.030s) | first 16 ids: 13 198 13 198
+ALL_NOSPEC_IDS:13,198,13,198
+
+engine_rc=0

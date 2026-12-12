@@ -1,0 +1,3 @@
+Compared stack and local bytes across 686 sm_86 functions
+_ZN4q4iq19k_moe_gu_silu_q8_pfILi12EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm: STACK:8 LOCAL:0 (baseline and final)
+_ZN4q4iq15k_ple_lookup_iqEPKhjjPKlS3_S3_S3_S3_P13__nv_bfloat16PKNS_10TreeSpecIQE: STACK:0 LOCAL:0 (baseline and final)

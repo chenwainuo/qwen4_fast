@@ -1,0 +1,8 @@
+SELFTEST PASS: rejected 'empty' (size 0 != 32)
+SELFTEST PASS: rejected 'truncated' (size 31 != 32)
+SELFTEST PASS: rejected 'oversized' (size 33 != 32)
+SELFTEST PASS: rejected 'missing' (missing)
+SELFTEST PASS: accepted exact-size artifact
+SELFTEST PASS: three empty logits cannot satisfy Gate B
+SELFTEST ALL PASS
+selftest_rc=0

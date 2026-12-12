@@ -1,0 +1,4 @@
+active
+launcher=/mnt/ssassd/Projects/qwen4_fast/run-iq3-xxs-gsq-rco-128k-pf8192.sh
+HTTP 200 chat.completion model= qwen4-35b-a3b completion_tokens= 8
+service_check_rc=0

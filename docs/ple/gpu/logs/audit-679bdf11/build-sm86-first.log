@@ -1,0 +1,19 @@
+679bdf11e73541815e591cc4aba99a91acc0fea6
+5ad1dc9b16e14a30c94de3a7f747c453055ccd07fdb8abdeeff0514b440379f6  csrc/engine_iq.cu
+665a1b0ab1f22e4d707baffdd2c9d03bb93945f6fb7e4fc3afec3ad3396c4818  csrc/ple_table_iq.hpp
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2026 NVIDIA Corporation
+Built on Thu_Nov_26_13:04:48_PST_2026
+Cuda compilation tools, release 13.5, V13.5.79
+Build cuda_13.5.r13.5/compiler.39514324_0
+g++-14 (GCC) 14.3.1 20260214
+name, compute_cap, driver_version
+NVIDIA GeForce RTX 3080 Ti, 8.6, 620.85.02
++ nvcc -ccbin /usr/bin/g++-14 -O3 -std=c++17 --use_fast_math -Icsrc -gencode arch=compute_86,code=sm_86 csrc/engine_iq.cu -lcublas -o /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11/qwen4_fast_iq_sm86
++ rc=0
++ set +x
+nvcc_rc=0
+8963e2253656ebe6b6e8c59eedfc225251d9cd302252b45fb5586cb5d6fa6127  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11/qwen4_fast_iq_sm86
+size=5783864 bytes
+ Function _ZN4q4iq15k_ple_lookup_iqEPKhjjPKlS3_S3_S3_S3_P13__nv_bfloat16PKNS_10TreeSpecIQE:
+  REG:26 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:424 TEXTURE:0 SURFACE:0 SAMPLER:0

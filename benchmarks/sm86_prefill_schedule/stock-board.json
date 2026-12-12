@@ -1,0 +1,105 @@
+{
+  "pass": true,
+  "cases": [
+    {
+      "prompt": "prose",
+      "generated_counts": {
+        "nospec": 256,
+        "dflash2": 256,
+        "hybrid": 256
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    },
+    {
+      "prompt": "code",
+      "generated_counts": {
+        "nospec": 256,
+        "dflash2": 256,
+        "hybrid": 256
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    },
+    {
+      "prompt": "json",
+      "generated_counts": {
+        "nospec": 256,
+        "dflash2": 256,
+        "hybrid": 256
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    },
+    {
+      "prompt": "edit",
+      "generated_counts": {
+        "nospec": 212,
+        "dflash2": 212,
+        "hybrid": 212
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    },
+    {
+      "prompt": "ple_1",
+      "generated_counts": {
+        "nospec": 256,
+        "dflash2": 256,
+        "hybrid": 256
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    },
+    {
+      "prompt": "ple_2",
+      "generated_counts": {
+        "nospec": 256,
+        "dflash2": 256,
+        "hybrid": 256
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    },
+    {
+      "prompt": "ple_3",
+      "generated_counts": {
+        "nospec": 256,
+        "dflash2": 256,
+        "hybrid": 256
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    },
+    {
+      "prompt": "ple_4",
+      "generated_counts": {
+        "nospec": 256,
+        "dflash2": 256,
+        "hybrid": 256
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    },
+    {
+      "prompt": "ple_5",
+      "generated_counts": {
+        "nospec": 256,
+        "dflash2": 256,
+        "hybrid": 256
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    },
+    {
+      "prompt": "ple_6",
+      "generated_counts": {
+        "nospec": 256,
+        "dflash2": 256,
+        "hybrid": 256
+      },
+      "dflash2_equal": true,
+      "hybrid_equal": true
+    }
+  ]
+}

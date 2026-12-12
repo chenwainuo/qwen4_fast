@@ -1,0 +1,40 @@
+{
+ "cold_vmhwm": [
+  {
+   "means_mib": {
+    "cacheonly": 13796.3,
+    "combined": 13687.1,
+    "control": 13784.3,
+    "lookaheadonly": 13788.1
+   },
+   "prompt": "historical-40k",
+   "range_mib": [
+    13687.1,
+    13796.3
+   ],
+   "range_pct": 0.798
+  },
+  {
+   "means_mib": {
+    "cacheonly": 13847.7,
+    "combined": 13635.3,
+    "control": 13706.4,
+    "lookaheadonly": 13753.9
+   },
+   "prompt": "docs-40k",
+   "range_mib": [
+    13635.3,
+    13847.7
+   ],
+   "range_pct": 1.558
+  }
+ ],
+ "per_prompt_accept": {
+  "docs-40k": 4.031,
+  "historical-40k": 2.775
+ },
+ "per_prompt_sha": {
+  "docs-40k": "e12de2d5255ce000f24f317d21fd00ec0760827dabd0788d1e8f5956ae1e06c9",
+  "historical-40k": "c2e55f8f04dbf868e633c46f126ed5ddc3676334b7a1e9280010da289cce5b77"
+ }
+}

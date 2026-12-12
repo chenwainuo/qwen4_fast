@@ -1,0 +1,4 @@
+DIAG binary=/home/vincenty/qwen4_fast/qwen4_fast_iq_pf8192 rc=124 timeout=240s out_size=0 (want 993296)
+DIAG max_gpu_util=100% max_gpu_mem=11891MiB last_engine_thread_states=[] (R=running S=sleeping)
+DIAG engine_log=/mnt/ssassd/build-cache/tmp/opencode/ple-gpu/logits_prod.engine.log (tail below)
+DIAG VERDICT: HANG at 240s bound — engine alive with GPU loaded and host threads asleep (hybrid CPU-MoE pool not serviced)

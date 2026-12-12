@@ -1,0 +1,25 @@
+build=build-sm86-final
+## feature/ple-direct-formats...skygunner/feature/ple-direct-formats [ahead 12]
+ M docs/ple/ACCEPTANCE.md
+ M docs/ple/IMPLEMENTATION.md
+ M docs/ple/WORKLOG.md
+81c898ca10700dafc9ebb5b36106a95d8bb7889a
+provenance: committed source HEAD is 81c898c; only docs are uncommitted
+c4447056a2670276927533e942e53b40fa9414a5ea325939b8fe8333bc25a3c5  csrc/engine_iq.cu
+32788830b4b81f165b8e6aa680658c86c4f4b4fe72f18f1cfba6b6fcde04fce7  csrc/ple_table_iq.hpp
+0752eeee7c4821db4dfc8c88679d03d1ba09e42084e1ffcba9b5952644a052d2  csrc/model_format_iq.hpp
+276b4f701c56e3affea78427d725a7d65ef10aabee49430e034d581b4aec48bd  csrc/kernels_iq_sm86.cuh
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2026 NVIDIA Corporation
+Built on Thu_Nov_26_13:04:48_PST_2026
+Cuda compilation tools, release 13.5, V13.5.79
+Build cuda_13.5.r13.5/compiler.39514324_0
+g++-14 (GCC) 14.3.1 20260214
+name, compute_cap, driver_version
+NVIDIA GeForce RTX 3080 Ti, 8.6, 620.85.02
++ nvcc -ccbin /usr/bin/g++-14 -O3 -std=c++17 --use_fast_math -Icsrc -gencode arch=compute_86,code=sm_86 csrc/engine_iq.cu -lcublas -o /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/qwen4_fast_iq_sm86
++ set +x
+caa646a179b89fac81a60ca1fa36d1b5edcff8d0c0092f76e7bc34aa272e03e8  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/qwen4_fast_iq_sm86
+size=5800608 bytes
+ Function _ZN4q4iq15k_ple_lookup_iqEPKhjjPKlS3_S3_S3_S3_P13__nv_bfloat16PKNS_10TreeSpecIQE:
+  REG:26 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:424 TEXTURE:0 SURFACE:0 SAMPLER:0

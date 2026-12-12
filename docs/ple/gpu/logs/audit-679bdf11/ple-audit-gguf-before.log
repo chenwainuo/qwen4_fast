@@ -1,0 +1,12 @@
+fixtures written to /mnt/ssassd/build-cache/tmp/opencode/ple-audit-679bdf11-final/gguf-baseline/fixtures
+FAIL: reject malformed: bad_alignment.gguf
+FAIL: reject malformed: overflow_offset.gguf
+FAIL: reject malformed: overflow_rows.gguf
+FAIL: two-tensor GGUF absolute offset and row shape (offset 192)
+FAIL: two-tensor GGUF first tensor row bytes
+IQ4_NL direct reads: 68 rows including 64 crossings and EOF tail, block=4096
+PleDirect stress: 1500 random batches PASS
+Q8_0 direct reads: 132 rows including 128 crossings and EOF tail, block=4096
+BF16 direct reads: 260 rows including 256 crossings and EOF tail, block=4096
+ple_row_check: 5 FAILURES
+cpu_rc=1

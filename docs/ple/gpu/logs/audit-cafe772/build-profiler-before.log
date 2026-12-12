@@ -1,0 +1,8 @@
+build=build-profiler-before-final
+81c898ca10700dafc9ebb5b36106a95d8bb7889a
+provenance: final source with profiler-only history-reset and per-case staging preparation reverted; row measurement is identical
+53ff46666a27ea69268a65ba04b570cb76de00b9be3982b8513a502c3a868fcc  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/baseline/csrc/engine_iq.cu
+32788830b4b81f165b8e6aa680658c86c4f4b4fe72f18f1cfba6b6fcde04fce7  csrc/ple_table_iq.hpp
++ nvcc -ccbin /usr/bin/g++-14 -O3 -std=c++17 --use_fast_math -Icsrc -gencode arch=compute_86,code=sm_86 /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/baseline/csrc/engine_iq.cu -lcublas -o /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/profiler-before-raw
++ set +x
+6d4c2bb6ac40075361879b609828acba6e22f8f34465ebdbe636259e3cb3fab4  /mnt/ssassd/build-cache/tmp/opencode/ple-audit-cafe772-final/profiler-before-raw

@@ -285,6 +285,8 @@ All pre-packed weights (`nvfp4/`, `ud_iq4_xs/`, `iq3_xxs/`, `tokenizer-compat/`)
 | **8 GB NVIDIA** | RTX 3070, 4060 *(32–64 GB RAM rec.)* | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `32K` INT8 · 37.4% hot experts in VRAM + Wave 12.5 hybrid AVX2/PCIe (`154–176 tok/s` on RTX 3070) |
 | **Apple Silicon 16 GB+** | M2 Pro 16 GB → M4 Ultra (`Metal 3.1`) | `iq3_xxs/` (`qwen4_fast_metal`) | ~27 GB | `16K` INT8 (16 GB) / `64K` INT8–BF16 (24 GB+) · NVMe PLE + LRU |
 
+For Linux CUDA IQ deployments, see [PLE RAM and direct I/O options](docs/ple/README.md#choosing-the-io-mode) for external n-gram tables, memory costs and measured prefill/decode trade-offs.
+
 > **Note on 8 GB GPUs:** With Wave 12.5 hybrid CPU AVX2+FMA / PCIe cold-expert co-execution and a 32K INT8 KV cap, an **RTX 3070 8 GB** reaches **`154.4 tok/s`** (`standard-v1` short, `+20.5%` vs Strata) and **`176.4` greedy / `167.8` sample** on the 16-prompt A2A suite (`3/3 128/128 0-Diff`). Model host-RAM buffers total **`22.96 GiB`** (`0.95` embed + `10.73` PLE + `11.28` cold-expert pool), so we recommend **`32–64 GB` system RAM** (verified on a `125 GiB` RAM EPYC host; not directly tested on a 32 GB consumer desktop).
 
 ---

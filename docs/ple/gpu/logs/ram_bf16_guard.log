@@ -1,0 +1,6 @@
+GPU: NVIDIA GeForce RTX 3080 Ti (sm_86, 80 SMs, 11.65 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.68 GiB s8tc_packed + compact DF2-Q4 LM) in 1.75s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+ERROR: --ple-io ram needs 38.15 GiB (+2 GiB headroom) for the PLE table but only 33.09 GiB is available. Use --ple-io direct (Linux) or free memory.
+peak_rss_kb=1581556

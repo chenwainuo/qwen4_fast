@@ -28,6 +28,9 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <future>
+#include <charconv>
+#include <optional>
 #ifdef _WIN32
 #define fseeko _fseeki64
 #define ftello _ftelli64
@@ -38,6 +41,7 @@
 #endif
 
 #include "model_format_iq.hpp"
+#include "ple_table_iq.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
 #include "sampling.cuh"
@@ -175,56 +179,7 @@ struct DFlashLayerIQ {
     GMat qkv, o, gu, dn;
 };
 
-// Parse GGUF header of ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf to locate raw IQ4_NL tensor offset!
-static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t& out_nbytes) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) { fprintf(stderr, "Cannot open PLE GGUF %s\n", path.c_str()); std::exit(1); }
-    auto rd_u32 = [&]() { uint32_t v=0; if (fread(&v,4,1,f)!=1) exit(1); return v; };
-    auto rd_u64 = [&]() { uint64_t v=0; if (fread(&v,8,1,f)!=1) exit(1); return v; };
-    auto skip_str = [&]() { uint64_t l = rd_u64(); fseeko(f, (int64_t)l, SEEK_CUR); };
-    std::function<void(uint32_t)> skip_val = [&](uint32_t vt) {
-        if (vt==0||vt==1||vt==7) fseeko(f, 1, SEEK_CUR);
-        else if (vt==2||vt==3)   fseeko(f, 2, SEEK_CUR);
-        else if (vt==4||vt==5||vt==6) fseeko(f, 4, SEEK_CUR);
-        else if (vt==10||vt==11||vt==12) fseeko(f, 8, SEEK_CUR);
-        else if (vt==8) skip_str();
-        else if (vt==9) {
-            uint32_t et = rd_u32(); uint64_t n = rd_u64();
-            for (uint64_t i=0; i<n; ++i) skip_val(et);
-        }
-    };
-    char magic[4];
-    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0) {
-        fprintf(stderr, "Not a valid GGUF: %s\n", path.c_str()); std::exit(1);
-    }
-    rd_u32(); // ver
-    uint64_t nt = rd_u64(), nkv = rd_u64();
-    uint64_t align = 32;
-    for (uint64_t i = 0; i < nkv; ++i) {
-        uint64_t kl = rd_u64();
-        std::string k(kl, '\0');
-        if (fread(&k[0], 1, kl, f) != kl) exit(1);
-        uint32_t vt = rd_u32();
-        if (k == "general.alignment" && vt == 4) align = rd_u32();
-        else skip_val(vt);
-    }
-    uint64_t toff = 0, numel = 1;
-    uint32_t tt = 0;
-    for (uint64_t i = 0; i < nt; ++i) {
-        skip_str();
-        uint32_t nd = rd_u32();
-        uint64_t ne = 1;
-        for (uint32_t d = 0; d < nd; ++d) ne *= rd_u64();
-        uint32_t t = rd_u32();
-        uint64_t o = rd_u64();
-        if (i == 0) { toff = o; numel = ne; tt = t; }
-    }
-    uint64_t cur = (uint64_t)ftello(f);
-    uint64_t data_start = (cur + align - 1) & ~(align - 1);
-    fclose(f);
-    out_nbytes = (numel / ggml_blck_size(tt)) * ggml_type_size(tt);
-    return data_start + toff;
-}
+// (GGUF parsing/validation for the external PLE table moved to csrc/ple_table_iq.hpp)
 
 static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
 #if defined(__linux__)
@@ -289,6 +244,7 @@ struct Qwen4IQEngine {
     void* d_cublas_ws = nullptr;
     int max_seq = 65536;
     int max_groups = 16384;
+    bool qsa_packed_i8_prefill = false;
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
     int pf_chunk = 256;
     int max_verify_T = 8;
@@ -357,6 +313,21 @@ struct Qwen4IQEngine {
     // Zero-copy UVA PLE IQ4_NL table (11.52 GB host pinned RAM)
     uint8_t* h_ple_uva      = nullptr;
     const block_iq4_nl* d_ple_tbl = nullptr;
+    // --ple-io direct (Linux O_DIRECT): bounded per-batch staging instead of the 11.5 GiB UVA table
+    bool        ple_direct_mode = false;
+    PleDirect   ple_direct;
+    uint32_t    ple_fmt = PLE_FMT_IQ4_NL;
+    uint32_t    ple_row_bytes = 72;
+    std::vector<int64_t> h_ple_mult, h_ple_offs, h_ple_vsz;  // host copies of pack hash constants
+    uint8_t*    h_ple_stage = nullptr;    // pinned mapped staging [stage_rows, row_bytes]
+    void*       d_ple_stage = nullptr;    // UVA device pointer of h_ple_stage
+    size_t      ple_stage_rows = 0;
+    std::vector<int64_t> ple_row_scratch;
+    cudaEvent_t ple_stage_ev = nullptr;
+    int64_t     h_ple_prev_cpu[2] = {PLE_EOS_ID, PLE_EOS_ID};  // replica of d_ple_prev for staging
+    // Optional lookahead writes pageable memory while CUDA reads mapped staging.
+    bool ple_prefetch = false;
+    std::vector<uint8_t> ple_prefetch_stage;
 
     // Global tensors
     GMat w_lm_head, w_out_hc_down, w_out_hc_up;
@@ -762,7 +733,8 @@ struct Qwen4IQEngine {
         int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4
         int vram_reserve_mb,
         int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
-        float cvec_scale
+        float cvec_scale,
+        const std::string& ple_io, size_t ple_cache_rows, bool prefetch_ple
     ) {
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
@@ -787,6 +759,7 @@ struct Qwen4IQEngine {
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
         num_sms = std::max(1, prop.multiProcessorCount);
+        qsa_packed_i8_prefill = prop.major == 8 && prop.minor == 6;
         size_t free_b = 0, total_b = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
         double total_gib = (double)total_b / (1024.0 * 1024.0 * 1024.0);
@@ -1098,30 +1071,117 @@ struct Qwen4IQEngine {
             printf("Loaded refusal control vector (%s, scale=%.2f)\n", cvec_path.c_str(), cvec_scale_mult);
         }
 
-        // 4. Load PLE IQ4_NL table (11.52 GB) into zero-copy UVA pinned host RAM!
+        // 4. Load PLE table: --ple-io ram (full zero-copy UVA pinned RAM, default)
+        //    or direct (Linux O_DIRECT: fd + bounded per-batch staging, page cache bypassed)
         {
             double tp = now_sec();
-            uint64_t ple_bytes = 0;
-            uint64_t ple_off = find_gguf_first_tensor_offset(ple_gguf_path, ple_bytes);
-            if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
-                fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
+            PleGgufInfo pinfo;
+            if (!ple_parse_gguf(ple_gguf_path, pinfo, true)) {
+                fprintf(stderr, "ERROR: %s\n", pinfo.err.c_str());
                 std::exit(1);
             }
-            FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
-            fseeko(pf, (int64_t)ple_off, SEEK_SET);
-            size_t done = 0;
-            while (done < ple_bytes) {
-                size_t chunk = std::min<size_t>(ple_bytes - done, 256ULL << 20);
-                size_t got = fread(h_ple_uva + done, 1, chunk, pf);
-                if (got == 0) { fprintf(stderr, "Short PLE read\n"); std::exit(1); }
-                done += got;
+            ple_fmt = ple_fmt_of_type(pinfo.ggml_type);  // IQ4_NL / Q8_0 / BF16 (parse validated)
+            ple_row_bytes = pinfo.row_bytes;
+            if (pinfo.rows != (uint64_t)PLE_N_ROWS) {
+                fprintf(stderr, "ERROR: PLE GGUF rows=%llu, expected %lld for the Qwen4 PLE pack (%s)\n",
+                        (unsigned long long)pinfo.rows, (long long)PLE_N_ROWS, ple_gguf_path.c_str());
+                std::exit(1);
             }
-            fclose(pf);
-            void* dev_p = nullptr;
-            CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_ple_uva, 0));
-            d_ple_tbl = reinterpret_cast<const block_iq4_nl*>(dev_p);
-            printf("Loaded PLE IQ4_NL table (%.2f GiB) into zero-copy UVA RAM in %.2fs\n",
-                   ple_bytes / 1073741824.0, now_sec() - tp);
+            // Host copies of the pack's hash constants (mirror of the device arrays) — both I/O modes
+            h_ple_mult.resize(3); h_ple_offs.resize(16); h_ple_vsz.resize(16);
+            {
+                const auto& em = mf.entry("ple.multipliers");
+                const auto& eo = mf.entry("ple.offsets");
+                const auto& ev = mf.entry("ple.vocab_sizes");
+                if (em.nbytes != 24 || eo.nbytes != 128 || ev.nbytes != 128) {
+                    fprintf(stderr, "ERROR: ple.* metadata arrays malformed in %s\n", model_path.c_str());
+                    std::exit(1);
+                }
+                mf.read_tensor_host("ple.multipliers", h_ple_mult.data());
+                mf.read_tensor_host("ple.offsets",     h_ple_offs.data());
+                mf.read_tensor_host("ple.vocab_sizes", h_ple_vsz.data());
+            }
+            for (int h = 0; h < PLE_NUM_HEADS; ++h) {
+                if (h_ple_offs[h] < 0 || h_ple_vsz[h] <= 0 ||
+                    h_ple_offs[h] + h_ple_vsz[h] > (int64_t)pinfo.rows) {
+                    fprintf(stderr, "ERROR: PLE head %d range [%lld, %lld) exceeds table rows %llu\n",
+                            h, (long long)h_ple_offs[h], (long long)(h_ple_offs[h] + h_ple_vsz[h]),
+                            (unsigned long long)pinfo.rows);
+                    std::exit(1);
+                }
+            }
+            if (ple_io == "direct") {
+#if defined(__linux__)
+                std::string derr;
+                if (!ple_direct.open(ple_gguf_path, pinfo, derr)) {
+                    fprintf(stderr, "ERROR: %s\n", derr.c_str());
+                    std::exit(1);
+                }
+                ple_direct_mode = true;
+                ple_stage_rows = (size_t)std::max(std::max(pf_chunk, max_verify_T), 8) * 16;
+                CUDA_CHECK(cudaHostAlloc(&h_ple_stage, ple_stage_rows * ple_row_bytes, cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostGetDevicePointer(&d_ple_stage, h_ple_stage, 0));
+                ple_row_scratch.resize(ple_stage_rows);
+                CUDA_CHECK(cudaEventCreateWithFlags(&ple_stage_ev, cudaEventDisableTiming));
+                if (ple_cache_rows && !ple_direct.set_row_cache(ple_cache_rows, derr)) {
+                    fprintf(stderr, "ERROR: %s\n", derr.c_str());
+                    std::exit(1);
+                }
+                ple_prefetch = prefetch_ple;
+                printf("PLE %s table (%.2f GiB on disk) via direct I/O (fd %d, alg %u B): "
+                       "staging %.1f MiB/batch, page cache bypassed, table NOT resident in RAM (%.2fs)\n",
+                       ple_fmt_name(ple_fmt), pinfo.table_bytes / 1073741824.0, ple_direct.fd,
+                       ple_direct.alg, ple_stage_rows * ple_row_bytes / 1048576.0, now_sec() - tp);
+                printf("PLE direct: row cache %zu rows (%.2f MiB data), prefetch %s\n",
+                       ple_cache_rows, ple_cache_rows * ple_row_bytes / 1048576.0,
+                       ple_prefetch ? "on" : "off");
+#else
+                fprintf(stderr, "ERROR: --ple-io direct is only supported on Linux builds (O_DIRECT)\n");
+                std::exit(1);
+#endif
+            } else if (ple_io == "ram") {
+                uint64_t ple_bytes = pinfo.table_bytes;
+                // Feasibility guard: the whole table must fit in available RAM (pinned, unswappable)
+                {
+                    unsigned long long mem_avail_kb = 0;
+                    FILE* mif = fopen("/proc/meminfo", "r");
+                    if (mif) {
+                        char line[256];
+                        while (fgets(line, sizeof(line), mif))
+                            if (sscanf(line, "MemAvailable: %llu kB", &mem_avail_kb) == 1) break;
+                        fclose(mif);
+                    }
+                    if (mem_avail_kb && ple_bytes + (2ULL << 30) > mem_avail_kb * 1024ULL) {
+                        fprintf(stderr,
+                                "ERROR: --ple-io ram needs %.2f GiB (+2 GiB headroom) for the PLE table but only "
+                                "%.2f GiB is available. Use --ple-io direct (Linux) or free memory.\n",
+                                ple_bytes / 1073741824.0, mem_avail_kb * 1024.0 / 1073741824.0);
+                        std::exit(1);
+                    }
+                }
+                if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
+                    fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
+                    std::exit(1);
+                }
+                FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
+                fseeko(pf, (int64_t)pinfo.data_off, SEEK_SET);
+                size_t done = 0;
+                while (done < ple_bytes) {
+                    size_t chunk = std::min<size_t>(ple_bytes - done, 256ULL << 20);
+                    size_t got = fread(h_ple_uva + done, 1, chunk, pf);
+                    if (got == 0) { fprintf(stderr, "Short PLE read\n"); std::exit(1); }
+                    done += got;
+                }
+                fclose(pf);
+                void* dev_p = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_ple_uva, 0));
+                d_ple_tbl = reinterpret_cast<const block_iq4_nl*>(dev_p);
+                printf("Loaded PLE %s table (%.2f GiB) into zero-copy UVA RAM in %.2fs\n",
+                       ple_fmt_name(ple_fmt), ple_bytes / 1073741824.0, now_sec() - tp);
+            } else {
+                fprintf(stderr, "ERROR: --ple-io must be ram|direct (got '%s')\n", ple_io.c_str());
+                std::exit(1);
+            }
         }
 
         // 5. Auto-select highest-precision KV mode & allocate states + KV + scratch!
@@ -1890,6 +1950,7 @@ struct Qwen4IQEngine {
         df_ctx_len = 0;
         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
+        h_ple_prev_cpu[0] = h_ple_prev_cpu[1] = PLE_EOS_ID;
         CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
         for (int i = 0; i < 30; ++i) {
             CUDA_CHECK(cudaMemsetAsync(d_gdn_state[i], 0, 32 * 128 * 128 * sizeof(float), stream));
@@ -1913,6 +1974,111 @@ struct Qwen4IQEngine {
     // ========================================================================
     // Core Target Forward Pass (B=1, B=8 verify, or B<=256 prefill!)
     // ========================================================================
+    // Stage PLE rows for the upcoming batch (direct mode only). Resolves rows on the CPU
+    // (exact mirror of the RAM-mode GPU hash; h_ple_prev_cpu tracks d_ple_prev) and reads
+    // them from the table via O_DIRECT into the pinned staging buffer the kernel reads.
+    void ple_stage_batch(const int64_t* ids, int B, const TreeSpecIQ* hts) {
+        if (!ple_direct_mode) return;
+        if ((size_t)B * 16 > ple_stage_rows) {
+            fprintf(stderr, "ERROR: PLE staging batch %d exceeds capacity %zu rows\n", B, ple_stage_rows);
+            std::exit(1);
+        }
+        // An unrecorded CUDA event is already complete, including on the first fill.
+        CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
+        ple_resolve_rows(ids, B, h_ple_prev_cpu, hts, h_ple_mult.data(), h_ple_offs.data(),
+                         h_ple_vsz.data(), ple_row_scratch.data());
+        std::string err;
+        if (!ple_direct.read_rows(ple_row_scratch.data(), (size_t)B * 16, h_ple_stage, err)) {
+            fprintf(stderr, "ERROR: PLE direct staging failed: %s\n", err.c_str());
+            std::exit(1);
+        }
+    }
+    void ple_stage_done() {
+        if (ple_direct_mode) CUDA_CHECK(cudaEventRecord(ple_stage_ev, stream));
+    }
+    static void CUDART_CB ple_row_check_delay(void*) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    // --ple-row-check: run the unified PLE lookup kernel for a fixed token batch through
+    // this process's I/O path and compare every bf16 output against the CPU dequant of
+    // the same rows (RAM: table buffer | direct: O_DIRECT staged rows). Exits nonzero on
+    // any mismatch. GPU hash+decode (RAM) and O_DIRECT staging+decode (direct) validated.
+    bool ple_row_check_gpu() {
+        const int B = 8;
+        const std::vector<int64_t> toks = {1, 42, 999, 248044, 123456, 7, 248043, 8};
+        const int64_t prev2[2] = {PLE_EOS_ID, PLE_EOS_ID};
+        printf("PLE row check: fmt=%s row_bytes=%u mode=%s\n",
+               ple_fmt_name(ple_fmt), ple_row_bytes, ple_direct_mode ? "direct" : "ram");
+
+        // CPU expectation: resolve rows, fetch row bytes via the active I/O path, dequant, to bf16 RN
+        std::vector<int64_t> rows((size_t)B * PLE_NUM_HEADS);
+        ple_resolve_rows(toks.data(), B, prev2, nullptr, h_ple_mult.data(), h_ple_offs.data(),
+                         h_ple_vsz.data(), rows.data());
+        std::vector<uint16_t> expect((size_t)B * PLE_IN_DIM);
+        // decode + convert per row (shared by both modes)
+        auto decode_all = [&](const uint8_t* staged) {
+            std::vector<float> f(PLE_HEAD_DIM);
+            for (size_t i = 0; i < rows.size(); ++i) {
+                ple_dequant_row_cpu(ple_fmt, staged + i * ple_row_bytes, f.data());
+                for (int d = 0; d < PLE_HEAD_DIM; ++d)
+                    expect[i * PLE_HEAD_DIM + d] = ple_f32_to_bf16_rn(f[d]);
+            }
+        };
+        if (ple_direct_mode) {
+            std::vector<uint8_t> staged((size_t)rows.size() * ple_row_bytes);
+            std::string err;
+            if (!ple_direct.read_rows(rows.data(), rows.size(), staged.data(), err)) {
+                fprintf(stderr, "PLE row check: direct read failed: %s\n", err.c_str());
+                return false;
+            }
+            decode_all(staged.data());
+        } else {
+            std::vector<uint8_t> staged((size_t)rows.size() * ple_row_bytes);
+            for (size_t i = 0; i < rows.size(); ++i)
+                memcpy(staged.data() + i * ple_row_bytes, h_ple_uva + (size_t)rows[i] * ple_row_bytes, ple_row_bytes);
+            decode_all(staged.data());
+        }
+
+        // GPU run through the exact forward-pass launch shape
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, toks.data(), B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, prev2, sizeof(prev2), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (ple_direct_mode) {
+            ple_stage_batch(toks.data(), B, nullptr);
+            // Give the next CPU fill time to overtake this lookup if the fence is wrong.
+            CUDA_CHECK(cudaLaunchHostFunc(stream, ple_row_check_delay, nullptr));
+            k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
+                (const uint8_t*)d_ple_stage, ple_fmt, ple_row_bytes,
+                nullptr, nullptr, nullptr, nullptr, nullptr, d_ple_emb);
+            ple_stage_done();
+            auto next_toks = toks;
+            for (auto& tok : next_toks) ++tok;
+            ple_stage_batch(next_toks.data(), B, nullptr);
+        } else {
+            k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
+                reinterpret_cast<const uint8_t*>(d_ple_tbl), ple_fmt, ple_row_bytes,
+                d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_prev, d_tok_ids, d_ple_emb, nullptr);
+        }
+        std::vector<uint16_t> got((size_t)B * PLE_IN_DIM);
+        CUDA_CHECK(cudaMemcpy(got.data(), d_ple_emb, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        size_t bad = 0, first = SIZE_MAX;
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (got[i] != expect[i]) { ++bad; if (first == SIZE_MAX) first = i; }
+        }
+        if (bad == 0) {
+            printf("PLE row check: PASS (%zu bf16 outputs, %s, GPU vs CPU bit-identical)\n",
+                   got.size(), ple_direct_mode ? "direct staged" : "RAM zero-copy");
+            return true;
+        }
+        size_t b = first / PLE_IN_DIM, s = (first % PLE_IN_DIM) / PLE_HEAD_DIM, d = first % PLE_HEAD_DIM;
+        fprintf(stderr, "PLE row check: FAIL %zu/%zu mismatches (first b=%zu head=%zu d=%zu got=0x%04x want=0x%04x row=%lld)\n",
+                bad, got.size(), b, s, d, got[first], expect[first], (long long)rows[b * PLE_NUM_HEADS + s]);
+        return false;
+    }
+
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false) {
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
@@ -1972,8 +2138,15 @@ struct Qwen4IQEngine {
 
             // Layer 1 PLE (BEFORE layer 1's attn_hyper_connection!)
             if (l == 1) {
-                k_ple_iq4_nl_lookup<<<dim3(B, 16), 128, 0, stream>>>(
-                    d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb, ts);
+                if (ple_direct_mode) {
+                    k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
+                        (const uint8_t*)d_ple_stage, ple_fmt, ple_row_bytes,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, d_ple_emb);
+                } else {
+                    k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
+                        reinterpret_cast<const uint8_t*>(d_ple_tbl), ple_fmt, ple_row_bytes,
+                        d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_prev, d_tok_ids, d_ple_emb, ts);
+                }
                 matmul_iq(w_ple_key, d_ple_emb, nullptr, d_ple_k, B, false, false, exact_path);
                 matmul_iq(w_ple_val, d_ple_emb, nullptr, d_ple_v, B, false, false, exact_path);
                 k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, w_ple_nk, d_ple_kn, nullptr);
@@ -2145,6 +2318,10 @@ struct Qwen4IQEngine {
                     k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                } else if (kv_mode == 1 && qsa_packed_i8_prefill && !exact_path && pos_ptr == nullptr) {
+                    k_qsa_gqa8_f16tc_iq<1, true><<<dim3(B, 2, 1), 128, 0, stream>>>(
+                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                        d_part_O, d_part_m, d_part_l, nullptr, pos_imm, 1);
                 } else if (kv_mode == 1) {
                     k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -2379,20 +2556,23 @@ struct Qwen4IQEngine {
                         return n_btiles;
                     };
 
-                    // 1. Kick off Batch 0 DMA on stream_copy FIRST so it overlaps 100% behind HOT VRAM MoE!
-                    int n_batches = (n_cold_act + PF_STAGE_CAP - 1) / PF_STAGE_CAP;
-                    int next_ntiles = 0;
-                    if (n_batches > 0) {
-                        next_ntiles = stage_cold_batch(0, 0, std::min(PF_STAGE_CAP, n_cold_act));
-                    }
-
-                    // 2. Upload HOT tiles and launch HOT VRAM MoE on stream (overlapped with Batch 0 DMA!)
+                    // Queue HOT metadata first: on the measured GPU, cold DMA delayed its upload.
                     if (n_hot_tiles > 0) {
                         hot_exp[3 * PF_TILE_CAP] = n_hot_tiles;
                         CUDA_CHECK(cudaMemcpyAsync(d_tile_exp,   hot_exp,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(d_tile_start, hot_start, n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(d_tile_cnt,   hot_cnt,   n_hot_tiles * sizeof(int), cudaMemcpyHostToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(d_n_tiles,    &hot_exp[3 * PF_TILE_CAP], sizeof(int), cudaMemcpyHostToDevice, stream));
+                    }
+                    // 1. Stage the first cold batch on stream_copy for overlap with HOT compute.
+                    int n_batches = (n_cold_act + PF_STAGE_CAP - 1) / PF_STAGE_CAP;
+                    int next_ntiles = 0;
+                    if (n_batches > 0) {
+                        next_ntiles = stage_cold_batch(0, 0, std::min(PF_STAGE_CAP, n_cold_act));
+                    }
+
+                    // 2. Launch HOT VRAM MoE on stream while Batch 0 is staging.
+                    if (n_hot_tiles > 0) {
                         int hot_grid = std::max(1, n_hot_tiles);
                         if (use_stile_gu) {
                             #define CALL_MOE_GU_HOT(GT) k_moe_gu_silu_s8tc_pf_stile<GT><<<dim3(hot_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off)
@@ -2533,32 +2713,73 @@ struct Qwen4IQEngine {
     }
     void profile_step_latency() {
         PoolGuard _pg(cpu_pool, hybrid_offload);
-        auto bench = [&](const char* name, auto fn, int iters) {
+        const std::vector<int64_t> ids(max_verify_T, 1);
+        auto prepare_ple = [&](int width) {
+            if (!width) return;
+            h_ple_prev_cpu[0] = h_ple_prev_cpu[1] = ids.front();
+            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data(), (size_t)width * sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, h_ple_prev_cpu, sizeof(h_ple_prev_cpu),
+                                       cudaMemcpyHostToDevice, stream));
+            ple_stage_batch(ids.data(), width, nullptr);
+        };
+        auto ple_rows_hash = [&](int width) {
+            const size_t count = (size_t)width * PLE_NUM_HEADS;
+            std::vector<int64_t> ram_rows;
+            const int64_t* rows = ple_row_scratch.data();
+            if (!ple_direct_mode) {
+                std::vector<int64_t> tokens(width);
+                int64_t prev[2];
+                CUDA_CHECK(cudaMemcpyAsync(tokens.data(), d_tok_ids, tokens.size() * sizeof(tokens[0]),
+                                           cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(prev, d_ple_prev, sizeof(prev), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                ram_rows.resize(count);
+                ple_resolve_rows(tokens.data(), width, prev, nullptr, h_ple_mult.data(),
+                                 h_ple_offs.data(), h_ple_vsz.data(), ram_rows.data());
+                rows = ram_rows.data();
+            }
+            uint64_t hash = 14695981039346656037ULL;
+            for (size_t i = 0; i < count; ++i) hash = (hash ^ (uint64_t)rows[i]) * 1099511628211ULL;
+            return hash;
+        };
+        auto bench = [&](const char* name, auto fn, int iters, int ple_width = 0) {
+            prepare_ple(ple_width);
+            const uint64_t first = ple_width ? ple_rows_hash(ple_width) : 0;
             for (int i = 0; i < 3; ++i) fn();
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            const uint64_t timed = ple_width ? ple_rows_hash(ple_width) : 0;
             cudaEvent_t e0, e1;
             CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
             CUDA_CHECK(cudaEventRecord(e0, stream));
             for (int i = 0; i < iters; ++i) fn();
+            ple_stage_done();
             CUDA_CHECK(cudaEventRecord(e1, stream));
             CUDA_CHECK(cudaEventSynchronize(e1));
             float ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
             CUDA_CHECK(cudaEventDestroy(e0)); CUDA_CHECK(cudaEventDestroy(e1));
-            printf("  [PROFILE] %-22s: %.3f ms\n", name, ms / iters);
+            printf("  [PROFILE] %-22s: %.3f ms GPU graph time\n", name, ms / iters);
+            if (ple_width) {
+                const uint64_t after = ple_rows_hash(ple_width);
+                printf("  [PROFILE PLE] T=%d first=%016llx timed=%016llx after=%016llx\n", ple_width,
+                       (unsigned long long)first, (unsigned long long)timed, (unsigned long long)after);
+            }
         };
         int p0 = 64;
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
-        bench("T=1 dense (graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t1_dense, stream)); }, 30);
-        bench("T=8 verify (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t8_dense, stream)); }, 20);
-        if (graph_t16_dense) bench("T=16 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t16_dense, stream)); }, 15);
-        if (graph_t32_dense) bench("T=32 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t32_dense, stream)); }, 10);
-        if (graph_t64_dense) bench("T=64 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t64_dense, stream)); }, 10);
-        if (graph_t128_dense) bench("T=128 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t128_dense, stream)); }, 8);
+        bench("T=1 dense (graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t1_dense, stream)); }, 30, 1);
+        bench("T=8 verify (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t8_dense, stream)); }, 20, 8);
+        if (graph_t16_dense) bench("T=16 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t16_dense, stream)); }, 15, 16);
+        if (graph_t32_dense) bench("T=32 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t32_dense, stream)); }, 10, 32);
+        if (graph_t64_dense) bench("T=64 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t64_dense, stream)); }, 10, 64);
+        if (graph_t128_dense) bench("T=128 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t128_dense, stream)); }, 8, 128);
         if (has_dflash) {
             bench("DFlash2 draft (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream)); }, 50);
-            bench("DF+Verify mega (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_verify_dense, stream)); }, 20);
             bench("commit(acc=5, graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_commit[4], stream)); }, 30);
+            // The RAM-only fused graph overwrites d_tok_ids, so run it after the shared cases.
+            if (!ple_direct_mode)
+                bench("DF+Verify mega (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_verify_dense, stream)); }, 20);
         }
         reset_state();
     }
@@ -2700,7 +2921,9 @@ struct Qwen4IQEngine {
         {
             PoolGuard _pg(cpu_pool, hybrid_offload);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, dummy, (size_t)max_verify_T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+            ple_stage_batch(dummy, 1, nullptr);
             forward_target_body(1, false, false, d_pos, 0, true);
+            ple_stage_done();
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         reset_state();
@@ -2741,7 +2964,7 @@ struct Qwen4IQEngine {
             const float eff_sp = (tree_stop_p >= 0.0f) ? tree_stop_p : (hybrid_offload ? 0.22f : 0.0f);
             const bool tree_mega = (use_tree && df_conf_thresh <= 0.0f && eff_sp <= 0.0f);
             graph_df_draft = cap([&]() { dflash2_draft_body(d_df_ctx_len, 0); });
-            if (use_tree && df_conf_thresh <= 0.0f && eff_sp > 0.0f) {
+            if (use_tree && df_conf_thresh <= 0.0f && (eff_sp > 0.0f || ple_direct_mode)) {
                 graph_t4_tree_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, true); });
                 graph_t4_tree_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true, true); });
                 graph_t6_tree_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, true); });
@@ -2795,13 +3018,43 @@ struct Qwen4IQEngine {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
         int df_win_start = std::max(0, N - DF_SLIDING_WIN);
+        std::future<std::string> next_ple;
         for (int p = 0; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+            if (next_ple.valid()) {
+                const std::string err = next_ple.get();
+                if (!err.empty()) {
+                    fprintf(stderr, "ERROR: PLE lookahead failed: %s\n", err.c_str());
+                    std::exit(1);
+                }
+                CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
+                memcpy(h_ple_stage, ple_prefetch_stage.data(), (size_t)B * PLE_NUM_HEADS * ple_row_bytes);
+            } else {
+                ple_stage_batch(ids.data() + p, B, nullptr);
+            }
+            // Launch the next chunk rows (overlapping with this chunk forward).
+            const int nb = std::min(pf_chunk, N - (p + B));
+            if (ple_prefetch && nb > 64) {
+                ple_prefetch_stage.resize((size_t)nb * PLE_NUM_HEADS * ple_row_bytes);
+                std::array<int64_t, 2> prev{ids[p + B - 2], ids[p + B - 1]};
+                next_ple = std::async(std::launch::async, [this, toks = ids.data() + p + B, nb, prev] {
+                    ple_resolve_rows(toks, nb, prev.data(), nullptr, h_ple_mult.data(), h_ple_offs.data(),
+                                     h_ple_vsz.data(), ple_row_scratch.data());
+                    std::string err;
+                    if (!ple_direct.read_rows(ple_row_scratch.data(), (size_t)nb * PLE_NUM_HEADS,
+                                               ple_prefetch_stage.data(), err)) err = err.empty() ? std::string("read_rows failed") : err;
+                    return err;
+                });
+            }
             forward_target_body(B, false, sparse, nullptr, p, is_last);
+            ple_stage_done();
+            // Mirror k_ple_prev_commit_iq (non-verify: commits the chunk's last two tokens)
+            if (B >= 2) { h_ple_prev_cpu[0] = ids[p + B - 2]; h_ple_prev_cpu[1] = ids[p + B - 1]; }
+            else        { h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = ids[p]; }
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
             if (has_dflash && p + B > df_win_start) {
                 int skip = std::max(0, df_win_start - p);
@@ -2857,8 +3110,11 @@ struct Qwen4IQEngine {
         while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+            ple_stage_batch(&tok, 1, nullptr);
             cudaGraphExec_t g = (cur_pos + 1 > 2051) ? graph_t1_sparse : graph_t1_dense;
             CUDA_CHECK(cudaGraphLaunch(g, stream));
+            ple_stage_done();
+            h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = tok;
             if (use_sampling) {
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
@@ -3048,6 +3304,7 @@ struct Qwen4IQEngine {
                     adapt_dma_pending = false;
                 }
                 CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, draft_blk, (size_t)T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+                ple_stage_batch(draft_blk, T, nullptr);
                 cudaGraphExec_t g = nullptr;
                 if      (T == 128) g = sparse ? graph_t128_sparse : graph_t128_dense;
                 else if (T == 64)  g = sparse ? graph_t64_sparse  : graph_t64_dense;
@@ -3055,6 +3312,7 @@ struct Qwen4IQEngine {
                 else if (T == 16)  g = sparse ? graph_t16_sparse  : graph_t16_dense;
                 else               g = sparse ? graph_t8_sparse   : graph_t8_dense;
                 CUDA_CHECK(cudaGraphLaunch(g, stream));
+                ple_stage_done();
             } else if (has_dflash) {
                 CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -3076,7 +3334,9 @@ struct Qwen4IQEngine {
                     else if (T == 5) gd = sp_df ? graph_t5_sparse : graph_t5_dense;
                     else if (T == 6) gd = sp_df ? graph_t6_sparse : graph_t6_dense;
                     else           { T = 8; gd = sp_df ? graph_t8_sparse : graph_t8_dense; }
+                    ple_stage_batch(draft_blk, T, nullptr);
                     CUDA_CHECK(cudaGraphLaunch(gd, stream));
+                    ple_stage_done();
                 } else if (tree_adapt) {
                     if (d_suf_hint != nullptr) {
                         CUDA_CHECK(cudaMemcpyAsync(d_suf_hint, &suf_hint, sizeof(SuffixHintIQ), cudaMemcpyHostToDevice, stream));
@@ -3096,7 +3356,39 @@ struct Qwen4IQEngine {
                     if      (T == 4) gt = sp_df ? graph_t4_tree_sparse : graph_t4_tree_dense;
                     else if (T == 6) gt = sp_df ? graph_t6_tree_sparse : graph_t6_tree_dense;
                     else           { T = 8; gt = sp_df ? graph_t8_tree_sparse : graph_t8_tree_dense; }
+                    ple_stage_batch(h_df_block_pin, T, h_tree_pin);
                     CUDA_CHECK(cudaGraphLaunch(gt, stream));
+                    ple_stage_done();
+                } else if (ple_direct_mode) {
+                    // Direct I/O cannot stage rows for tokens produced mid-graph: split the
+                    // draft+verify mega graph, sync the draft block + tree spec to the host,
+                    // stage rows for the 8 verify tokens, then launch the verify-only graph.
+                    if (adapt_dma_pending) {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_adapt_dma, 0));
+                        adapt_dma_pending = false;
+                    }
+                    T = 8;
+                    if (tree_active && d_suf_hint != nullptr) {
+                        CUDA_CHECK(cudaMemcpyAsync(d_suf_hint, &suf_hint, sizeof(SuffixHintIQ), cudaMemcpyHostToDevice, stream));
+                    }
+                    CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                    // Match the fused graph's device-side input for fixed-width verify.
+                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                    if (tree_active) {
+                        CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream));
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    memcpy(draft_blk, h_df_block_pin, 8 * sizeof(int64_t));
+                    bool sp8 = (cur_pos + 8 > 2051);
+                    if (tree_active && h_tree_pin->is_linear == 0) {
+                        ple_stage_batch(draft_blk, 8, h_tree_pin);
+                        CUDA_CHECK(cudaGraphLaunch(sp8 ? graph_t8_tree_sparse : graph_t8_tree_dense, stream));
+                    } else {
+                        ple_stage_batch(draft_blk, 8, nullptr);
+                        CUDA_CHECK(cudaGraphLaunch(sp8 ? graph_t8_sparse : graph_t8_dense, stream));
+                    }
+                    ple_stage_done();
                 } else {
                     if (adapt_dma_pending) {
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev_adapt_dma, 0));
@@ -3192,6 +3484,18 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaGraphLaunch(graph_commit[n_acc - 1], stream));
             } else {
                 commit_verify_state_body(n_acc, d_pos, 0, false);
+            }
+            if (ple_direct_mode) {
+                // Host mirror of k_ple_prev_commit_iq (indexes verify-input tokens, linear or tree path)
+                if (n_acc >= 2) {
+                    int i0 = is_tree_step ? h_cpath[n_acc - 2] : (n_acc - 2);
+                    int i1 = is_tree_step ? h_cpath[n_acc - 1] : (n_acc - 1);
+                    h_ple_prev_cpu[0] = draft_blk[i0];
+                    h_ple_prev_cpu[1] = draft_blk[i1];
+                } else {
+                    h_ple_prev_cpu[0] = h_ple_prev_cpu[1];
+                    h_ple_prev_cpu[1] = draft_blk[is_tree_step ? h_cpath[0] : 0];
+                }
             }
             cur_pos += n_acc;
             if (has_dflash) df_ctx_len = cur_pos;
@@ -3320,6 +3624,11 @@ __global__ void __launch_bounds__(256) k_f32_to_f16_vec_iq(
 
 void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
     constexpr int CHUNK = 8;
+    // Hybrid offload: the exact-path MoE kernel publishes a doorbell and spins in
+    // k_hybrid_wait_cpu_iq until the host MoE pool answers. generate_*/prefill
+    // activate it with PoolGuard; this direct forward_target_body loop must too,
+    // otherwise a dump on a <=12 GB hybrid profile hangs forever after init.
+    PoolGuard _pg(cpu_pool, hybrid_offload);
     uint32_t total_toks = 0;
     for (const auto& pr : prompts) total_toks += (uint32_t)pr.size();
     FILE* fout = fopen(out_path.c_str(), "wb");
@@ -3334,7 +3643,10 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
     std::vector<uint16_t> h_f16((size_t)CHUNK * VOCAB_SIZE);
 
     double t0 = now_sec();
+    size_t pi = 0;
     for (const auto& pr : prompts) {
+        fprintf(stderr, "[KLD] prompt %zu/%zu (%zu tokens)\n", ++pi, prompts.size(), pr.size());
+        fflush(stderr);
         reset_state();
         int N = (int)pr.size();
         for (int p = 0; p < N; p += CHUNK) {
@@ -3342,7 +3654,11 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, pr.data() + p, (size_t)C * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream));
             bool sparse = (p + C > 2051);
+            ple_stage_batch(pr.data() + p, C, nullptr);
             forward_target_body(C, false, sparse, d_pos, p, false);
+            ple_stage_done();
+            if (C >= 2) { h_ple_prev_cpu[0] = pr[p + C - 2]; h_ple_prev_cpu[1] = pr[p + C - 1]; }
+            else        { h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = pr[p]; }
             matmul_iq(w_out_hc_down, d_normed, nullptr, d_hc_down_inj_f32, C, true, false, true);
             k_out_hc_silu_256<<<C, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
             matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, C, false, false, true);
@@ -3383,6 +3699,10 @@ int main(int argc, char** argv) {
     std::string exp_prof     = "";
     std::string dump_prof    = "";
     std::string dump_logits  = "";
+    std::string ple_io       = "ram";
+    bool ple_row_check_flag  = false;
+    std::optional<size_t> ple_cache_rows_cli;
+    std::optional<bool> ple_prefetch_cli;
     std::string mode         = "both";
     std::string ids_str      = "151644,872,198,9707,151645,198,151644,77091,198";
     std::string ids_list_str = "";
@@ -3405,6 +3725,21 @@ int main(int argc, char** argv) {
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
         if      (a == "--model")           model_path   = next();
         else if (a == "--ple-gguf")        ple_path     = next();
+        else if (a == "--ple-io")          ple_io       = next();
+        else if (a == "--ple-direct-cache") {
+            const std::string value = next();
+            const auto end = value.data() + value.size();
+            size_t rows = 0;
+            const auto parsed = std::from_chars(value.data(), end, rows);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || rows > PLE_DIRECT_CACHE_MAX) {
+                fprintf(stderr, "ERROR: --ple-direct-cache expects an integer from 0 to %zu\n", PLE_DIRECT_CACHE_MAX);
+                return 1;
+            }
+            ple_cache_rows_cli = rows;
+        }
+        else if (a == "--ple-prefetch")    ple_prefetch_cli = true;
+        else if (a == "--no-ple-prefetch") ple_prefetch_cli = false;
+        else if (a == "--ple-row-check")   ple_row_check_flag = true;
         else if (a == "--dflash")          dflash_path  = next();
         else if (a == "--df-vocab")        df_vocab     = std::stoi(next());
         else if (a == "--df-conf")         df_conf      = std::stof(next());
@@ -3448,6 +3783,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool direct = ple_io == "direct";
+    const size_t ple_cache_rows = ple_cache_rows_cli.value_or(direct ? PLE_DIRECT_CACHE_MAX : 0);
+    const bool ple_prefetch = ple_prefetch_cli.value_or(direct);
+    if (!direct && (ple_cache_rows || ple_prefetch)) {
+        fprintf(stderr, "ERROR: PLE cache and lookahead require --ple-io direct\n");
+        return 1;
+    }
     Qwen4IQEngine eng;
     eng.df_vocab_limit = df_vocab;
     eng.use_tree = use_tree && (tree_temp > 0.0f);
@@ -3463,7 +3805,10 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
-    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
+    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch);
+    if (ple_row_check_flag) {
+        return eng.ple_row_check_gpu() ? 0 : 1;
+    }
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
 

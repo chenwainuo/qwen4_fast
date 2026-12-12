@@ -1,0 +1,68 @@
+{
+ "binaries": {
+  "candidate_sha256": "b0190f04f090152f1bc1bf947e670a00cf7728b2a73b2074ca341289ed796f15",
+  "control_sha256": "b0e1e6e9c4ef55cb72b75145cfdd33132d1d64bd54943c6f368a29a8350b3865"
+ },
+ "cold_records": 24,
+ "cold_vmhwm": [
+  {
+   "means_mib": {
+    "cacheonly": 13796.3,
+    "combined": 13687.1,
+    "control": 13784.3,
+    "lookaheadonly": 13788.1
+   },
+   "prompt": "historical-40k",
+   "range_mib": [
+    13687.1,
+    13796.3
+   ],
+   "range_pct": 0.798
+  },
+  {
+   "means_mib": {
+    "cacheonly": 13847.7,
+    "combined": 13635.3,
+    "control": 13706.4,
+    "lookaheadonly": 13753.9
+   },
+   "prompt": "docs-40k",
+   "range_mib": [
+    13635.3,
+    13847.7
+   ],
+   "range_pct": 1.558
+  }
+ ],
+ "config": {
+  "base_commit": "a71e645",
+  "candidate_commit": "713980a",
+  "cold_logged_config": "max_seq=131072, experts 5575/10240, VRAM 11.48/11.65 GiB",
+  "engine": "qwen4_fast_iq",
+  "kv": "int8",
+  "pf_chunk": 8192,
+  "ple_table": "IQ4_NL (NVMe)",
+  "vram_reserve_mb": 192,
+  "warm_logged_config": "max_seq=262144, experts 4323/10240, VRAM 11.48/11.65 GiB"
+ },
+ "flags": {
+  "cacheonly": "--ple-io direct --ple-direct-cache 262144",
+  "combined": "--ple-io direct --ple-direct-cache 262144 --ple-prefetch",
+  "control": "--ple-io direct",
+  "lookaheadonly": "--ple-io direct --ple-prefetch"
+ },
+ "hardware": {
+  "driver_version": "620.85.02",
+  "gpu": "NVIDIA GeForce RTX 3080 Ti",
+  "memory_total_mib": 12288,
+  "sm": 86
+ },
+ "notes": [
+  "cold-2x2: fresh process per request, 384 generated tokens, hybrid mode, strict 384-token streams.",
+  "warm-board: resident GEN_S process, 3 passes x 15 prompt/mode combos; first request per process is cold, later requests reuse the process row cache.",
+  "short board prompt terminates at EOS with 374 generated tokens; all other prompts generate 384.",
+  "VmHWM spread across arms is dominated by allocator/thread-arena variance (range up to 1.558%), exceeding the bounded cache payload (18.0 MiB IQ4_NL).",
+  "token arrays trimmed to SHA-256 of the comma-joined generated ids."
+ ],
+ "warm_records": 90
+}
