@@ -23,6 +23,7 @@
 #include <functional>
 #include <unordered_map>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -59,6 +60,8 @@ using namespace q4iq;
         std::exit(1); \
     } \
 } while(0)
+
+#include "prefix_cache.cuh"  // after CUDA_CHECK so its memcpys are checked; PR #8/#6 (see header)
 
 static inline size_t align256(size_t x) { return (x + 255ULL) & ~255ULL; }
 
@@ -379,6 +382,10 @@ struct Qwen4IQEngine {
     // Persistent States
     int64_t* d_ple_prev = nullptr;        // [2]
     __nv_bfloat16* d_ple_conv_state = nullptr; // [9, 8192]
+    int prefix_cache_slots = 0;           // opt-in via --prefix-cache-slots (default off); --no-prefix-cache forces 0
+    int pf_chunk_override = 0;            // --pf-chunk N (4096|8192); 0 = VRAM-tier auto
+    uint64_t pf_last_reused = 0, pf_last_prefilled = 0;  // per-request counts for stderr reporting
+    HybridPrefixCache prefix_cache;
     float* d_gdn_state[30]{};             // [32, 128, 128]
     float* d_gdn_conv_state[30]{};        // [3, 8192]
     float* d_gdn_preconv[30]{};           // [8, 8192]
@@ -820,6 +827,7 @@ struct Qwen4IQEngine {
         else if (eff_total_b >= (15ULL << 30)) pf_chunk = 2048;
         else if (eff_total_b >= (10ULL << 30)) pf_chunk = 4096;
         else                                   pf_chunk = 2048; // 8 GB GPU tier: frees ~294 MiB for +250 more hot experts!
+        if (pf_chunk_override > 0) pf_chunk = pf_chunk_override;
         bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (7ULL << 30));
 
         // 1. Partition dense tensors: raw vs coalesced 16x32 s8tc_packed!
@@ -1424,6 +1432,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
+        prefix_cache.init(prefix_cache_slots, has_dflash);
         reset_state();
         capture_graphs();
     }
@@ -1888,6 +1897,7 @@ struct Qwen4IQEngine {
         }
         cur_pos = 0;
         df_ctx_len = 0;
+        prefix_cache.invalidate_all();  // PR #8/#6: cold reset drops all checkpoints
         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
@@ -2566,12 +2576,15 @@ struct Qwen4IQEngine {
     // ========================================================================
     // DFlash2 Context Commit + Draft Block (165 MiB VRAM + 0-VRAM UVA codebooks!)
     // ========================================================================
-    void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, cudaStream_t st_override = nullptr) {
+    // tap_row0 (PR #8/#6): row of d_df_taps holding the first of the n_tok tokens; prefill commits a chunk tail in place.
+    void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, cudaStream_t st_override = nullptr,
+                            int tap_row0 = 0) {
         if (!has_dflash || n_tok <= 0) return;
         cudaStream_t st = (st_override != nullptr) ? st_override : stream;
+        const __nv_bfloat16* taps = d_df_taps + (size_t)tap_row0 * 10240;
         bool need_q8 = (n_tok <= 64);
-        if (need_q8) k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, st>>>(d_df_taps, d_df_q8_10240, 10240);
-        matmul_iq(df_fc, d_df_taps, need_q8 ? d_df_q8_10240 : nullptr, d_df_ctx_h, n_tok, false, false, false, st);
+        if (need_q8) k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, st>>>(taps, d_df_q8_10240, 10240);
+        matmul_iq(df_fc, taps, need_q8 ? d_df_q8_10240 : nullptr, d_df_ctx_h, n_tok, false, false, false, st);
         k_df_plain_rmsnorm_q8<<<n_tok, 256, 0, st>>>(d_df_ctx_h, df_hnorm, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr);
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             // Rows 2048..2560 of df_layers[l].qkv are K[256] + V[256] = 512 rows!
@@ -2789,13 +2802,44 @@ struct Qwen4IQEngine {
     // High-Level Prefill & Generation Loops (nospec, dflash2, hybrid!)
     // ========================================================================
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
-        reset_state();
         int N = (int)ids.size();
+        pf_last_reused = 0;
+        pf_last_prefilled = 0;
+        // PR #8/#6 (opt-in): resume from the deepest checkpoint still resident in KV.
+        // A hit also needs to restore the DFlash anchor and reset the tree state.
+        int start_pos = 0;
+        int slot_idx = prefix_cache.find_best_slot(ids);
+        if (slot_idx >= 0) {
+            if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
+                CUDA_CHECK(cudaStreamSynchronize(stream_copy));
+                adapt_dma_pending = false;
+            }
+            start_pos = prefix_cache.restore_checkpoint(
+                slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            cur_pos = start_pos;
+            df_ctx_len = start_pos;
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+            if (has_dflash) {
+                const int64_t anchor_tok = ids[start_pos - 1];  // last restored token
+                CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor_tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+                if (d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
+                if (d_suf_hint) CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
+            }
+            prefix_cache.invalidate_after(start_pos);
+            pf_last_reused = (uint64_t)start_pos;
+        } else {
+            reset_state();
+        }
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
-        int df_win_start = std::max(0, N - DF_SLIDING_WIN);
-        for (int p = 0; p < N; p += pf_chunk) {
+        // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
+        // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
+        int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
+        int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
+        for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
@@ -2804,18 +2848,19 @@ struct Qwen4IQEngine {
             forward_target_body(B, false, sparse, nullptr, p, is_last);
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
             if (has_dflash && p + B > df_win_start) {
-                int skip = std::max(0, df_win_start - p);
-                if (skip == 0) {
-                    dflash2_commit_ctx(B, nullptr, p);
-                } else {
-                    int rem = B - skip;
-                    CUDA_CHECK(cudaMemcpyAsync(d_df_taps, d_df_taps + (size_t)skip * 10240,
-                        (size_t)rem * 10240 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-                    dflash2_commit_ctx(rem, nullptr, p + skip);
-                }
+                // PR #8/#6: commit chunk tail in place via tap_row0 (overlapping D2D copy was unsafe);
+                // cap at DF_SLIDING_WIN so each chunk commits its own window tail only.
+                int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
+                dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
             }
             cur_pos = p + B;
+            if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
+                prefix_cache.save_checkpoint(
+                    cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            }
         }
+        pf_last_prefilled = (uint64_t)(N - start_pos);
         int64_t next_tok = 0;
         if (enable_sampling && sample_cfg.temp > 0.0f && rng != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -3389,6 +3434,8 @@ int main(int argc, char** argv) {
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 98304;
+    int prefix_cache_slots = 0;  // PR #8/#6 opt-in (default off)
+    int pf_chunk_cli = 0;
     float cvec_scale = 1.0f, df_conf = -1.0f;
     bool use_tree = true;
     float tree_temp = 1.25f, tree_temp_sample = 1.60f, tree_decay = 0.95f, tree_stop_p = -1.0f;
@@ -3424,6 +3471,29 @@ int main(int argc, char** argv) {
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--embed-uva")       embed_uva    = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
+        else if (a == "--prefix-cache-slots") {
+            const std::string value = next();
+            const auto end = value.data() + value.size();
+            long long n = 0;
+            const auto parsed = std::from_chars(value.data(), end, n);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || n < 0 || n > 32) {
+                fprintf(stderr, "ERROR: --prefix-cache-slots expects an integer from 0 to 32\n");
+                return 1;
+            }
+            prefix_cache_slots = (int)n;
+        }
+        else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
+        else if (a == "--pf-chunk") {
+            const std::string value = next();
+            const auto end = value.data() + value.size();
+            long long n = 0;
+            const auto parsed = std::from_chars(value.data(), end, n);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || (n != 4096 && n != 8192)) {
+                fprintf(stderr, "ERROR: --pf-chunk expects 4096 or 8192\n");
+                return 1;
+            }
+            pf_chunk_cli = (int)n;
+        }
         else if (a == "--allow-sampling")  allow_sampling = true;
         else if (a == "--temp")            { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p")           sample_cfg.top_p = std::stof(next());
@@ -3460,6 +3530,8 @@ int main(int argc, char** argv) {
     eng.df_conf_thresh = (df_conf >= 0.0f) ? df_conf : (eng.use_tree ? 0.0f : 0.35f);
     if (eng.df_conf_thresh > 0.0f) eng.use_tree = false;
     eng.disable_wy = no_wy;
+    eng.prefix_cache_slots = prefix_cache_slots;
+    eng.pf_chunk_override = pf_chunk_cli;
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
@@ -3554,7 +3626,13 @@ int main(int argc, char** argv) {
                 bool use_pl = (req_mode == "hybrid");
                 out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, true);
             }
-            double pf_tps = (pf_s > 0.0) ? ((double)req_prompt.size() / pf_s) : 0.0;
+            if (eng.prefix_cache.enabled) {
+                fprintf(stderr, "[prefix-cache] reused=%llu prefilled=%llu\n",
+                        (unsigned long long)eng.pf_last_reused, (unsigned long long)eng.pf_last_prefilled);
+                fflush(stderr);
+            }
+            // PR #8/#6: on a cache hit only the unreused suffix is freshly prefilled.
+            double pf_tps = (pf_s > 0.0) ? ((double)eng.pf_last_prefilled / pf_s) : 0.0;
             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
             printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
             fflush(stdout);
@@ -3589,7 +3667,7 @@ int main(int argc, char** argv) {
             ns_out = eng.generate_nospec(pr, max_new, stop_ids, pf_s, dec_s);
             double dec_tps = (ns_out.size() > 1) ? ((ns_out.size() - 1) / dec_s) : 0.0;
             printf("[NOSPEC]  %zu tokens | %.1f tok/s | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
-                   ns_out.size(), dec_tps, pr.size() / pf_s, pf_s);
+                   ns_out.size(), dec_tps, (double)eng.pf_last_prefilled / pf_s, pf_s);
             for (size_t k = 0; k < std::min<size_t>(16, ns_out.size()); ++k) printf(" %lld", (long long)ns_out[k]);
             printf("\nALL_NOSPEC_IDS:");
             for (size_t k = 0; k < ns_out.size(); ++k) printf("%s%lld", k ? "," : "", (long long)ns_out[k]);
@@ -3601,7 +3679,7 @@ int main(int argc, char** argv) {
             df_out = eng.generate_spec(pr, max_new, stop_ids, use_pl, pf_s, dec_s, avg_acc);
             double dec_tps = (df_out.size() > 1) ? ((df_out.size() - 1) / dec_s) : 0.0;
             printf("[%s] %zu tokens | %.1f tok/s | avg_accept=%.3f | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
-                   use_pl ? "HYBRID" : "DFLASH2", df_out.size(), dec_tps, avg_acc, pr.size() / pf_s, pf_s);
+                   use_pl ? "HYBRID" : "DFLASH2", df_out.size(), dec_tps, avg_acc, (double)eng.pf_last_prefilled / pf_s, pf_s);
             for (size_t k = 0; k < std::min<size_t>(16, df_out.size()); ++k) printf(" %lld", (long long)df_out[k]);
             printf("\nALL_DFLASH2_IDS:");
             for (size_t k = 0; k < df_out.size(); ++k) printf("%s%lld", k ? "," : "", (long long)df_out[k]);
