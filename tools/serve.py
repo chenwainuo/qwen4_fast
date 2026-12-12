@@ -23,9 +23,11 @@ import argparse
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -50,6 +52,22 @@ TOK_THINK_END = 248069          # </think>
 
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
 VALID_DECODE_MODES = ("hybrid", "dflash2", "nospec")
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+# A client that keeps its TCP connection open but stops reading (asleep laptop, frozen tab,
+# buffering proxy) used to block `wfile.write()` forever *while the single engine lock was
+# held*, which froze every queued request. Bound both waits, and treat a dead peer as a
+# cancellation so the GPU goes straight back to the next request in line.
+CLIENT_IDLE_READ_TIMEOUT_S = _env_float("QWEN4_CLIENT_READ_TIMEOUT", 300.0)
+CLIENT_WRITE_TIMEOUT_S = _env_float("QWEN4_CLIENT_WRITE_TIMEOUT", 10.0)
+CLIENT_CANCEL_DRAIN_WARN_S = _env_float("QWEN4_CLIENT_CANCEL_DRAIN_WARN", 5.0)
 
 
 def binary_supports_sampling(bin_path: Any) -> bool:
@@ -512,6 +530,9 @@ class EngineWorker:
         self.sampling_enabled = sampling_enabled
         self.proc: Optional[subprocess.Popen[str]] = None
         self.lock = threading.Lock()
+        # Set from the engine's `CAPS cancel_sigusr1` handshake (see start()). Older binaries
+        # do not print it, and sending SIGUSR1 to those would kill the engine process.
+        self.cancel_supported = False
         self.start()
 
     def start(self) -> None:
@@ -541,6 +562,7 @@ class EngineWorker:
             env=env,
         )
         assert self.proc.stdout is not None
+        self.cancel_supported = False
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -550,8 +572,33 @@ class EngineWorker:
             if s == "READY":
                 print("[serve] Engine READY (weights resident in VRAM).", flush=True)
                 return
+            if s.startswith("CAPS"):
+                # e.g. `CAPS cancel_sigusr1`: the engine can abort a generation on SIGUSR1.
+                caps = set(s.split()[1:])
+                self.cancel_supported = "cancel_sigusr1" in caps and hasattr(signal, "SIGUSR1")
+                print(f"[serve] Engine caps: {' '.join(sorted(caps))}"
+                      f" (cancel={'on' if self.cancel_supported else 'off'})", flush=True)
+                continue
             if s:
                 print(f"[engine] {s}", flush=True)
+
+    def request_cancel(self) -> bool:
+        """Ask the native engine to stop the in-flight generation at its next decode step.
+
+        Returns True when the signal was delivered. Engines without the
+        `CAPS cancel_sigusr1` handshake are left alone on purpose: SIGUSR1's default action
+        is to terminate the process, which would drop the weights out of VRAM.
+        """
+        if not self.cancel_supported:
+            return False
+        sig = getattr(signal, "SIGUSR1", None)
+        if sig is None or self.proc is None or self.proc.poll() is not None:
+            return False
+        try:
+            self.proc.send_signal(sig)
+            return True
+        except Exception:
+            return False
 
     def stop(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
@@ -634,9 +681,12 @@ class EngineWorker:
                         finished = True
                         raise ValueError(s[4:])
             finally:
-                # If client cancelled/disconnected mid-stream (e.g. Esc in OpenCode or Stop in UI),
-                # drain remaining engine output until DONE/ERR before releasing lock so protocol never desyncs!
+                # If the client cancelled/disconnected mid-stream (Esc in OpenCode, Stop in the UI,
+                # closed tab, dropped Wi-Fi), tell the engine to stop NOW instead of burning the rest
+                # of max_new tokens, then drain until DONE/ERR so the stdin protocol never desyncs.
                 if not finished and self.proc is not None and self.proc.stdout is not None:
+                    cancelled = self.request_cancel()
+                    drain_t0 = time.monotonic()
                     while True:
                         dline = self.proc.stdout.readline()
                         if not dline:
@@ -645,6 +695,11 @@ class EngineWorker:
                         ds = dline.strip()
                         if ds.startswith("DONE ") or ds.startswith("ERR "):
                             break
+                    drain_dt = time.monotonic() - drain_t0
+                    if cancelled and drain_dt > CLIENT_CANCEL_DRAIN_WARN_S:
+                        sys.stderr.write(
+                            f"[serve] warning: engine took {drain_dt:.1f}s to stop after cancel\n"
+                        )
 
 
 class ServerContext:
@@ -1161,6 +1216,37 @@ def make_handler(ctx: ServerContext):
                 "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version",
             )
 
+        def setup(self) -> None:
+            super().setup()
+            self._stream_write_timeout_armed = False
+            try:
+                # Idle keep-alive connections must not pin a thread forever either.
+                self.connection.settimeout(CLIENT_IDLE_READ_TIMEOUT_S)
+            except OSError:
+                pass
+
+        def _peer_closed(self) -> bool:
+            """True when the client already sent FIN/RST (closed tab, dropped network, …)."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if not readable:
+                    return False
+                return self.connection.recv(1, socket.MSG_PEEK) == b""
+            except (BlockingIOError, InterruptedError):
+                return False
+            except OSError:
+                return True
+
+        def _arm_stream_write_timeout(self) -> None:
+            """A reader that stalls without closing must not block the engine lock forever."""
+            if self._stream_write_timeout_armed:
+                return
+            self._stream_write_timeout_armed = True
+            try:
+                self.connection.settimeout(CLIENT_WRITE_TIMEOUT_S)
+            except OSError:
+                pass
+
         def _is_loopback(self) -> bool:
             ip = (self.client_address[0] if self.client_address else "") or ""
             return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
@@ -1188,7 +1274,8 @@ def make_handler(ctx: ServerContext):
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:
+                # BrokenPipe / ConnectionReset / socket.timeout — the client is gone.
                 pass
 
         def do_OPTIONS(self) -> None:
@@ -1390,12 +1477,17 @@ def make_handler(ctx: ServerContext):
             self._send_json(200, result)
 
         def _send_sse_event(self, event_name: str, obj: Dict[str, Any]) -> bool:
+            if self._peer_closed():
+                return False
             chunk = f"event: {event_name}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
             try:
+                self._arm_stream_write_timeout()
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 return True
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:
+                # BrokenPipe / ConnectionReset / socket.timeout — the client is gone.
+                self.close_connection = True
                 return False
 
         def _handle_anthropic_count_tokens(self, body: Dict[str, Any]) -> None:
@@ -1695,7 +1787,12 @@ def make_handler(ctx: ServerContext):
                 ):
                     if ev_type == "done":
                         stats = payload; break
+                    if not alive or self._peer_closed():
+                        # Client is gone: stop decoding instead of burning the rest of max_tokens.
+                        break
                     for tid in payload:
+                        if not alive:
+                            break
                         if tid in ctx.stop_ids:
                             hit_eos = True; continue
                         if in_tool:
@@ -1969,7 +2066,12 @@ def make_handler(ctx: ServerContext):
                 ):
                     if ev_type == "done":
                         stats = payload; break
+                    if not alive or self._peer_closed():
+                        # Client is gone: stop decoding instead of burning the rest of max_tokens.
+                        break
                     for tid in payload:
+                        if not alive:
+                            break
                         if tid in ctx.stop_ids: continue
                         if in_tool:
                             if tid == ctx.id_tc_end:
@@ -2038,12 +2140,17 @@ def make_handler(ctx: ServerContext):
                 ctx.end_request(in_toks, stats, finish_reason)
 
         def _send_sse(self, obj: Dict[str, Any]) -> bool:
+            if self._peer_closed():
+                return False
             chunk = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
             try:
+                self._arm_stream_write_timeout()
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 return True
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:
+                # BrokenPipe / ConnectionReset / socket.timeout — the client is gone.
+                self.close_connection = True
                 return False
 
         def _handle_stream(
@@ -2113,6 +2220,9 @@ def make_handler(ctx: ServerContext):
                     if ev_type == "done":
                         stats = payload
                         break
+                    if not client_alive or self._peer_closed():
+                        # Client is gone: stop decoding instead of burning the rest of max_tokens.
+                        break
                     if hit_stop_string:
                         # Drain remaining engine tokens cleanly so pipe stays synced
                         continue
@@ -2151,6 +2261,8 @@ def make_handler(ctx: ServerContext):
                                 emit_delta({"content": piece})
 
                     for tid in payload:
+                        if not client_alive:
+                            break
                         if tid in ctx.stop_ids:
                             flush_batches()
                             hit_eos_token = True
@@ -2311,6 +2423,9 @@ def make_handler(ctx: ServerContext):
                     ):
                         if ev_type == "done":
                             stats = payload
+                            break
+                        if self._peer_closed():
+                            # Client is gone: stop decoding instead of burning the rest of max_tokens.
                             break
                         for tid in payload:
                             if tid in ctx.stop_ids:
