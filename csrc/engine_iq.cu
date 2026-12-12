@@ -30,6 +30,7 @@
 #include <thread>
 #include <future>
 #include <charconv>
+#include <optional>
 #ifdef _WIN32
 #define fseeko _fseeki64
 #define ftello _ftelli64
@@ -1131,10 +1132,9 @@ struct Qwen4IQEngine {
                        "staging %.1f MiB/batch, page cache bypassed, table NOT resident in RAM (%.2fs)\n",
                        ple_fmt_name(ple_fmt), pinfo.table_bytes / 1073741824.0, ple_direct.fd,
                        ple_direct.alg, ple_stage_rows * ple_row_bytes / 1048576.0, now_sec() - tp);
-                if (ple_cache_rows || ple_prefetch)
-                    printf("PLE direct experimental: row cache %zu rows (%.2f MiB data), prefetch %s\n",
-                           ple_cache_rows, ple_cache_rows * ple_row_bytes / 1048576.0,
-                           ple_prefetch ? "on" : "off");
+                printf("PLE direct: row cache %zu rows (%.2f MiB data), prefetch %s\n",
+                       ple_cache_rows, ple_cache_rows * ple_row_bytes / 1048576.0,
+                       ple_prefetch ? "on" : "off");
 #else
                 fprintf(stderr, "ERROR: --ple-io direct is only supported on Linux builds (O_DIRECT)\n");
                 std::exit(1);
@@ -3701,8 +3701,8 @@ int main(int argc, char** argv) {
     std::string dump_logits  = "";
     std::string ple_io       = "ram";
     bool ple_row_check_flag  = false;
-    size_t ple_cache_rows_cli = 0;
-    bool ple_prefetch_cli    = false;
+    std::optional<size_t> ple_cache_rows_cli;
+    std::optional<bool> ple_prefetch_cli;
     std::string mode         = "both";
     std::string ids_str      = "151644,872,198,9707,151645,198,151644,77091,198";
     std::string ids_list_str = "";
@@ -3729,13 +3729,16 @@ int main(int argc, char** argv) {
         else if (a == "--ple-direct-cache") {
             const std::string value = next();
             const auto end = value.data() + value.size();
-            const auto parsed = std::from_chars(value.data(), end, ple_cache_rows_cli);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || ple_cache_rows_cli > PLE_DIRECT_CACHE_MAX) {
+            size_t rows = 0;
+            const auto parsed = std::from_chars(value.data(), end, rows);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || rows > PLE_DIRECT_CACHE_MAX) {
                 fprintf(stderr, "ERROR: --ple-direct-cache expects an integer from 0 to %zu\n", PLE_DIRECT_CACHE_MAX);
                 return 1;
             }
+            ple_cache_rows_cli = rows;
         }
         else if (a == "--ple-prefetch")    ple_prefetch_cli = true;
+        else if (a == "--no-ple-prefetch") ple_prefetch_cli = false;
         else if (a == "--ple-row-check")   ple_row_check_flag = true;
         else if (a == "--dflash")          dflash_path  = next();
         else if (a == "--df-vocab")        df_vocab     = std::stoi(next());
@@ -3780,7 +3783,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (ple_io != "direct" && (ple_cache_rows_cli || ple_prefetch_cli)) {
+    const bool direct = ple_io == "direct";
+    const size_t ple_cache_rows = ple_cache_rows_cli.value_or(direct ? PLE_DIRECT_CACHE_MAX : 0);
+    const bool ple_prefetch = ple_prefetch_cli.value_or(direct);
+    if (!direct && (ple_cache_rows || ple_prefetch)) {
         fprintf(stderr, "ERROR: PLE cache and lookahead require --ple-io direct\n");
         return 1;
     }
@@ -3799,7 +3805,7 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
-    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows_cli, ple_prefetch_cli);
+    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch);
     if (ple_row_check_flag) {
         return eng.ple_row_check_gpu() ? 0 : 1;
     }

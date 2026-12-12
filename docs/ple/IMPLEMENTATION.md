@@ -43,8 +43,11 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
 
 ### `csrc/engine_iq.cu`
 - `--ple-io ram|direct` (default `ram` = today's production path, byte-identical).
-- **Optional direct-mode tuning (defaults off, branch `perf/ple-direct-prefill`
-  based on `a71e645`)**: `--ple-direct-cache N` (rows, `0..262144`, default 0)
+- **Direct-mode defaults** are resolved once after command-line parsing. An
+  unspecified cache size selects 262144 rows for direct and zero for RAM.
+  Unspecified prefetch follows the final I/O mode. Explicit zero and
+  `--no-ple-prefetch` independently disable each feature. A positive
+  `--ple-direct-cache N` (maximum 262144)
   enables the bounded exact-row FIFO cache in `PleDirect` (hits frozen per
   batch, both blocks of crossing misses read, insertion only after assembly).
   `--ple-prefetch` starts the next prefill chunk's reads while the current

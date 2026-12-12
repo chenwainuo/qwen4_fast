@@ -212,10 +212,9 @@ confidence verification, and IQ4_NL direct at 32,768 input tokens. IQ4_NL and Q8
 each produced byte-identical RAM/direct logits. See the [validation log](../../benchmarks/rtx3080ti_ple_direct_prefill/validation.log)
 for binary hashes and results.
 
-## Prefill tuning track (opt-in cache + lookahead)
+## Prefill tuning track
 
-Branch `perf/ple-direct-prefill` (base `a71e645`, commit `713980a`) adds, both
-default-off and requiring `--ple-io direct`: a bounded exact-row cache
+Branch `perf/ple-direct-prefill` (base `a71e645`, commit `713980a`) benchmarked two options under `--ple-io direct`: a bounded exact-row cache
 (`--ple-direct-cache N`, ≤262144) and one-chunk-ahead prefetch
 (`--ple-prefetch`). Tested on an RTX 3080 Ti (sm_86), IQ4_NL direct (NVMe),
 `pf_chunk=8192`, `--kv int8 --vram-reserve-mb 192`, fresh process per request
@@ -234,8 +233,8 @@ experts, 11.48/11.65 GiB VRAM. Means (tok/s):
 All 384-token streams are identical per prompt across arms (historical SHA
 `c2e55f8f04dbf868…`, documents `e12de2d5255ce000…`). VmHWM means (MiB) range
 within each prompt from 13,687.1–13,796.3 (0.798%, historical) and
-13,635.3–13,847.7 (1.558%, documents) across the four arms; this spread is
-dominated by allocator/thread-arena variance and exceeds the bounded cache
+13,635.3–13,847.7 (1.558%, documents) across the four arms; this spread
+exceeds the bounded cache
 payload itself (18.0 MiB IQ4_NL), so it is not a measure of the cache's
 extra bytes. The warm GEN_S board (resident
 process, `max_seq=262144`, 4323 experts, 3 passes × 15 prompt/mode combos,
@@ -243,8 +242,31 @@ short prompt ending at EOS with 374 tokens) shows token-identical results
 with decode means nospec 125.6→127.8, dflash2 246.3→259.9, hybrid
 250.7→274.4 tok/s. Reader-level distinct-block counts (8192 chunk) fall
 59.6% (historical) and 19.1% (documents) for the 262144-row cache, verified
-against the reader's own counters for all three formats. Defaults are
-unchanged; see `docs/ple/IMPLEMENTATION.md`. Machine-readable Gate-B records
+against the reader's own counters for all three formats. Defaults
+now select the measured combined configuration in direct mode; see the [option matrix](README.md#choosing-the-io-mode). Machine-readable Gate-B records
 (24 cold + 90 warm, token arrays trimmed to SHA-256) are saved at
 [benchmarks/rtx3080ti_ple_direct_prefill_tuning](../../benchmarks/rtx3080ti_ple_direct_prefill_tuning/);
 raw logs remain in `/mnt/ssassd/evaluations/qwen4-prefill-tuning-20261212/direct/`.
+
+### Integrated 40K comparison
+
+[Per-round measurements and generated token hashes](../../benchmarks/rtx3080ti_ple_direct_prefill_tuning/integrated-40k.csv)
+
+The independent MoE scheduling and QSA changes were also measured together on RAM. The final direct candidate adds the row cache and lookahead to those two optimizations. Each row compares against the older engine using the **same** I/O mode. Values are mean paired percentage changes over three rounds on the same RTX 3080 Ti with IQ4_NL PLE, INT8 KV, pf8192, a 131072-token context limit, 40962 input tokens and 384 greedy output tokens.
+
+| I/O and cache state | Mode | Prefill | Decode |
+|---|---|---:|---:|
+| RAM | nospec | +4.37% | −0.05% |
+| RAM | DFlash2 | +4.43% | +0.08% |
+| RAM | hybrid | +4.51% | +0.05% |
+| Direct, first request | nospec | +29.04% | +0.81% |
+| Direct, repeated prompt | DFlash2 | +39.80% | +4.37% |
+| Direct, repeated prompt | hybrid | +39.00% | +9.66% |
+
+Each direct process served nospec, DFlash2 and hybrid in that order. The latter two reused rows from the same prompt. Use the independent cold four-arm measurements above to isolate the effects of each direct option. The 18 RAM requests and 114 final direct requests (including 16 stock prompts in three modes on both binaries) matched token for token across matching cases. The performance runs preceded the CLI default change and selected both features explicitly.
+
+### Reproducing the CLI default regression
+
+Run `python3 tests/check_ple_defaults.py ./qwen4_fast_iq` followed by the normal engine arguments for `--model`, `--ple-gguf`, `--dflash`, the expert profile and the target KV/context configuration. Use a Linux GPU host with enough RAM for a full PLE table. The test starts each configuration separately and compares 40- and 8400-token greedy inputs across nospec, DFlash2 and hybrid. It checks the reported effective defaults, both independent opt-outs, both disabled, implicit and explicit RAM, and invalid option combinations. It compares complete generated sequences separately from the historical throughput measurements.
+
+The unmodified upstream chunk-size tier (4096 on this card) was used for this regression build. All seven configurations passed on the RTX 3080 Ti, including both direct defaults together and each opt-out. All 42 generated streams matched their same-input RAM reference. All four invalid combinations exited with a CLI error. Binary SHA-256 `488d265c7a0709cca205925f5185b150d2a2659cea8d6ac6db7f616da2815169`. [Regression output](../../benchmarks/rtx3080ti_ple_direct_prefill_tuning/cli-defaults.txt)
