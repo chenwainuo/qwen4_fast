@@ -43,6 +43,20 @@ Quality/KLD notes from the same records: pairwise KL(current ‖ candidate) is 0
 
 For scale only — different hardware and protocol, not a head-to-head: upstream measured UD-IQ4_XS hybrid decoding on an **RTX 3090 (Ampere sm_86, 24 GB)** at 380.6 tok/s short decode and 5,913 tok/s 4K prefill (64K context, INT8 KV; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md), section 2.1). The sm_75 figures above use single-card nospec/linear-DFlash2 greedy protocols (verify width capped at 8 rows on sm_75), so the two sets describe different operating points.
 
+### Cross-engine Qwen4-35B-A3B comparison on Turing (sm_75)
+
+Different GPU counts, quantizations, context lengths, and protocols — treat this as a landscape summary, not a head-to-head ranking. Prefill contexts are named per row; "short" means a short prompt as reported by the source. Rows 1–2 are this fork's saved records; rows 3–5 are prior/external measurements supplied with their sources and are **not** saved run records in this repository.
+
+| Engine / setup | Quantization | Prefill | Decode | Speculative decode | Source |
+|---|---|---:|---:|---:|---|
+| qwen4-fast-sm75, 1× Quadro RTX 6000 (24 GB) | GSQ-RCO-IQ3_XXS (14.0 GiB) | 1,068 tok/s (@2116, BF16 KV) | 102.7 tok/s nospec (@2116) | 184.4 tok/s DFlash2 (@2116, avg. accept 2.91) | [speed record](benchmarks/sm75/q4sm32-speed-paired.json), [pack/fit record](benchmarks/sm75/q4sm32-pack-and-fit.json) |
+| qwen4-fast-sm75, 1× Quadro RTX 6000 (24 GB) | UD-IQ4_XS (19.2 GiB) | 1,348 tok/s (@2116, BF16 KV); 1,328.4–1,329.3 tok/s (@4K, INT8 KV) | 105.3 tok/s nospec (@2116, BF16 KV); 105.5 tok/s nospec (@4K, INT8 KV) | 201.7 tok/s DFlash2 (@2116, avg. accept 2.91); 142.7–142.9 tok/s DFlash2 (@4K, INT8 KV, avg. accept 2.067) | [speed record](benchmarks/sm75/q4sm32-speed-paired.json), [4K INT8 record](benchmarks/sm75/qsa-ple-s8tc-4k-int8.json), [pack/fit record](benchmarks/sm75/q4sm32-pack-and-fit.json) |
+| llama.cpp, 2× Quadro RTX 6000 (48 GB total) | UD-Q4_K_M (35 GB) | 1,235 tok/s (@32K); 1,101 tok/s (@100K) | ~72 tok/s (short); 66.8 tok/s (@32K) | — | Prior local bench on the same 2× RTX 6000 host, Dec 5 2026 (supplied summary) |
+| Strata, 2× Quadro RTX 6000 (48 GB total), `--gpu 0,1` | Balanced / Ultra presets | — | Balanced: 80 tok/s (short), 58.6 tok/s (@32K); Ultra: 62 tok/s (short), 38 tok/s (@32K) | — | Prior local bench on the same 2× RTX 6000 host, Dec 8 2026 (supplied summary) |
+| External community measurement, 1× Quadro RTX 6000 (24 GB) | UD-Q4_K_M (36 GB), 99% RAM expert cache, `--prefill 8192` | 1,909 tok/s (@8K); 2,170 tok/s (@32K); 2,086 tok/s (@64K); 1,159 tok/s (@--prefill 512) | 99.0 tok/s (short); 96.1 tok/s (@32K) | — | [External post](https://x.com/amphibians_o/status/2130661656552522126) |
+
+Not measured here: project-maya's Qwen4 CPU-expert path requires AVX-512 and will not start on a Xeon E5-2690 v4 host CPU.
+
 ## Reference Hardware / Test Bench
 
 - 2× Quadro RTX 6000 (24 GB VRAM each, sm_75); current measured runs use a single Quadro RTX 6000, and multi-GPU is next.
