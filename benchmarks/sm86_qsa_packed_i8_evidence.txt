@@ -91,3 +91,32 @@ Compile-only resource audit for the release kernel specializations:
   sm_90  56                 56                0             24,224 B
   sm_120 86                 86                0             24,224 B
 The runtime condition gates the packed specialization to sm_86.
+
+
+40K hybrid follow-up (8 new pairs, analyzed separately from the original 3)
+============================================================================
+Same sm86 benchmark binary and runtime selector, SHA-256
+d1d01d63dbd9c2a22a8de323e60e2c578162f6138715531df246c34c97614c59.
+A = scalar reference, B = packed candidate. Fresh process per arm, 10 seconds
+between arms, 4 AB and 4 BA pairs. Each arm ran the same 40,962-token DFlash2
+request first, then the timed hybrid request (384 greedy tokens each).
+All 16 hybrid sequences matched the original token hash and acceptance 2.775.
+
+pair order baseline_pf candidate_pf pf_delta% baseline_dec candidate_dec dec_delta%
+1 AB 5272.2 5319.6 0.899 263.2 262.3 -0.342
+2 BA 5246.4 5305.7 1.13 261.7 259.8 -0.726
+3 AB 5245.3 5302.5 1.091 261.3 256.3 -1.914
+4 BA 5238.2 5301.1 1.201 260.3 261.0 0.269
+5 AB 5226.8 5294.2 1.29 260.2 259.5 -0.269
+6 BA 5241.9 5299.0 1.089 260.7 261.0 0.115
+7 AB 5242.0 5293.2 0.977 260.4 260.9 0.192
+8 BA 5238.9 5300.4 1.174 261.5 261.9 0.153
+
+Mean paired percent changes with approximate two-sided 95% paired t intervals
+(8 differences, 7 degrees of freedom, one GPU and one prompt):
+  prefill +1.11% [+1.00%, +1.21%], eight faster; AB +1.06%, BA +1.15%.
+  decode  -0.32% [-0.93%, +0.29%], four faster, four slower.
+Prefill is reproducibly faster on this workload. The decode interval includes
+zero and lies within the practical band of +/-1.5% for the mean. One individual
+pair was -1.91%. This does not establish a directional decode regression.
+Mean TTFT was 7.818 -> 7.733 s; full request time was 9.286 -> 9.205 s.
