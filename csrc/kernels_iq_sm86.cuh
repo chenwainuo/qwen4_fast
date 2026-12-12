@@ -19,6 +19,7 @@
 #include <cstring>
 #include "model_format_iq.hpp"
 #include "ggml_iq_common.cuh"
+#include "kernels_kv_stream.cuh"
 
 namespace q4iq {
 
@@ -95,6 +96,43 @@ __constant__ double c_rope_inv_freq_64[32] = {
     5.62341325190349121e-06, 3.39820832894255927e-06, 2.05352502645714607e-06, 1.24093776075171953e-06,
     7.49894209332455848e-07, 4.53158363760081793e-07, 2.73841963426436139e-07, 1.65481709994318162e-07,
 };
+
+// ---------------------------------------------------------------------------
+// IMROPE (interleaved M-RoPE, qwen4exp / Qwen3VL family)
+// ---------------------------------------------------------------------------
+// The text model is qwen4exp: rope.dimension_sections = [11, 11, 10, 0] and
+// the rope is IMROPE (llama.cpp GGML_ROPE_TYPE_IMROPE), not plain MROPE.
+// llama.cpp's rope_mrope_pos_idx(): with sect_dims = sum(sections) = 32 and
+// sector = (iw/2) % 32, the rotary pair `sector` takes its position from
+//   sector % 3 == 0 -> component 0 (t), if sector <  3*sections[0]
+//   sector % 3 == 1 -> component 1 (h), if sector <  3*sections[1]
+//   sector % 3 == 2 -> component 2 (w), if sector <  3*sections[2]
+//   otherwise      -> component 3 (z)
+// With sections [11,11,10,0]: t and h cover every sector, w covers
+// sector < 30, and sectors 30/31 fall back to component 3.
+// For plain text all four components hold the same position, so the choice
+// does not matter and the result stays bit-identical to the 1D path.
+#define QWEN4_IMROPE_SECTIONS_T 11
+#define QWEN4_IMROPE_SECTIONS_H 11
+#define QWEN4_IMROPE_SECTIONS_W 10
+
+// pick the position component for rotary pair `pair` (0..31)
+__host__ __device__ inline int qwen4_imrope_component(int pair) {
+    const int sect_dims = QWEN4_IMROPE_SECTIONS_T + QWEN4_IMROPE_SECTIONS_H +
+                          QWEN4_IMROPE_SECTIONS_W;  // 32
+    const int sector = pair % sect_dims;
+    if (sector % 3 == 1 && sector < 3 * QWEN4_IMROPE_SECTIONS_H) return 1;
+    if (sector % 3 == 2 && sector < 3 * QWEN4_IMROPE_SECTIONS_W) return 2;
+    if (sector % 3 == 0 && sector < 3 * QWEN4_IMROPE_SECTIONS_T) return 0;
+    return 3;
+}
+
+// the position a token uses for this rotary pair: the 4-component table when
+// present (d_pos4 != nullptr), else the 1D sequence position
+__device__ __forceinline__ int qwen4_rope_pos(int pair, int pos1d, const int* __restrict__ d_pos4, int b) {
+    if (d_pos4 == nullptr) return pos1d;
+    return d_pos4[b * 4 + qwen4_imrope_component(pair)];
+}
 __constant__ double c_rope_inv_freq_128[64] = {
     1.00000000000000000e+00, 7.77365030238775789e-01, 6.04296390238132752e-01, 4.69758881670649164e-01,
     3.65174127254837666e-01, 2.83873596475875511e-01, 2.20673406908458991e-01, 1.71543789634287902e-01,
@@ -2195,7 +2233,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode,
     const TreeSpecIQ* __restrict__ tree_spec = nullptr,
     int8_t* __restrict__ idx_spec_k_s8 = nullptr,
-    float* __restrict__ idx_spec_k_sc = nullptr
+    float* __restrict__ idx_spec_k_sc = nullptr,
+    const QsaStreamCtx* __restrict__ sctx = nullptr,
+    const int* __restrict__ d_pos4 = nullptr   // [B,4] IMROPE positions (t,h,w,z); null = 1D path
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2227,7 +2267,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float sn, cs;
-            rope_sincos_f64((double)pos * c_rope_inv_freq_64[pair], sn, cs);
+            int p = qwen4_rope_pos(pair, pos, d_pos4, b);
+            rope_sincos_f64((double)p * c_rope_inv_freq_64[pair], sn, cs);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         q_out[((size_t)b * 16 + y) * 256 + d] = __float2bfloat16(x);
@@ -2251,7 +2292,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float sn, cs;
-            rope_sincos_f64((double)pos * c_rope_inv_freq_64[pair], sn, cs);
+            int p = qwen4_rope_pos(pair, pos, d_pos4, b);
+            rope_sincos_f64((double)p * c_rope_inv_freq_64[pair], sn, cs);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
         size_t base_k = (size_t)store_pos * 2 + kh;
@@ -2263,6 +2305,16 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(k_cache)[base_k * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) k_scales[base_k * 8 + (d >> 5)] = __float2half(sc);
+            if (sctx) {   // KV streaming: keep the resident slot fresh (the host copy above is authoritative)
+                int slot = sctx->page_table[store_pos >> 2];
+                if (slot >= 0) {
+                    int t = store_pos & 3;
+                    uint8_t* pg = sctx->slot_pool + (size_t)slot * sctx->page_bytes;
+                    pg[(size_t)t * 512 + kh * 256 + d] = (uint8_t)(int8_t)q;
+                    if ((d & 31) == 0)
+                        *reinterpret_cast<half*>(pg + 4096 + (size_t)t * 32 + kh * 16 + (d >> 5) * 2) = __float2half(sc);
+                }
+            }
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2271,8 +2323,22 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
                 reinterpret_cast<uint8_t*>(k_cache)[base_k * 128 + (d >> 1)] = packed;
+                if (sctx) {
+                    int slot = sctx->page_table[store_pos >> 2];
+                    if (slot >= 0) {
+                        int t = store_pos & 3;
+                        sctx->slot_pool[(size_t)slot * sctx->page_bytes + (size_t)t * 256 + kh * 128 + (d >> 1)] = packed;
+                    }
+                }
             }
             if ((d & 31) == 0) k_scales[base_k * 8 + (d >> 5)] = __float2half(sc);
+            if (sctx && (d & 31) == 0) {
+                int slot = sctx->page_table[store_pos >> 2];
+                if (slot >= 0) {
+                    int t = store_pos & 3;
+                    *reinterpret_cast<half*>(sctx->slot_pool + (size_t)slot * sctx->page_bytes + 2048 + (size_t)t * 32 + kh * 16 + (d >> 5) * 2) = __float2half(sc);
+                }
+            }
         }
     } else if (y < 20) {
         int vh = y - 18;
@@ -2286,6 +2352,16 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(v_cache)[base_v * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) v_scales[base_v * 8 + (d >> 5)] = __float2half(sc);
+            if (sctx) {   // KV streaming: keep the resident slot fresh (the host copy above is authoritative)
+                int slot = sctx->page_table[store_pos >> 2];
+                if (slot >= 0) {
+                    int t = store_pos & 3;
+                    uint8_t* pg = sctx->slot_pool + (size_t)slot * sctx->page_bytes;
+                    pg[2048 + (size_t)t * 512 + vh * 256 + d] = (uint8_t)(int8_t)q;
+                    if ((d & 31) == 0)
+                        *reinterpret_cast<half*>(pg + 4224 + (size_t)t * 32 + vh * 16 + (d >> 5) * 2) = __float2half(sc);
+                }
+            }
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2294,8 +2370,22 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
                 reinterpret_cast<uint8_t*>(v_cache)[base_v * 128 + (d >> 1)] = packed;
+                if (sctx) {
+                    int slot = sctx->page_table[store_pos >> 2];
+                    if (slot >= 0) {
+                        int t = store_pos & 3;
+                        sctx->slot_pool[(size_t)slot * sctx->page_bytes + 1024 + (size_t)t * 256 + vh * 128 + (d >> 1)] = packed;
+                    }
+                }
             }
             if ((d & 31) == 0) v_scales[base_v * 8 + (d >> 5)] = __float2half(sc);
+            if (sctx && (d & 31) == 0) {
+                int slot = sctx->page_table[store_pos >> 2];
+                if (slot >= 0) {
+                    int t = store_pos & 3;
+                    *reinterpret_cast<half*>(sctx->slot_pool + (size_t)slot * sctx->page_bytes + 2176 + (size_t)t * 32 + vh * 16 + (d >> 5) * 2) = __float2half(sc);
+                }
+            }
         }
     } else if (y < 24) {
         // idx_q head ih = y - 20 (all 256 threads hit __syncthreads cleanly!)
@@ -2404,7 +2494,8 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
     half* const* __restrict__ k_scales,
     half* const* __restrict__ v_scales,
     const int* __restrict__ d_base_pos, int base_pos_imm,
-    const int8_t* __restrict__ commit_path, int commit_n
+    const int8_t* __restrict__ commit_path, int commit_n,
+    QsaStreamCtx* sctxs = nullptr   // [NUM_QSA_LAYERS] streaming ctx array (nullptr = flat mode)
 ) {
     if (commit_path == nullptr || commit_n <= 1) return;
     int qi = blockIdx.x;
@@ -2416,30 +2507,62 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
     void* vc = v_caches[qi];
     half* ks = (KV_MODE != 0) ? k_scales[qi] : nullptr;
     half* vs = (KV_MODE != 0) ? v_scales[qi] : nullptr;
+    QsaStreamCtx* sc = sctxs ? &sctxs[qi] : nullptr;   // in streaming mode kc/vc/ks/vs point at the host pools
 
     for (int m = 1; m < commit_n; ++m) {
         int src_b = (int)commit_path[m];
         if (src_b == m) continue;
         size_t s_row = (size_t)(base_pos + src_b) * 2 + kh;
         size_t d_row = (size_t)(base_pos + m)     * 2 + kh;
+        int d_pos = base_pos + m;
+        int slot = sc ? sc->page_table[d_pos >> 2] : -1;
+        uint8_t* pg = (slot >= 0) ? sc->slot_pool + (size_t)slot * sc->page_bytes : nullptr;
         if constexpr (KV_MODE == 0) {
             reinterpret_cast<__nv_bfloat16*>(kc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(kc)[s_row * 256 + d];
             reinterpret_cast<__nv_bfloat16*>(vc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(vc)[s_row * 256 + d];
         } else if constexpr (KV_MODE == 1) {
-            reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
-            reinterpret_cast<int8_t*>(vc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(vc)[s_row * 256 + d];
+            int8_t kval = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
+            int8_t vval = reinterpret_cast<const int8_t*>(vc)[s_row * 256 + d];
+            reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = kval;
+            reinterpret_cast<int8_t*>(vc)[d_row * 256 + d] = vval;
+            if (pg) {
+                int t = d_pos & 3;
+                pg[(size_t)t * 512 + kh * 256 + d] = (uint8_t)kval;
+                pg[2048 + (size_t)t * 512 + kh * 256 + d] = (uint8_t)vval;
+            }
             if (d < 8) {
-                ks[d_row * 8 + d] = ks[s_row * 8 + d];
-                vs[d_row * 8 + d] = vs[s_row * 8 + d];
+                half ksc = ks[s_row * 8 + d];
+                half vsc = vs[s_row * 8 + d];
+                ks[d_row * 8 + d] = ksc;
+                vs[d_row * 8 + d] = vsc;
+                if (pg) {
+                    int t = d_pos & 3;
+                    *reinterpret_cast<half*>(pg + 4096 + (size_t)t * 32 + kh * 16 + d * 2) = ksc;
+                    *reinterpret_cast<half*>(pg + 4224 + (size_t)t * 32 + kh * 16 + d * 2) = vsc;
+                }
             }
         } else {
             if (d < 128) {
-                reinterpret_cast<uint8_t*>(kc)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(kc)[s_row * 128 + d];
-                reinterpret_cast<uint8_t*>(vc)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(vc)[s_row * 128 + d];
+                uint8_t kval = reinterpret_cast<const uint8_t*>(kc)[s_row * 128 + d];
+                uint8_t vval = reinterpret_cast<const uint8_t*>(vc)[s_row * 128 + d];
+                reinterpret_cast<uint8_t*>(kc)[d_row * 128 + d] = kval;
+                reinterpret_cast<uint8_t*>(vc)[d_row * 128 + d] = vval;
+                if (pg) {
+                    int t = d_pos & 3;
+                    pg[(size_t)t * 256 + kh * 128 + d] = kval;
+                    pg[1024 + (size_t)t * 256 + kh * 128 + d] = vval;
+                }
             }
             if (d < 8) {
-                ks[d_row * 8 + d] = ks[s_row * 8 + d];
-                vs[d_row * 8 + d] = vs[s_row * 8 + d];
+                half ksc = ks[s_row * 8 + d];
+                half vsc = vs[s_row * 8 + d];
+                ks[d_row * 8 + d] = ksc;
+                vs[d_row * 8 + d] = vsc;
+                if (pg) {
+                    int t = d_pos & 3;
+                    *reinterpret_cast<half*>(pg + 2048 + (size_t)t * 32 + kh * 16 + d * 2) = ksc;
+                    *reinterpret_cast<half*>(pg + 2176 + (size_t)t * 32 + kh * 16 + d * 2) = vsc;
+                }
             }
         }
     }

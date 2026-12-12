@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -50,6 +51,215 @@ TOK_THINK_END = 248069          # </think>
 
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
 VALID_DECODE_MODES = ("hybrid", "dflash2", "nospec")
+
+# --- vision (mmproj) support helpers ------------------------------------------------
+# The engine loads an mmproj clip tower via --mmproj; serve.py smart-resizes each
+# image (Qwen-VL rule: keep aspect, align to 32, pixel count clamped), expands each
+# template <|image_pad|> in place into (w/32)*(h/32) vision tokens, and ships raw
+# RGB plus the grid as an "IMG" stdin line before the GEN line. Video parts are
+# anchored by dummy image parts so their frame-group pads land at the original
+# content position (each 2-frame group preceded by its midpoint timestamp).
+VISION_ALIGN = 32  # patch 16 * spatial merge 2
+VISION_PAD_TOKEN = "<|image_pad|>"
+MMPROJ_PATH: Optional[str] = None  # set from --mmproj; appended to the IQ engine cmd
+VISION_MIN_PIXELS = 8 * 32 * 32
+VISION_MAX_PIXELS = 4096 * 32 * 32
+VISION_ENGINE_MAX_PIXELS = 1024 * 1024  # engine buffer cap for the vision tower
+
+
+def _smart_resize(w: int, h: int, max_pix: Optional[int] = None):
+    """Qwen-VL style resize: preserve aspect ratio, align to 32, clamp pixel count."""
+    import math
+    f = VISION_ALIGN
+    wb = max(f, round(w / f) * f)
+    hb = max(f, round(h / f) * f)
+    max_pix = min(VISION_MAX_PIXELS, max_pix or VISION_ENGINE_MAX_PIXELS)
+    if wb * hb > max_pix:
+        beta = math.sqrt(w * h / max_pix)
+        wb = max(f, math.floor(w / beta / f) * f)
+        hb = max(f, math.floor(h / beta / f) * f)
+    elif wb * hb < VISION_MIN_PIXELS:
+        beta = math.sqrt(VISION_MIN_PIXELS / (w * h))
+        wb = max(f, math.ceil(w * beta / f) * f)
+        hb = max(f, math.ceil(h * beta / f) * f)
+    return wb, hb
+
+
+VISION_VIDEO_MAX_FRAMES = 512         # hard ceiling; fixed 2fps, frames = min(ceil(2*duration), ceiling)
+VISION_VIDEO_MAX_PIXELS = 512 * 512   # per frame, keeps video token cost sane
+
+
+def _walk_video_b64(obj, out):
+    """Collect video payloads (data: URLs) from content parts in order."""
+    if isinstance(obj, dict):
+        t = obj.get("type")
+        if t in ("video", "video_url"):
+            u = obj.get("video") or obj.get("video_url")
+            url = u.get("url") if isinstance(u, dict) else u
+            if isinstance(url, str) and url.startswith("data:") and "," in url:
+                out.append(url.split(",", 1)[1])
+        for v in obj.values():
+            _walk_video_b64(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_video_b64(v, out)
+    return out
+
+
+def _decode_video_frames(b64str: str, max_pix: int, max_frames: int):
+    """Decode a video to raw RGB frames at 2 fps via ffmpeg. Returns (w, h, [frames])."""
+    import base64
+    import os
+    import subprocess
+    import tempfile
+    raw = base64.b64decode(b64str)
+    fd, path = tempfile.mkstemp(suffix=".bin")
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+    try:
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path],
+            capture_output=True, text=True, timeout=60)
+        dims = pr.stdout.strip().split("x")
+        if len(dims) < 2:
+            return None
+        w, h = int(dims[0]), int(dims[1])
+        # fixed 2fps sampling; frame count adapts to duration (whole clip covered at
+        # 2fps up to VISION_VIDEO_MAX_FRAMES frames, then the ceiling truncates)
+        fps_eff = 2.0
+        cap = max_frames
+        try:
+            pr2 = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", path],
+                capture_output=True, text=True, timeout=60)
+            d = float(pr2.stdout.strip())
+            if d > 0:
+                cap = min(max_frames, int(math.ceil(2.0 * d)))
+        except Exception:
+            pass
+        vw, vh = _smart_resize(w, h, max_pix)
+        proc = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-i", path,
+             "-vf", f"fps={fps_eff},scale={vw}:{vh}:flags=area",
+             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        frames = []
+        fsz = vw * vh * 3
+        while len(frames) < cap:
+            buf = proc.stdout.read(fsz)
+            if len(buf) < fsz:
+                break
+            frames.append(buf)
+        proc.stdout.close()
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            proc.kill()
+        if not frames:
+            return None
+        return vw, vh, frames, fps_eff
+    finally:
+        os.unlink(path)
+
+
+def _walk_image_b64(obj, out):
+    """Collect base64 image payloads (data: URLs / anthropic base64 sources) in order."""
+    if isinstance(obj, dict):
+        t = obj.get("type")
+        if t == "image_url":
+            u = obj.get("image_url")
+            url = u.get("url") if isinstance(u, dict) else u
+            if isinstance(url, str) and url.startswith("data:") and "," in url:
+                out.append(url.split(",", 1)[1])
+        elif t == "input_image":
+            u = obj.get("image_url")
+            if isinstance(u, str) and u.startswith("data:") and "," in u:
+                out.append(u.split(",", 1)[1])
+        elif t == "image":
+            src = obj.get("source")
+            if isinstance(src, dict) and src.get("type") == "base64" and src.get("data"):
+                out.append(src["data"])
+        for v in obj.values():
+            _walk_image_b64(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_image_b64(v, out)
+    return out
+
+
+def _decode_image_to_768_rgb(b64str: str):
+    """Decode an encoded image to smart-resized RGB; returns (w, h, raw b64).
+
+    Pillow is an OPTIONAL enhancement (not a heavy runtime dep): without it we
+    cannot resize and return None so the caller fails loudly.
+    """
+    import base64
+    import io
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    raw = base64.b64decode(b64str)
+    im = Image.open(io.BytesIO(raw))
+    im = im.convert("RGB")
+    w, h = im.size
+    wb, hb = _smart_resize(w, h)
+    if (wb, hb) != (w, h):
+        im = im.resize((wb, hb), Image.BILINEAR)
+    return wb, hb, base64.b64encode(im.tobytes()).decode()
+
+
+def _walk_media_parts(obj, out=None):
+    """(kind, payload) pairs in content order: ("img", b64) / ("vid", b64)."""
+    if out is None:
+        out = []
+    if isinstance(obj, dict):
+        t = obj.get("type")
+        if t == "image_url":
+            u = obj.get("image_url")
+            url = u.get("url") if isinstance(u, dict) else u
+            if isinstance(url, str) and url.startswith("data:") and "," in url:
+                out.append(("img", url.split(",", 1)[1]))
+        elif t in ("video", "video_url"):
+            u = obj.get("video") or obj.get("video_url")
+            url = u.get("url") if isinstance(u, dict) else u
+            if isinstance(url, str) and url.startswith("data:") and "," in url:
+                out.append(("vid", url.split(",", 1)[1]))
+        elif t == "input_image":
+            u = obj.get("image_url")
+            if isinstance(u, str) and u.startswith("data:") and "," in u:
+                out.append(("img", u.split(",", 1)[1]))
+        elif t == "image":
+            src = obj.get("source")
+            if isinstance(src, dict) and src.get("type") == "base64" and src.get("data"):
+                out.append(("img", src["data"]))
+        for v in obj.values():
+            _walk_media_parts(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_media_parts(v, out)
+    return out
+
+
+_DUMMY_IMG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+
+def _replace_video_parts(obj):
+    """Deep copy with video parts swapped for 1x1 image parts (template pad anchor)."""
+    import copy
+
+    def rec(o):
+        if isinstance(o, dict):
+            if o.get("type") in ("video", "video_url"):
+                return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + _DUMMY_IMG_B64}}
+            return {k: rec(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [rec(v) for v in o]
+        return copy.deepcopy(o)
+
+    return rec(obj)
 
 
 def binary_supports_sampling(bin_path: Any) -> bool:
@@ -336,6 +546,8 @@ def build_default_engine_cmd(
             prof = str(cand_b)
     if prof:
         cmd.extend(["--expert-profile", prof])
+    if MMPROJ_PATH:
+        cmd.extend(["--mmproj", MMPROJ_PATH])
     desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
     return cmd, desc
 
@@ -511,6 +723,7 @@ class EngineWorker:
         self.default_mode = default_mode
         self.sampling_enabled = sampling_enabled
         self.proc: Optional[subprocess.Popen[str]] = None
+        self.pending_img_lines: List[str] = []  # IMG stdin lines queued before the next GEN
         self.lock = threading.Lock()
         self.start()
 
@@ -574,6 +787,7 @@ class EngineWorker:
         top_p: float = 1.0,
         top_k: int = 0,
         seed: Optional[int] = None,
+        img_lines: Optional[List[str]] = None,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
@@ -582,6 +796,11 @@ class EngineWorker:
         use_mode = mode or self.default_mode
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
         prompt_csv = ",".join(str(x) for x in prompt_ids)
+        # per-request IMG lines: prefer the explicit argument (no shared-state race);
+        # fall back to the queued attribute for legacy callers
+        if img_lines is None:
+            img_lines = self.pending_img_lines
+            self.pending_img_lines = []
         if self.sampling_enabled:
             eff_seed = int(seed) if seed is not None else (int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1))
             req_line = (
@@ -596,11 +815,15 @@ class EngineWorker:
                 self.start()
             assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
             try:
+                for il in img_lines:
+                    self.proc.stdin.write(il)
                 self.proc.stdin.write(req_line)
                 self.proc.stdin.flush()
             except BrokenPipeError:
                 self.start()
                 assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+                for il in img_lines:
+                    self.proc.stdin.write(il)
                 self.proc.stdin.write(req_line)
                 self.proc.stdin.flush()
 
@@ -633,6 +856,9 @@ class EngineWorker:
                     elif s.startswith("ERR "):
                         finished = True
                         raise ValueError(s[4:])
+                    elif s.startswith("[visten]"):
+                        sys.stderr.write(s + "\n")
+                        sys.stderr.flush()
             finally:
                 # If client cancelled/disconnected mid-stream (e.g. Esc in OpenCode or Stop in UI),
                 # drain remaining engine output until DONE/ERR before releasing lock so protocol never desyncs!
@@ -810,6 +1036,17 @@ class ServerContext:
         sd = body.get("seed")
         seed_i = int(sd) if (sd is not None and sd != "") else None
         return temp_f, top_p_f, top_k_i, seed_i
+
+    def image_pad_id(self) -> int:
+        pid = getattr(self, "_img_pad_id", None)
+        if pid is None:
+            try:
+                v = self.tokenizer.convert_tokens_to_ids(VISION_PAD_TOKEN)
+                pid = int(v) if isinstance(v, int) else 248056
+            except Exception:
+                pid = 248056
+            self._img_pad_id = pid
+        return pid
 
     def encode_chat(
         self,
@@ -1235,7 +1472,8 @@ def make_handler(ctx: ServerContext):
                     "backend": ctx.backend_desc,
                     "mode": getattr(ctx.worker, "default_mode", "hybrid"),
                     "sampling_enabled": bool(getattr(ctx.worker, "sampling_enabled", False)),
-                    "features": ["search"],
+                    "vision": bool(getattr(ctx, "vision_enabled", False)),
+                    "features": ["search"] + (["vision"] if getattr(ctx, "vision_enabled", False) else []),
                     "pid": os.getpid(),
                 })
                 return
@@ -1324,11 +1562,113 @@ def make_handler(ctx: ServerContext):
             elif isinstance(raw_stops, list):
                 stop_strings = [s for s in raw_stops if isinstance(s, str) and s]
 
+            # strip media from history: only the LAST user message keeps its media.
+            # Re-sending a video in every request re-uploads/re-decodes/re-encodes
+            # it (tens of seconds per turn) and buries the new image under thousands
+            # of stale vision pads (the model then confabulates "no image").
+            _MEDIA_TYPES = ("image_url", "video", "video_url", "input_image", "image")
+            if isinstance(messages, list) and messages:
+                last_user = -1
+                for i, m in enumerate(messages):
+                    if isinstance(m, dict) and m.get("role") == "user":
+                        last_user = i
+                for i, m in enumerate(messages):
+                    if i == last_user or not isinstance(m, dict):
+                        continue
+                    c = m.get("content")
+                    if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in _MEDIA_TYPES for p in c):
+                        m["content"] = [
+                            p if not (isinstance(p, dict) and p.get("type") in _MEDIA_TYPES)
+                            else {"type": "text", "text": "[media omitted from history]"}
+                            for p in c
+                        ]
+
+            # media in content order (images and videos interleaved). The template
+            # renders one <|image_pad|> per image part; video parts are replaced by
+            # dummy image parts so their pads anchor at the original content position.
+            media = _walk_media_parts(messages)
+            enc_messages = _replace_video_parts(messages) if any(k == "vid" for k, _ in media) else messages
             try:
-                prompt_ids, starts_in_think = ctx.encode_chat(messages, tools, body)
+                prompt_ids, starts_in_think = ctx.encode_chat(enc_messages, tools, body)
             except Exception as e:
                 self._send_json(400, {"error": {"message": f"Chat template encoding failed: {e}", "type": "invalid_request_error"}})
                 return
+
+            pad_id = ctx.image_pad_id()
+            lines = []
+            if media:
+                import base64 as _b64
+                queue = []
+                for kind, payload in media:
+                    if kind == "img":
+                        d = _decode_image_to_768_rgb(payload)  # smart-resized (w, h, b64)
+                        if d is None:
+                            self._send_json(400, {"error": {"message": "image input requires Pillow on the server (pip install pillow)", "type": "invalid_request_error"}})
+                            return
+                        queue.append(("img", d))
+                    else:
+                        dec = _decode_video_frames(payload, VISION_VIDEO_MAX_PIXELS, VISION_VIDEO_MAX_FRAMES)
+                        if dec is None:
+                            self._send_json(400, {"error": {"message": "video decode failed (ffmpeg required)", "type": "invalid_request_error"}})
+                            return
+                        vw, vh, frames, fps_eff = dec
+                        groups = []
+                        step = 2.0 / fps_eff  # seconds per sampled frame
+                        fi = 0
+                        gj = 0
+                        while fi < len(frames):
+                            f0 = frames[fi]
+                            f1 = frames[fi + 1] if fi + 1 < len(frames) else f0
+                            groups.append((vw, vh, f0, f1, gj * step + step / 2))
+                            gj += 1
+                            fi += 2
+                        queue.append(("vid", groups))
+                # expand each single-pad run in place, in content order
+                out = []
+                qi = 0
+                i = 0
+                n_ids = len(prompt_ids)
+                while i < n_ids:
+                    if prompt_ids[i] == pad_id:
+                        j = i
+                        while j < n_ids and prompt_ids[j] == pad_id:
+                            j += 1
+                        if qi >= len(queue):
+                            self._send_json(400, {"error": {"message": "media/pad run count mismatch after template encoding", "type": "invalid_request_error"}})
+                            return
+                        kind, payload = queue[qi]
+                        qi += 1
+                        if kind == "img":
+                            w, h, b = payload
+                            cells = (w // 32) * (h // 32)
+                            p0 = len(out)
+                            out.extend([pad_id] * cells)
+                            lines.append(f"IMG {w} {h} {pad_id} {w // 32} {h // 32} {p0} {b}\n")
+                        else:
+                            for (vw, vh, f0, f1, mid) in payload:
+                                ts_tok = ctx.tokenizer.encode(f"<{mid:.1f} seconds>", add_special_tokens=False)
+                                cells = (vw // 32) * (vh // 32)
+                                p0 = len(out) + len(ts_tok)
+                                out.extend(ts_tok)
+                                out.extend([pad_id] * cells)
+                                lines.append(f"IMG2 {vw} {vh} {pad_id} {vw // 32} {vh // 32} {p0} "
+                                             f"{_b64.b64encode(f0).decode()} {_b64.b64encode(f1).decode()}\n")
+                        i = j
+                        continue
+                    out.append(prompt_ids[i])
+                    i += 1
+                if qi != len(queue):
+                    self._send_json(400, {"error": {"message": "media/pad run count mismatch after template encoding", "type": "invalid_request_error"}})
+                    return
+                prompt_ids = out
+                import sys as _sys
+                try:
+                    print(f"[media] queue={[(k, (len(p) if k == 'vid' else 1)) for k, p in queue]} "
+                          f"runs_expanded={qi} lines={len(lines)} ids={len(prompt_ids)}",
+                          file=_sys.stderr, flush=True)
+                except Exception:
+                    pass  # logging must never break the request path
+            # (lines are passed per-request to stream_tokens; no shared state)
 
             req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
             created = int(time.time())
@@ -1353,6 +1693,7 @@ def make_handler(ctx: ServerContext):
                     max_tokens, starts_in_think, tools, stop_strings, include_usage,
                     sampling=sampling,
                     req_mode=req_mode,
+                    img_lines=lines,
                 )
             else:
                 self._handle_non_stream(
@@ -1360,6 +1701,7 @@ def make_handler(ctx: ServerContext):
                     max_tokens, starts_in_think, tools, stop_strings,
                     sampling=sampling,
                     req_mode=req_mode,
+                    img_lines=lines,
                 )
 
         def _handle_search(self) -> None:
@@ -1427,6 +1769,9 @@ def make_handler(ctx: ServerContext):
                 self._send_json(200, {"input_tokens": max(1, approx)})
 
         def _handle_anthropic_messages(self, body: Dict[str, Any]) -> None:
+            if _walk_image_b64(body, []):
+                self._send_json(400, {"error": {"message": "vision input is currently wired for /v1/chat/completions only", "type": "invalid_request_error"}})
+                return
             """Native Anthropic /v1/messages endpoint for official Claude Code (`claude`)."""
             raw_msgs = body.get("messages")
             if not isinstance(raw_msgs, list) or not raw_msgs:
@@ -1769,6 +2114,9 @@ def make_handler(ctx: ServerContext):
                 ctx.end_request(in_toks, stats, stop_reason)
 
         def _handle_openai_responses(self, body: Dict[str, Any]) -> None:
+            if _walk_image_b64(body, []):
+                self._send_json(400, {"error": {"message": "vision input is currently wired for /v1/chat/completions only", "type": "invalid_request_error"}})
+                return
             """Native OpenAI /v1/responses endpoint for official Codex CLI (`codex`)."""
             oa_msgs: List[Dict[str, Any]] = []
             if body.get("instructions"):
@@ -2060,6 +2408,7 @@ def make_handler(ctx: ServerContext):
             include_usage: bool,
             sampling: Tuple[float, float, int, Optional[int]] = (0.0, 1.0, 0, None),
             req_mode: Optional[str] = None,
+            img_lines: Optional[List[str]] = None,
         ) -> None:
             self.send_response(200)
             self._send_cors()
@@ -2109,6 +2458,7 @@ def make_handler(ctx: ServerContext):
                 for ev_type, payload in ctx.worker.stream_tokens(
                     prompt_ids, max_tokens, ctx.stop_ids,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                    img_lines=img_lines,
                 ):
                     if ev_type == "done":
                         stats = payload
@@ -2290,6 +2640,7 @@ def make_handler(ctx: ServerContext):
             stop_strings: List[str],
             sampling: Tuple[float, float, int, Optional[int]] = (0.0, 1.0, 0, None),
             req_mode: Optional[str] = None,
+            img_lines: Optional[List[str]] = None,
         ) -> None:
             in_think = starts_in_think
             in_tool = False
@@ -2308,6 +2659,7 @@ def make_handler(ctx: ServerContext):
                     for ev_type, payload in ctx.worker.stream_tokens(
                         prompt_ids, max_tokens, ctx.stop_ids,
                         mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                        img_lines=img_lines,
                     ):
                         if ev_type == "done":
                             stats = payload
@@ -2429,6 +2781,7 @@ def main() -> None:
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
+    ap.add_argument("--mmproj", default=None, help="vision mmproj gguf path; enables image input on /v1/chat/completions")
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
@@ -2444,7 +2797,11 @@ def main() -> None:
     ap.add_argument("--default-top-p", type=float, default=0.95, help="Default top_p when omitted by client (Qwen4 official: 0.95)")
     ap.add_argument("--default-top-k", type=int, default=20, help="Default top_k when omitted by client (Qwen4 official: 20)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
+    ap.add_argument("--kv-stream", action="store_true", help="KV streaming for QSA layers: host-authoritative K/V + VRAM slot pool + CLOCK residency (needs an engine with streaming support; requires --kv int8/int4)")
+    ap.add_argument("--kv-stream-slots", type=int, default=0, help="Streaming slot-pool size per layer (0 = engine default 8192)")
     args = ap.parse_args()
+    global MMPROJ_PATH
+    MMPROJ_PATH = args.mmproj
 
     # Resolve shared models_dir seamlessly (never misses ~/.qwen4_fast/models or ./models)
     if args.models_dir:
@@ -2492,6 +2849,10 @@ def main() -> None:
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
         )
+        if args.kv_stream:
+            cmd.append("--kv-stream")
+            if args.kv_stream_slots > 0:
+                cmd.extend(["--kv-stream-slots", str(args.kv_stream_slots)])
 
     eff_max_seq = 65536
     if "--max-seq" in cmd:
@@ -2560,6 +2921,8 @@ def main() -> None:
         default_top_k=args.default_top_k,
     )
     httpd.RequestHandlerClass = make_handler(ctx)
+    # vision capability: the engine was launched with an mmproj (image encoder)
+    ctx.vision_enabled = "--mmproj" in cmd
 
     def handle_sig(signum: int, _frame: Any) -> None:
         print(f"\n[serve] Shutting down (signal {signum})...", flush=True)

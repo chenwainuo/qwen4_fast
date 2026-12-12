@@ -1755,6 +1755,10 @@
       stream: null,          // { convId, nodeId, ctrl, ... }
       queue: [],             // [{ convId, text, atts, search }]
       attachments: [],       // pending composer attachments
+      images: [],            // pending composer images (data URLs, vision engines only)
+      videos: [],             // pending composer videos (data URLs)
+      vision: false,         // engine reports image support via /health
+      health_ok: false,      // last /health fetch succeeded
       searchingNodeId: null,
       lastTps: null,
       lastTtft: null,
@@ -1977,6 +1981,16 @@
       }
       return out + (n.content || '');
     }
+    // multimodal payload: text plus image_url parts when the turn carries images
+    function userPayloadParts(n) {
+      if ((!n.images || !n.images.length) && (!n.videos || !n.videos.length)) return null;
+      const parts = [];
+      const txt = userPayload(n);
+      if (txt && txt.trim()) parts.push({ type: 'text', text: txt });
+      for (const im of n.images) parts.push({ type: 'image_url', image_url: { url: im.dataUrl } });
+      for (const vd of (n.videos || [])) parts.push({ type: 'video', video: { url: vd.dataUrl } });
+      return parts;
+    }
     function buildMessages(c, nodes) {
       let sys = effectiveSystem(c);
       if (c.compact) {
@@ -1989,7 +2003,7 @@
       const msgs = [];
       if (sys && sys.trim()) msgs.push({ role: 'system', content: sys });
       for (const n of nodes) {
-        if (n.role === 'user') msgs.push({ role: 'user', content: userPayload(n) });
+        if (n.role === 'user') { const p = userPayloadParts(n); msgs.push({ role: 'user', content: p !== null ? p : userPayload(n) }); }
         else if (n.role === 'assistant' && n.content && !n.error) msgs.push({ role: 'assistant', content: n.content });
       }
       return msgs;
@@ -2976,6 +2990,27 @@
       m.dataset.id = n.id;
       const busy = isBusy();
       if (n.role === 'user') {
+        if (n.videos && n.videos.length) {
+          const row = el('div', 'user-files');
+          for (const vd of n.videos) {
+            const ch = el('span', 'att-chip');
+            ch.innerHTML = `${ic('file')}<span class="nm"></span>`;
+            ch.querySelector('.nm').textContent = vd.name;
+            row.appendChild(ch);
+          }
+          m.appendChild(row);
+        }
+        if (n.images && n.images.length) {
+          const row = el('div', 'user-files');
+          for (const im of n.images) {
+            const th = el('img');
+            th.src = im.dataUrl;
+            th.alt = im.name;
+            th.style.cssText = 'max-width:220px;max-height:220px;border-radius:8px;margin:4px;display:block';
+            row.appendChild(th);
+          }
+          m.appendChild(row);
+        }
         if (n.attachments && n.attachments.length) {
           const files = el('div', 'user-files');
           for (const a of n.attachments) {
@@ -3198,7 +3233,7 @@
       const send = () => {
         const v = ta.value.trim();
         if (!v && !(n.attachments && n.attachments.length)) return;
-        sendUserTurn(c, v, cloneJSON(n.attachments || []), state.webSearch, n.parentId);
+        sendUserTurn(c, v, cloneJSON(n.attachments || []), state.webSearch, n.parentId, cloneJSON(n.images || []), cloneJSON(n.videos || []));
       };
       box.addEventListener('click', (e) => {
         const b = e.target.closest('[data-e]');
@@ -3408,14 +3443,14 @@
       return ok;
     }
 
-    async function sendUserTurn(c, text, atts, useSearch, parentId) {
+    async function sendUserTurn(c, text, atts, useSearch, parentId, imgs, vids) {
       if (isBusy()) return;
       ensureSaved(c);
       closeSlash();
       closeSettings(false);
       const path = getPath(c);
       const pid = parentId || (path.length ? path[path.length - 1].id : 'root');
-      const u = addChild(c, pid, { role: 'user', content: text, attachments: atts || [] });
+      const u = addChild(c, pid, { role: 'user', content: text, attachments: atts || [], images: imgs || [], videos: vids || [] });
       if (c.titleAuto && pid === 'root' && c.nodes.root.children.length === 1) c.title = deriveTitle(text || (atts && atts[0] && atts[0].name) || 'New chat');
       const a = addChild(c, u.id, { role: 'assistant', content: '', reasoning: '' });
       touch(c);
@@ -3544,11 +3579,25 @@
         });
       } catch (err) {
         if (err && err.name === 'AbortError') S.stopped = true;
-        else { a.error = String((err && err.message) || err || 'Network error'); a.errorNoRetry = !!(err && err.noRetry); }
+        else {
+          a.error = String((err && err.message) || err || 'Network error');
+          a.errorNoRetry = !!(err && err.noRetry);
+          // restore media to the composer so a retry/resend keeps the attachments
+          if (state._mediaBackup) {
+            state.attachments = state._mediaBackup.atts;
+            state.images = state._mediaBackup.imgs;
+            state.videos = state._mediaBackup.vids;
+            state._mediaBackup = null;
+            renderAttachments();
+            updateContext();
+            updateComposerState();
+          }
+        }
       } finally {
         if (S.raf) { cancelAnimationFrame(S.raf); clearTimeout(S.raf); }
         clearInterval(liveTimer);
         state.stream = null;
+        if (!a.error) state._mediaBackup = null;
         if (S.thinkStart && !S.thinkEnd) S.thinkEnd = S.tLast || performance.now();
         if (S.thinkStart) { a.thinkSec = Math.round((S.thinkEnd - S.thinkStart) / 100) / 10; a.thinkTok = S.thinkDeltas; }
         if (!a.error) {
@@ -3612,7 +3661,7 @@
       renderQueue();
       const c = WS.convs[q.convId] || (WS.draft && WS.draft.id === q.convId ? WS.draft : null);
       if (!c) { dispatchQueue(); return; }
-      sendUserTurn(c, q.text, q.atts, q.search);
+      sendUserTurn(c, q.text, q.atts, q.search, null, q.imgs, q.vids);
     }
     $('#queueSendNow').addEventListener('click', () => {
       if (state.searchCtrl) state.searchCtrl.abort();
@@ -3626,12 +3675,12 @@
      * ===================================================================== */
     function updateComposerState() {
       const busy = isBusy();
-      sendBtn.classList.toggle('stop', busy && !input.value.trim() && !state.attachments.length);
+      sendBtn.classList.toggle('stop', busy && !input.value.trim() && !state.attachments.length && !state.images.length && !state.videos.length);
       const stopMode = sendBtn.classList.contains('stop');
       sendBtn.innerHTML = ic(stopMode ? 'stop' : 'arrowUp');
       sendBtn.setAttribute('aria-label', stopMode ? 'Stop generating' : (busy ? 'Queue message' : 'Send'));
       sendBtn.title = stopMode ? 'Stop' : (busy ? 'Queue (sends when current reply finishes)' : 'Send (Enter)');
-      sendBtn.disabled = !busy && !input.value.trim() && !state.attachments.length;
+      sendBtn.disabled = !busy && !input.value.trim() && !state.attachments.length && !state.images.length && !state.videos.length;
       input.placeholder = busy ? 'Type to queue a follow-up…' : 'Message Qwen4-35B-A3B…';
     }
     function resizeInput() {
@@ -3668,22 +3717,28 @@
     function submitComposer() {
       const text = input.value.trim();
       const atts = state.attachments.map(a => ({ name: a.name, size: a.size, tokens: a.tokens, text: a.text, lang: a.lang }));
-      if (!text && !atts.length) return;
+      const imgs = state.images.map(a => ({ name: a.name, size: a.size, dataUrl: a.dataUrl }));
+      const vids = state.videos.map(a => ({ name: a.name, size: a.size, dataUrl: a.dataUrl }));
+      if (!text && !atts.length && !imgs.length && !vids.length) return;
+      // keep a backup so a failed send can restore the media to the composer
+      state._mediaBackup = { atts: cloneJSON(atts), imgs: cloneJSON(imgs), vids: cloneJSON(vids) };
       const c = curConv() || (WS.draft = newConv(null));
       input.value = '';
       state.attachments = [];
+      state.images = [];
+      state.videos = [];
       renderAttachments();
       resizeInput();
       closeSlash();
       if (isBusy()) {
         ensureSaved(c);
-        state.queue.push({ convId: c.id, text, atts, search: state.webSearch });
+        state.queue.push({ convId: c.id, text, atts, imgs, vids, search: state.webSearch });
         renderQueue();
         updateComposerState();
         renderSidebar();
         return;
       }
-      sendUserTurn(c, text, atts, state.webSearch);
+      sendUserTurn(c, text, atts, state.webSearch, null, imgs, vids);
     }
 
     /* ---------- Attachments ---------- */
@@ -3695,9 +3750,54 @@
       if (!ext || /^(makefile|dockerfile|readme|license|cmakelists)/i.test(name)) return 'maybe';
       return false;
     }
+    async function downscaleImageFile(f, maxDim) {
+      const dataUrl = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(r.result);
+        r.onerror = () => rej(new Error('read'));
+        r.readAsDataURL(f);
+      });
+      return await new Promise((res, rej) => {
+        const img = new Image();
+        img.onload = () => {
+          const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const cv = document.createElement('canvas');
+          cv.width = w; cv.height = h;
+          cv.getContext('2d').drawImage(img, 0, 0, w, h);
+          res(cv.toDataURL('image/jpeg', 0.85));
+        };
+        img.onerror = () => rej(new Error('decode'));
+        img.src = dataUrl;
+      });
+    }
     async function addFiles(list) {
       let added = 0;
       for (const f of Array.from(list || [])) {
+        if (f.type && f.type.startsWith("image/")) {
+          if (!state.vision) {
+            toast(state.health_ok ? `当前引擎为纯文本模型, 不支持图片输入: ${f.name}` : `服务未连接, 无法确认图片支持能力, 请稍后重试: ${f.name}`);
+            continue;
+          }
+          if (state.images.some(a => a.name === f.name && a.size === f.size)) continue;
+          try {
+            const dataUrl = await downscaleImageFile(f, 768);
+            state.images.push({ id: uid('img'), name: f.name, size: f.size, dataUrl });
+          } catch { toast(`Could not read ${f.name}`); continue; }
+          added++;
+          continue;
+        }
+        if (f.type && f.type.startsWith("video/")) {
+          if (f.size > 64 * 1024 * 1024) { toast(`${f.name}: videos limited to 64 MB`); continue; }
+          if (state.videos.some(a => a.name === f.name && a.size === f.size)) continue;
+          try {
+            const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(new Error('read')); r.readAsDataURL(f); });
+            state.videos.push({ id: uid('vid'), name: f.name, size: f.size, dataUrl });
+          } catch { toast(`Could not read ${f.name}`); continue; }
+          added++;
+          continue;
+        }
         const kind = isTextFile(f);
         if (!kind) { toast(`${f.name}: only text & code files can be attached`); continue; }
         if (f.size > MAX_FILE_BYTES) { toast(`${f.name} is larger than 2 MB`); continue; }
@@ -3711,8 +3811,8 @@
       if (added) { renderAttachments(); updateContext(); updateComposerState(); input.focus(); }
     }
     function renderAttachments() {
-      attRow.hidden = !state.attachments.length;
-      attRow.replaceChildren(...state.attachments.map(a => {
+      attRow.hidden = !state.attachments.length && !state.images.length && !state.videos.length;
+      const chips = state.attachments.map(a => {
         const chip = el('span', 'att-chip');
         chip.dataset.id = a.id;
         chip.innerHTML = `${ic('file')}<span class="nm"></span><span class="meta">${fmtBytes(a.size)} · ~${fmtK(a.tokens)} tok</span><button type="button" aria-label="Remove attachment">${ic('x')}</button>`;
@@ -3725,7 +3825,35 @@
           updateComposerState();
         });
         return chip;
-      }));
+      });
+      const imgChips = state.images.map(a => {
+        const chip = el('span', 'att-chip');
+        chip.dataset.id = a.id;
+        chip.innerHTML = `<img alt="" style="width:22px;height:22px;border-radius:4px;object-fit:cover"><span class="nm"></span><span class="meta">${fmtBytes(a.size)}</span><button type="button" aria-label="Remove image">${ic('x')}</button>`;
+        chip.querySelector('img').src = a.dataUrl;
+        chip.querySelector('.nm').textContent = a.name;
+        chip.title = a.name;
+        chip.querySelector('button').addEventListener('click', () => {
+          state.images = state.images.filter(x => x.id !== a.id);
+          renderAttachments();
+          updateComposerState();
+        });
+        return chip;
+      });
+      const vidChips = state.videos.map(a => {
+        const chip = el('span', 'att-chip');
+        chip.dataset.id = a.id;
+        chip.innerHTML = `${ic('file')}<span class="nm"></span><span class="meta">${fmtBytes(a.size)}</span><button type="button" aria-label="Remove video">${ic('x')}</button>`;
+        chip.querySelector('.nm').textContent = a.name;
+        chip.title = a.name;
+        chip.querySelector('button').addEventListener('click', () => {
+          state.videos = state.videos.filter(x => x.id !== a.id);
+          renderAttachments();
+          updateComposerState();
+        });
+        return chip;
+      });
+      attRow.replaceChildren(...chips, ...imgChips, ...vidChips);
     }
     $('#attachBtn').addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', () => { addFiles(fileInput.files); fileInput.value = ''; });
@@ -3957,6 +4085,7 @@
       for (const n of nodes) {
         if (n.role === 'user') {
           for (const a of n.attachments || []) att += a.tokens + 8;
+          att += (n.images || []).length * 576;
           conv += estTokens(n.content) + (n.search ? estTokens(userPayload({ search: n.search })) : 0) + 4;
         } else if (n.role === 'assistant') {
           conv += estTokens(n.content) + 4;
@@ -3970,6 +4099,7 @@
         conv = Math.max(conv, rest + after);
       }
       for (const a of state.attachments) att += a.tokens + 8;
+      att += state.images.length * 576 + state.videos.length * 256;
       conv += estTokens(input.value);
       const used = sys + att + conv;
       return { sys, att, conv, used, max: state.maxSeq, measured: !!measured, compacted };
@@ -4143,7 +4273,7 @@
         { t: 'Export chat as JSON', icon: 'download', run: () => exportConv(c, 'json'), off: !c || !getPath(c).length },
         { t: 'Compact context', icon: 'compress', run: compactConversation, off: !c || getPath(c).length < 2 },
         { t: state.webSearch ? 'Turn web search off' : 'Turn web search on', icon: 'globe', run: () => setWebSearch(!state.webSearch) },
-        { t: 'Clear attachments', icon: 'paperclip', run: () => { state.attachments = []; renderAttachments(); updateContext(); updateComposerState(); }, off: !state.attachments.length },
+        { t: 'Clear attachments', icon: 'paperclip', run: () => { state.attachments = []; state.images = []; state.videos = []; renderAttachments(); updateContext(); updateComposerState(); }, off: !state.attachments.length && !state.images.length && !state.videos.length },
         { t: 'Edit system prompt', icon: 'text', run: openSysEditor },
         { t: 'Response settings', icon: 'sliders', run: openSettings },
         { t: 'Context & telemetry', icon: 'layers', run: openCtxPop },
@@ -4648,6 +4778,8 @@
         const d = await r.json();
         if (d.model) state.model = d.model;
         if (d.max_seq) state.maxSeq = Number(d.max_seq) || state.maxSeq;
+        if (d.vision !== undefined) state.vision = !!d.vision;
+        state.health_ok = true;
         state.backendText = d.backend || 'local GPU';
         backendBadge.textContent = shortBackend(d);
         statusRow.title = state.backendText;
@@ -4655,6 +4787,7 @@
         updateContext();
         return true;
       } catch {
+        state.health_ok = false;
         backendBadge.textContent = 'offline · retrying';
         setStatus('offline');
         return false;
@@ -4680,6 +4813,7 @@
         backendBadge.textContent = shortBackend(d);
         if (d.model) state.model = d.model;
         if (d.max_seq) state.maxSeq = Number(d.max_seq) || state.maxSeq;
+        if (d.vision !== undefined) state.vision = !!d.vision;
         let changed = false;
         const num = (v) => typeof v === 'number' && Number.isFinite(v);
         if (typeof d.sampling_enabled === 'boolean' && state.server.samplingEnabled !== d.sampling_enabled) { state.server.samplingEnabled = d.sampling_enabled; changed = true; }
