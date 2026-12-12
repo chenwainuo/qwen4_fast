@@ -57,6 +57,19 @@ Different GPU counts, quantizations, context lengths, and protocols — treat th
 
 Not measured here: project-maya's Qwen4 CPU-expert path requires AVX-512 and will not start on a Xeon E5-2690 v4 host CPU.
 
+#### Single-GPU multi-quant sweep on sm_75 (Q4SM-33, INT8 KV)
+
+Fresh unified runs on 1× Quadro RTX 6000 for four hot-resident `.q4iq` packs: synthetic 2048- and 4096-token prompts, 32 generated tokens, INT8 KV at max_seq 65536, chunk 64, forced S8TC, greedy; means of the three post-warm-up rows per cell ([record](benchmarks/sm75/q4sm33-quant-sweep.json)). Prefill columns show the nospec-run aggregates (DFlash2-run prefill rows are in the record). All packs kept 10,240/10,240 experts resident (100 % VRAM) in every cell. DFlash2 acceptance on these synthetic prompts is context-dependent and is shown per cell.
+
+| Pack (`.q4iq` file) | Prefill @2K | Prefill @4K | Decode nospec @2K | Decode nospec @4K | Decode DFlash2 @2K | Decode DFlash2 @4K |
+|---|---:|---:|---:|---:|---:|---:|
+| UD-IQ2_XS (12.286 GiB) | 1091.0 | 1071.3 | 100.9 | 100.7 | 120.4 (accept 1.82) | 139.8 (accept 2.21) |
+| GSQ-RCO-IQ3_XXS (14.008 GiB) | 1075.4 | 1052.8 | 103.2 | 102.9 | 152.1 (accept 2.38) | 246.1 (accept 3.88) |
+| UD-IQ4_XS (19.170 GiB) | 1363.4 | 1328.2 | 105.8 | 105.4 | 133.8 (accept 1.94) | 143.0 (accept 2.07) |
+| Cyber-Q4_K_M (20.362 GiB; different fine-tune) | 889.2 | 875.1 | 90.4 | 90.5 | 213.1 (accept 3.88) | 173.5 (accept 3.10) |
+
+Not in this hot-resident sweep: UD-IQ2_M (its `IQ2_M` tensor type is absent from the `.q4iq` packer type table) and UD-Q5_K_M (synthetic Q5_K experts estimate 20.625 GiB, only ~95.8 % resident at 4096 INT8 on a 24 GB card). See the record for per-row values and ready VRAM.
+
 ## Reference Hardware / Test Bench
 
 - 2× Quadro RTX 6000 (24 GB VRAM each, sm_75); current measured runs use a single Quadro RTX 6000, and multi-GPU is next.
