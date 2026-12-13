@@ -21,6 +21,7 @@
 #include <dispatch/dispatch.h>
 
 #include "../model_format_iq.hpp"
+#include "../ple_table_iq.hpp"
 
 namespace q4metal {
 
@@ -75,55 +76,33 @@ static inline int open_nvme_nocache(const std::string& path, bool nocache = true
     return fd;
 }
 
-// Parse GGUF header to locate raw IQ4_NL PLE tensor offset (mirrors engine_iq.cu)
+// Locate the IQ4_NL PLE table via the shared validated parser
+// (q4iq::ple_parse_gguf); Metal supports IQ4_NL only and the fixed
+// Qwen4 PLE row count. Returns the absolute data offset, sets byte total.
 static inline uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t& out_nbytes) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) { std::fprintf(stderr, "Cannot open PLE GGUF %s\n", path.c_str()); std::exit(1); }
-    auto rd_u32 = [&]() { uint32_t v = 0; if (std::fread(&v, 4, 1, f) != 1) std::exit(1); return v; };
-    auto rd_u64 = [&]() { uint64_t v = 0; if (std::fread(&v, 8, 1, f) != 1) std::exit(1); return v; };
-    auto skip_str = [&]() { uint64_t l = rd_u64(); fseeko(f, (off_t)l, SEEK_CUR); };
-    std::function<void(uint32_t)> skip_val = [&](uint32_t vt) {
-        if (vt == 0 || vt == 1 || vt == 7) fseeko(f, 1, SEEK_CUR);
-        else if (vt == 2 || vt == 3)       fseeko(f, 2, SEEK_CUR);
-        else if (vt == 4 || vt == 5 || vt == 6) fseeko(f, 4, SEEK_CUR);
-        else if (vt == 10 || vt == 11 || vt == 12) fseeko(f, 8, SEEK_CUR);
-        else if (vt == 8) skip_str();
-        else if (vt == 9) {
-            uint32_t et = rd_u32(); uint64_t n = rd_u64();
-            for (uint64_t i = 0; i < n; ++i) skip_val(et);
-        }
-    };
-    char magic[4];
-    if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "GGUF", 4) != 0) {
-        std::fprintf(stderr, "Not a valid GGUF: %s\n", path.c_str()); std::exit(1);
+    q4iq::PleGgufInfo info;
+    if (!q4iq::ple_parse_gguf(path, info, true)) {
+        std::fprintf(stderr, "PLE GGUF %s: %s\n", path.c_str(), info.err.c_str());
+        std::exit(1);
     }
-    rd_u32();
-    uint64_t nt = rd_u64(), nkv = rd_u64();
-    uint64_t align = 32;
-    for (uint64_t i = 0; i < nkv; ++i) {
-        uint64_t kl = rd_u64();
-        std::string k(kl, '\0');
-        if (std::fread(&k[0], 1, kl, f) != kl) std::exit(1);
-        uint32_t vt = rd_u32();
-        if (k == "general.alignment" && vt == 4) align = rd_u32();
-        else skip_val(vt);
+    if (info.ggml_type != q4iq::GGML_TYPE_IQ4_NL) {
+        std::fprintf(stderr, "PLE GGUF %s: type %u, Metal PLE supports IQ4_NL only\n",
+                     path.c_str(), info.ggml_type);
+        std::exit(1);
     }
-    uint64_t toff = 0, numel = 1;
-    uint32_t tt = 0;
-    for (uint64_t i = 0; i < nt; ++i) {
-        skip_str();
-        uint32_t nd = rd_u32();
-        uint64_t ne = 1;
-        for (uint32_t d = 0; d < nd; ++d) ne *= rd_u64();
-        uint32_t t = rd_u32();
-        uint64_t o = rd_u64();
-        if (i == 0) { toff = o; numel = ne; tt = t; }
+    if (info.rows != (uint64_t)q4iq::PLE_N_ROWS) {
+        std::fprintf(stderr, "PLE GGUF %s: rows=%llu, expected %lld for the Qwen4 PLE pack\n",
+                     path.c_str(), (unsigned long long)info.rows, (long long)q4iq::PLE_N_ROWS);
+        std::exit(1);
     }
-    uint64_t cur = (uint64_t)ftello(f);
-    uint64_t data_start = (cur + align - 1) & ~(align - 1);
-    std::fclose(f);
-    out_nbytes = (numel / q4iq::ggml_blck_size(tt)) * q4iq::ggml_type_size(tt);
-    return data_start + toff;
+    static constexpr uint32_t kExpectedRowBytes = 4 * 18;  // IQ4_NL, 128 elems/row
+    if (info.row_bytes != kExpectedRowBytes) {
+        std::fprintf(stderr, "PLE GGUF %s: row_bytes=%u, expected %u for IQ4_NL\n",
+                     path.c_str(), info.row_bytes, kExpectedRowBytes);
+        std::exit(1);
+    }
+    out_nbytes = info.table_bytes;
+    return info.data_off;
 }
 
 static constexpr int8_t KVALUES_IQ4NL[16] = {
@@ -168,6 +147,15 @@ struct PleNvmeStore {
         std::memcpy(offs, o16, sizeof(offs));
         std::memcpy(vsz, v16, sizeof(vsz));
         data_off = find_gguf_first_tensor_offset(gguf_path, total_bytes);
+        const int64_t table_rows = (int64_t)(total_bytes / ROW_BYTES);
+        for (int h = 0; h < 16; ++h) {
+            // Subtraction form: offs+vsz could overflow int64 on malformed input.
+            if (offs[h] < 0 || vsz[h] <= 0 || vsz[h] > table_rows - offs[h]) {
+                std::fprintf(stderr, "[NVMe] PLE head %d off=%lld size=%lld exceeds table rows=%lld\n",
+                             h, (long long)offs[h], (long long)vsz[h], (long long)table_rows);
+                std::exit(1);
+            }
+        }
         use_mmap = ram_resident;
 
         if (use_mmap) {
