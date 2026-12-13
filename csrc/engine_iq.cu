@@ -554,6 +554,9 @@ struct Qwen4IQEngine {
     struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
     std::unordered_map<uint64_t, PosRing> persist_ngram4_pos;
     std::vector<int64_t>                  persist_ngram4_toks;
+    int kv_swap_slots = 4; // host-RAM whole-context snapshots (0 = off)
+    size_t kv_swap_budget_bytes = 8ULL << 30; // host-RAM cap for pool snapshots (OOM guard)
+    ContextPool context_pool;
     float* d_gdn_state[30]{};             // [32, 128, 128]
     float* d_gdn_conv_state[30]{};        // [3, 8192]
     float* d_gdn_preconv[30]{};           // [8, 8192]
@@ -1752,6 +1755,14 @@ struct Qwen4IQEngine {
         }
 
         prefix_cache.init(prefix_cache_slots, has_dflash);
+        context_pool.max_entries = (prefix_cache.enabled && kv_swap_slots > 0) ? kv_swap_slots : 0;
+        context_pool.budget_bytes = kv_swap_budget_bytes;
+        if (context_pool.enabled()) {
+            printf("[kv-swap] ContextPool: %d host-RAM context snapshot(s), budget %.1f GiB\n",
+                   context_pool.max_entries, (double)kv_swap_budget_bytes / (1024.0 * 1024.0 * 1024.0));
+        } else if (kv_swap_slots > 0 && !prefix_cache.enabled) {
+            printf("[kv-swap] disabled (needs --prefix-cache-slots >= 1 for aligned checkpoints)\n");
+        }
         reset_state();
         capture_graphs();
 #ifdef _WIN32
@@ -3305,6 +3316,114 @@ struct Qwen4IQEngine {
     }
 
     // ========================================================================
+    // Host-RAM whole-context KV swap (multi-context support)
+    //
+    // Per QSA layer the snapshot layout per entry is, in order:
+    //   K data | V data | K scales | V scales | idx_k_grp | idx_k_sc
+    // Data/scales cover tokens [0..pos) in device token-major layout
+    // (interleaved KV heads: token t, head h at index t*2+h), so each section
+    // is one contiguous device range. Scales are absent for kv_mode 0 (bf16).
+    // ========================================================================
+    size_t kv_swap_data_token_bytes() const { // per (token, KV head)
+        return (kv_mode == 0) ? 256ULL * sizeof(__nv_bfloat16)
+             : (kv_mode == 1) ? 256ULL * sizeof(int8_t)
+                              : 128ULL * sizeof(uint8_t);
+    }
+    size_t kv_swap_scale_token_bytes() const { // per (token, KV head): 8 fp16 scales
+        return (kv_mode == 0) ? 0ULL : 8ULL * sizeof(half);
+    }
+    size_t kv_swap_layer_bytes(int pos) const {
+        size_t groups = (size_t)((pos + 3) / 4);
+        return 2ULL * (size_t)pos * 2 * kv_swap_data_token_bytes()
+             + 2ULL * (size_t)pos * 2 * kv_swap_scale_token_bytes()
+             + groups * 128ULL * sizeof(int8_t) + groups * sizeof(float);
+    }
+
+    // Snapshot the live context into the pool (called before its VRAM state is
+    // overwritten). No aligned checkpoint => cannot resume later; skipped.
+    void swap_out_current_context() {
+        if (!context_pool.enabled() || !prefix_cache.enabled) return;
+        // #22 invariant: every valid slot prefix is a prefix of the tokens
+        // resident in KV, and a miss/reset invalidates all slots -- so the
+        // deepest valid slot's prefix_ids are exactly the outgoing
+        // context prefix a later swap-in needs (no live-token tracking).
+        int sidx = prefix_cache.find_deepest_valid_slot();
+        if (sidx < 0) return;
+        const auto& slot = prefix_cache.slots[sidx];
+        const int pos = slot.pos;
+        ContextPool::Entry& e = context_pool.obtain(slot.prefix_ids);
+        e.tokens = slot.prefix_ids;
+        e.resume_pos = pos;
+        e.live_len = pos;
+        e.has_df = slot.has_df;
+        e.blob_bytes = slot.blob_bytes;
+        e.blob.assign(slot.h_blob, slot.h_blob + slot.blob_bytes);
+        e.kv.assign(kv_swap_layer_bytes(pos) * NUM_QSA_LAYERS, 0);
+        const size_t data_bytes = (size_t)pos * 2 * kv_swap_data_token_bytes();
+        const size_t scale_bytes = (size_t)pos * 2 * kv_swap_scale_token_bytes();
+        const size_t groups = (size_t)((pos + 3) / 4);
+        uint8_t* base = e.kv.data();
+        const size_t per_layer = kv_swap_layer_bytes(pos);
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            uint8_t* p = base + (size_t)q * per_layer;
+            CUDA_CHECK(cudaMemcpyAsync(p, d_k_cache[q], data_bytes, cudaMemcpyDeviceToHost, stream));
+            p += data_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(p, d_v_cache[q], data_bytes, cudaMemcpyDeviceToHost, stream));
+            p += data_bytes;
+            if (scale_bytes > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(p, d_k_scales[q], scale_bytes, cudaMemcpyDeviceToHost, stream));
+                p += scale_bytes;
+                CUDA_CHECK(cudaMemcpyAsync(p, d_v_scales[q], scale_bytes, cudaMemcpyDeviceToHost, stream));
+                p += scale_bytes;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(p, d_idx_k_grp[q], groups * 128ULL, cudaMemcpyDeviceToHost, stream));
+            p += groups * 128ULL;
+            CUDA_CHECK(cudaMemcpyAsync(p, d_idx_k_sc[q], groups * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        context_pool.swap_outs++;
+        context_pool.swap_saved_tokens += (uint64_t)pos;
+        context_pool.enforce_budget();
+    }
+
+    // Restore a pooled context into VRAM + recurrent state. Returns resume pos.
+    int swap_in_context(int entry_idx) {
+        ContextPool::Entry& e = context_pool.entries[entry_idx];
+        const int pos = e.resume_pos;
+        const size_t data_bytes = (size_t)pos * 2 * kv_swap_data_token_bytes();
+        const size_t scale_bytes = (size_t)pos * 2 * kv_swap_scale_token_bytes();
+        const size_t groups = (size_t)((pos + 3) / 4);
+        const size_t per_layer = kv_swap_layer_bytes(pos);
+        const uint8_t* base = e.kv.data();
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            const uint8_t* p = base + (size_t)q * per_layer;
+            CUDA_CHECK(cudaMemcpyAsync(d_k_cache[q], p, data_bytes, cudaMemcpyHostToDevice, stream));
+            p += data_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(d_v_cache[q], p, data_bytes, cudaMemcpyHostToDevice, stream));
+            p += data_bytes;
+            if (scale_bytes > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(d_k_scales[q], p, scale_bytes, cudaMemcpyHostToDevice, stream));
+                p += scale_bytes;
+                CUDA_CHECK(cudaMemcpyAsync(d_v_scales[q], p, scale_bytes, cudaMemcpyHostToDevice, stream));
+                p += scale_bytes;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_idx_k_grp[q], p, groups * 128ULL, cudaMemcpyHostToDevice, stream));
+            p += groups * 128ULL;
+            CUDA_CHECK(cudaMemcpyAsync(d_idx_k_sc[q], p, groups * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+        prefix_cache.restore_from_blob(
+            e.blob.data(), e.has_df, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+            d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+        cur_pos = pos;
+        df_ctx_len = pos;
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+        context_pool.swap_ins++;
+        context_pool.swap_saved_tokens += (uint64_t)pos;
+        return pos;
+    }
+
+    // ========================================================================
     // High-Level Prefill & Generation Loops (nospec, dflash2, hybrid!)
     // ========================================================================
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr,
@@ -3340,7 +3459,37 @@ struct Qwen4IQEngine {
             prefix_cache.invalidate_after(start_pos);
             pf_last_reused = (uint64_t)start_pos;
         } else {
-            reset_state();
+            // Live-chain miss: #22 single-chain invalidation drops every
+            // checkpoint on a cold reset. If the context pool is on,
+            // snapshot the outgoing context to host RAM *before* that
+            // reset destroys it (an interleaved aux/title request must
+            // not lose a long chat), then resume a pooled context if
+            // one prefix-matches this prompt.
+            int pool_idx = context_pool.enabled() ? context_pool.find_best(ids) : -1;
+            if (context_pool.enabled()) {
+                swap_out_current_context();
+                pool_idx = context_pool.find_best(ids);
+            }
+            if (pool_idx >= 0) {
+                if (adapt_dma_pending) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream_copy));
+                    adapt_dma_pending = false;
+                }
+                start_pos = swap_in_context(pool_idx);
+                prefix_cache.invalidate_after(start_pos);
+                pf_last_reused = (uint64_t)start_pos;
+                if (has_dflash) {
+                    const int64_t anchor_tok = ids[start_pos - 1];  // last restored token
+                    CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor_tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+                    if (d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
+                    if (d_suf_hint) CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
+                }
+                // Mirror restored d_ple_prev on CPU for --ple-io direct mode
+                h_ple_prev_cpu[0] = (start_pos >= 2) ? ids[start_pos - 2] : PLE_EOS_ID;
+                h_ple_prev_cpu[1] = (start_pos >= 1) ? ids[start_pos - 1] : PLE_EOS_ID;
+            } else {
+                reset_state();
+            }
         }
         if (ple_debug) {
             ple_pf = {};
@@ -4099,6 +4248,8 @@ int main(int argc, char** argv) {
 #endif
     int prefix_cache_slots = 0;  // PR #8/#6 opt-in (default off)
     int pf_chunk_cli = 0;
+    int kv_swap_slots = 4;
+    size_t kv_swap_budget_bytes = 8ULL << 30;
     float cvec_scale = 1.0f, df_conf = -1.0f;
     bool use_tree = true;
     float tree_temp = 1.25f, tree_temp_sample = 1.60f, tree_decay = 0.95f, tree_stop_p = -1.0f;
@@ -4179,6 +4330,9 @@ int main(int argc, char** argv) {
             }
             pf_chunk_cli = (int)n;
         }
+        else if (a == "--kv-swap-slots") kv_swap_slots = std::stoi(next());
+        else if (a == "--no-kv-swap") kv_swap_slots = 0;
+        else if (a == "--kv-swap-mb") kv_swap_budget_bytes = (size_t)std::stoull(next()) << 20;
         else if (a == "--allow-sampling")  allow_sampling = true;
         else if (a == "--temp")               { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p")              sample_cfg.top_p = std::stof(next());
@@ -4228,6 +4382,8 @@ int main(int argc, char** argv) {
     eng.disable_wy = no_wy;
     eng.prefix_cache_slots = prefix_cache_slots;
     eng.pf_chunk_override = pf_chunk_cli;
+    eng.kv_swap_slots = kv_swap_slots;
+    eng.kv_swap_budget_bytes = kv_swap_budget_bytes;
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
