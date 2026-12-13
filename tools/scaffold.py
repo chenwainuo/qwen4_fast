@@ -868,6 +868,19 @@ def start_or_reuse_daemon(
     ]
     if prec_flag in ("--fp4", "--fp6"):
         serve_cmd.append(prec_flag)
+    # Persisted server profile (state.json): context size / KV precision /
+    # host-RAM context-swap pool. Absent keys fall through to serve.py defaults.
+    _prof = _load_json(STATE_FILE)
+    if _prof.get("max_seq"):
+        serve_cmd.extend(["--max-seq", str(_prof["max_seq"])])
+    if _prof.get("kv"):
+        serve_cmd.extend(["--kv", str(_prof["kv"])])
+    if _prof.get("kv_swap_slots") is not None:
+        serve_cmd.extend(["--kv-swap-slots", str(_prof["kv_swap_slots"])])
+    if _prof.get("kv_swap_mb") is not None:
+        serve_cmd.extend(["--kv-swap-mb", str(_prof["kv_swap_mb"])])
+    if _prof.get("prefix_cache_slots") is not None:
+        serve_cmd.extend(["--prefix-cache-slots", str(_prof["prefix_cache_slots"])])
     if api_key:
         serve_cmd.extend(["--api-key", api_key])
 
