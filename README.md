@@ -47,7 +47,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 | `qwen4 chat` / `qwen4 --phone` | Open built-in browser chat UI, or expose Tailscale/LAN PWA with Bearer token + QR |
 | `qwen4 connect <tool>` / `qwen4 doctor` | Wire Claude Code, Codex, Pi, Hermes, or Cline (`--write` / `--check`); run health check |
 | `qwen4 update` / `qwen4 stop` | Pull latest scripts & prebuilt engine binaries; stop background daemon to free VRAM |
-| `qwen4 serve [args...]` | Run `tools/serve.py` in the foreground with its full flag set (e.g. `--auto-port`, `--mode nospec`) |
+| `qwen4 serve [args...]` | Run `tools/serve.py` in the foreground. Use `qwen4 serve --help` for server flags and Ctrl+C to stop it. |
 
 ---
 

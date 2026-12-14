@@ -40,6 +40,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 | `qwen4 chat` / `qwen4 --phone` | 打开本地浏览器聊天界面，或开启 Tailscale/局域网手机端（Bearer 令牌 + 二维码） |
 | `qwen4 connect <tool>` / `qwen4 doctor` | 一键接入 Claude Code、Codex、Pi、Hermes、Cline（`--write` / `--check`）；环境自检 |
 | `qwen4 update` / `qwen4 stop` | 更新脚本与预编译引擎；停止后台守护进程并释放显存 |
+| `qwen4 serve [args...]` | 在前台运行 `tools/serve.py`。用 `qwen4 serve --help` 查看服务参数，按 Ctrl+C 停止前台服务。 |
 
 ---
 
