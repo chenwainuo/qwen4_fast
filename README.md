@@ -201,6 +201,19 @@ Measured end-to-end through `tools/serve.py` (`tools/eval_quality_suite.py`). Ra
 
 ---
 
+## Preview a server launch
+
+Add `--dry-run` to your usual server command before loading a large model.
+
+```bash
+python3 tools/serve.py --dry-run
+python3 tools/serve.py --iq-model "/data/my model.gguf" --max-seq 16384 --dry-run --json
+```
+
+Check the backend, trunk (`model`), PLE, draft, context limit, KV precision and final worker arguments. A `pf_chunk` of `auto` leaves sizing to the engine at startup. Preview checks local paths and can query hardware. It skips port binding, tokenizer loading and worker startup. Remove both preview flags to launch.
+
+With `--dry-run --json`, stdout contains one object with `schema_version: 1` and `phase: "plan"`. Built-in backends include the exact argument array in `argv`. Custom `--engine-cmd` values may contain secrets, so their `argv` and model paths are hidden. Validation failures exit nonzero and return an `errors` array with a code and message.
+
 ## Coding Tools
 
 **[OpenCode](https://opencode.ai)** is the primary one-command experience — `install.sh` / `deploy.ps1` and `qwen4 opencode` scaffold your project directory and deep-merge `opencode.json` with your exact GPU context limit and native Qwen4 `<think>` + XML tool calling.

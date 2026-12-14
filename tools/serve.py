@@ -47,7 +47,7 @@ import zlib
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 
 STOP_TOKEN_IM_END = 248046      # <|im_end|>
@@ -3675,9 +3675,97 @@ def make_handler(ctx: ServerContext):
     return OpenAIHandler
 
 
-def main() -> None:
-    repo_root = Path(__file__).resolve().parent.parent
-    ap = argparse.ArgumentParser(description="qwen4_fast OpenAI-compatible HTTP/SSE server (OpenCode ready)")
+class _PlanArgumentParser(argparse.ArgumentParser):
+    """Under --dry-run --json, argparse/validation errors become structured JSON on stdout."""
+
+    def error(self, message: str) -> None:
+        if "--dry-run" in sys.argv:
+            # Keep the option name, but omit arbitrary values supplied to argparse.
+            if message.startswith("argument "):
+                message = "invalid " + message.partition(":")[0]
+            elif message.startswith(("unrecognized arguments", "ambiguous option")):
+                message = "unrecognized or ambiguous command-line arguments"
+        if "--dry-run" in sys.argv and "--json" in sys.argv:
+            print(json.dumps({"schema_version": 1, "phase": "plan",
+                              "errors": [{"code": "invalid_argument", "message": message}]}))
+            sys.exit(2)
+        super().error(message)
+
+
+def _cmd_flag_value(cmd: List[str], flag: str) -> Optional[str]:
+    if flag in cmd:
+        i = cmd.index(flag)
+        if i + 1 < len(cmd):
+            return cmd[i + 1]
+    return None
+
+
+def _build_launch_plan(args: argparse.Namespace, res: LaunchResolution) -> Dict[str, Any]:
+    """Assemble the dry-run plan dict from the resolved launch. A custom --engine-cmd
+    stays opaque: argv and asset paths are redacted; only generic settings survive."""
+    custom = bool(args.engine_cmd)
+    cmd = res.cmd
+    model = None if custom else _cmd_flag_value(cmd, "--model")
+    ple = None if custom else (_cmd_flag_value(cmd, "--ple-dir") or _cmd_flag_value(cmd, "--ple-gguf"))
+    draft = None if custom else _cmd_flag_value(cmd, "--dflash")
+    try:
+        pf_chunk = int(_cmd_flag_value(cmd, "--pf-chunk"))
+    except (TypeError, ValueError):
+        pf_chunk = "auto"
+    binary = Path(cmd[0]).stem.lower()
+    backend = {"qwen4_fast_iq": "cuda-iq", "qwen4_fast_metal": "metal",
+               "qwen4_fast": "nvfp4"}.get(binary, "custom")
+    return {
+        "schema_version": 1,
+        "phase": "plan",
+        "backend": "custom" if custom else backend,
+        "track": res.eff_track,
+        "model": model,
+        "ple": ple,
+        "draft": draft,
+        "tokenizer": str(res.tok_dir),
+        "max_seq": res.eff_max_seq,
+        "kv": None if custom else _cmd_flag_value(cmd, "--kv"),
+        "pf_chunk": pf_chunk,
+        "prefix_cache_slots": res.eff_pc_slots,
+        "mode": args.mode,
+        "argv": None if custom else cmd,
+        "pending": ["bind_port", "load_tokenizer", "start_engine"],
+    }
+
+
+def _emit_launch_plan(args: argparse.Namespace, res: LaunchResolution, ap: argparse.ArgumentParser) -> None:
+    """Print the resolved launch plan (JSON or text) and exit. Metadata only:
+    no port bind, no tokenizer load, no engine start."""
+    plan = _build_launch_plan(args, res)
+    if not args.engine_cmd:
+        for key in ("model", "ple", "draft"):
+            path = Path(plan[key])
+            valid = path.is_dir() if key == "ple" and plan["backend"] == "nvfp4" else path.is_file()
+            if not valid:
+                ap.error(f"required {key} asset not found: {path}")
+        if not (res.tok_dir / "tokenizer.json").is_file():
+            ap.error(f"required tokenizer file not found: {res.tok_dir / 'tokenizer.json'}")
+    if args.json:
+        print(json.dumps(plan))
+        sys.exit(0)
+    custom = bool(args.engine_cmd)
+    print("Launch plan (dry run)")
+    for key in ("backend", "track", "model", "ple", "draft", "tokenizer",
+                "max_seq", "kv", "pf_chunk", "prefix_cache_slots", "mode"):
+        val = plan[key]
+        if custom and key in ("model", "ple", "draft"):
+            val = "(redacted)"
+        print(f"  {key}: {val if val is not None else '(none)'}")
+    quote = subprocess.list2cmdline if os.name == "nt" else shlex.join
+    print("  argv:", "(custom --engine-cmd hidden)" if custom else quote(res.cmd))
+    print(f"  pending: {', '.join(plan['pending'])}")
+    sys.exit(0)
+
+
+def parse_launch_args() -> Tuple[argparse.ArgumentParser, argparse.Namespace, str]:
+    """Parse CLI options, reject invalid --iq-model combos, and validate the bind host."""
+    ap = _PlanArgumentParser(description="qwen4_fast OpenAI-compatible HTTP/SSE server (OpenCode ready)")
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=None, help="Directory containing downloaded weights & tokenizer-compat (auto-detects ~/.qwen4_fast/models or ./models)")
@@ -3711,7 +3799,11 @@ def main() -> None:
     ap.add_argument("--no-thinking-loop-guard", action="store_true", help="Disable automatic detection/closure of degenerate repeating loops inside <think>")
     ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
+    ap.add_argument("--dry-run", action="store_true", help="Resolve the launch plan (backend, engine argv, assets) and exit before binding the port, loading the tokenizer or starting the engine")
+    ap.add_argument("--json", action="store_true", help="With --dry-run: emit the launch plan as structured JSON on stdout")
     args = ap.parse_args()
+    if args.json and not args.dry_run:
+        ap.error("--json requires --dry-run")
 
     # Reject unsupported --iq-model combinations before any host/tokenizer/engine work.
     if args.iq_model is not None:
@@ -3734,7 +3826,24 @@ def main() -> None:
         if address is None or not is_loopback_ip(str(address)):
             ap.error(f"Binding to {args.host!r} requires an API key. Set --api-key or QWEN4_API_KEY.")
         bind_host = str(address)
+    return ap, args, bind_host
 
+
+class LaunchResolution(NamedTuple):
+    tok_dir: Path
+    cmd: List[str]
+    backend_desc: str
+    eff_max_seq: int
+    eff_track: str
+    sampling_enabled: bool
+    eff_pc_slots: int
+
+
+def resolve_launch(repo_root: Path, args: argparse.Namespace, ap: argparse.ArgumentParser) -> LaunchResolution:
+    """Resolve the effective launch (models dir, tokenizer, engine argv, sampling/prefix
+    finalization) from parsed CLI args. Metadata reads only: no port bind, no
+    tokenizer load, no engine start. parse_launch_args gates binding/auth first.
+    """
     # Resolve shared models_dir seamlessly (never misses ~/.qwen4_fast/models or ./models)
     if args.models_dir:
         models_dir = Path(os.path.expanduser(args.models_dir)).resolve()
@@ -3765,7 +3874,10 @@ def main() -> None:
     tok_dir = Path(args.tokenizer) if args.tokenizer else (models_dir / "tokenizer-compat")
     if not tok_dir.exists():
         hint = "deploy.ps1" if os.name == "nt" else "bash deploy.sh"
-        sys.exit(f"ERROR: Tokenizer directory not found: {tok_dir}. Run `{hint}` first.")
+        message = f"Tokenizer directory not found: {tok_dir}. Run `{hint}` first."
+        if args.dry_run:
+            ap.error(message)
+        sys.exit(f"ERROR: {message}")
 
     if args.engine_cmd:
         if os.name == "nt":
@@ -3773,6 +3885,8 @@ def main() -> None:
             cmd = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in raw_parts]
         else:
             cmd = shlex.split(args.engine_cmd)
+        if not cmd:
+            ap.error("--engine-cmd is empty; provide a command (e.g. './qwen4_fast --serve-stdin')")
         backend_desc = f"custom ({cmd[0]})"
     else:
         prec_flag = "--fp4" if args.fp4 else "--fp6"
@@ -3799,28 +3913,6 @@ def main() -> None:
     elif eff_track == "auto":
         bd = backend_desc.lower()
         eff_track = "metal" if "metal" in bd else ("nvfp4" if "nvfp4" in bd else ("ud_iq4_xs" if "ud_iq4_xs" in bd else "iq3_xxs"))
-
-    # Reserve the TCP port BEFORE loading 15-45 GiB weights into VRAM!
-    class _ReuseHTTPServer(ThreadingHTTPServer):
-        allow_reuse_address = True
-
-    bind_port = args.port
-    httpd = None
-    max_tries = 16 if args.auto_port else 1
-    for attempt in range(max_tries):
-        try:
-            httpd = _ReuseHTTPServer((bind_host, bind_port), BaseHTTPRequestHandler)
-            break
-        except OSError as e:
-            if attempt + 1 < max_tries:
-                bind_port += 1
-                continue
-            sys.exit(f"ERROR: Port {bind_port} on {args.host} is already in use ({e}). Pass --port <num> or --auto-port.")
-    assert httpd is not None
-    httpd.daemon_threads = True
-
-    print(f"[serve] Reserved http://{args.host}:{bind_port} — loading tokenizer from {tok_dir}...", flush=True)
-    tokenizer = load_qwen4_tokenizer(tok_dir)
 
     bin_has_gen_s = binary_supports_sampling(cmd[0]) if cmd else False
     if args.no_sampling:
@@ -3850,6 +3942,53 @@ def main() -> None:
             eff_pc_slots = int(cmd[cmd.index("--prefix-cache-slots") + 1])
         except Exception:
             eff_pc_slots = 0
+
+    return LaunchResolution(tok_dir, cmd, backend_desc, eff_max_seq, eff_track, sampling_enabled, eff_pc_slots)
+
+
+def main() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+
+    ap, args, bind_host = parse_launch_args()
+    try:
+        resolution = resolve_launch(repo_root, args, ap)
+    except (OSError, ValueError) as e:
+        if not args.dry_run:
+            raise
+        ap.error(str(e))
+
+    if args.dry_run:
+        _emit_launch_plan(args, resolution, ap)  # exits 0; never reaches port/tokenizer/worker below
+
+    tok_dir = resolution.tok_dir
+    cmd = resolution.cmd
+    backend_desc = resolution.backend_desc
+    eff_max_seq = resolution.eff_max_seq
+    eff_track = resolution.eff_track
+    sampling_enabled = resolution.sampling_enabled
+    eff_pc_slots = resolution.eff_pc_slots
+
+    # Reserve the TCP port BEFORE loading 15-45 GiB weights into VRAM!
+    class _ReuseHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    bind_port = args.port
+    httpd = None
+    max_tries = 16 if args.auto_port else 1
+    for attempt in range(max_tries):
+        try:
+            httpd = _ReuseHTTPServer((bind_host, bind_port), BaseHTTPRequestHandler)
+            break
+        except OSError as e:
+            if attempt + 1 < max_tries:
+                bind_port += 1
+                continue
+            sys.exit(f"ERROR: Port {bind_port} on {args.host} is already in use ({e}). Pass --port <num> or --auto-port.")
+    assert httpd is not None
+    httpd.daemon_threads = True
+
+    print(f"[serve] Reserved http://{args.host}:{bind_port} — loading tokenizer from {tok_dir}...", flush=True)
+    tokenizer = load_qwen4_tokenizer(tok_dir)
 
     try:
         worker = EngineWorker(cmd, default_mode=args.mode, sampling_enabled=sampling_enabled)
