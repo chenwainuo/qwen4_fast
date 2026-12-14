@@ -27,6 +27,16 @@ An explicit `--iq-model` selects CUDA IQ. With `--track auto`, it uses the IQ3_X
   --expert-profile profiles/expert_profile_q4ep.bin --serve-stdin
 ```
 
+## Prefill chunk size
+
+Omit `--pf-chunk` to keep the CUDA IQ engine's automatic choice, which depends on the VRAM tier and, on larger GPUs, the requested context limit. To override it, use `4096` or `8192` with either a GGUF or a Q4IQ trunk. The example reuses `MODELS` and `TRUNK` from [Start the server](#start-the-server).
+
+```sh
+python3 tools/serve.py --models-dir "$MODELS" --iq-model "$TRUNK" --max-seq 16384 --pf-chunk 8192
+```
+
+Check the native startup log for `pf_chunk=8192`. The server rejects this override with Metal, NVFP4 or `--engine-cmd`. For a custom CUDA IQ command, put the flag inside the command string.
+
 ## What changes at startup
 
 The engine detects GGUF by magic, reads expert projections sequentially and places the slices into aligned per-expert records in the existing host layer buffer. Selected tensors are converted and indexer projections combined during loading. Packing and device placement then use the existing IQ path. This repeats on each launch, so cold startup may take longer. Windows uses the pinned embedding fallback for GGUF.

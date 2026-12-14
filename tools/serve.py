@@ -360,10 +360,15 @@ def build_default_engine_cmd(
     kv_mode: Optional[str],
     expert_profile: Optional[str],
     iq_model: Optional[Any] = None,
+    pf_chunk: Optional[int] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
+    if pf_chunk is not None and pf_chunk not in (4096, 8192):
+        raise ValueError(f"--pf-chunk must be 4096 or 8192, got {pf_chunk}")
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
     if iq_model_path is None and (sys.platform == "darwin" or track == "metal"):
+        if pf_chunk is not None:
+            raise ValueError("--pf-chunk is only supported on the CUDA IQ backend, not Metal")
         chip, mem_gb = detect_apple_silicon()
         metal_bin = repo_root / "qwen4_fast_metal"
         if not metal_bin.exists():
@@ -421,6 +426,8 @@ def build_default_engine_cmd(
             track = "ud_iq4_xs" if vram_mb >= 22000 else "iq3_xxs"
 
     if track == "nvfp4":
+        if pf_chunk is not None:
+            raise ValueError("--pf-chunk is only supported on the CUDA IQ backend, not the Blackwell NVFP4 backend (--track nvfp4 / auto-selected)")
         binary = nvfp4_bin
         if not binary.exists():
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
@@ -478,6 +485,8 @@ def build_default_engine_cmd(
             prof = str(cand_b)
     if prof:
         cmd.extend(["--expert-profile", prof])
+    if pf_chunk is not None:
+        cmd.extend(["--pf-chunk", str(pf_chunk)])
     desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
     if iq_model_path is not None:
         desc = f"iq ({iq_model_path.name}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
@@ -3684,6 +3693,7 @@ def main() -> None:
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
     ap.add_argument("--track", choices=["auto", "nvfp4", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto", help="Weight track")
     ap.add_argument("--iq-model", default=None, help="Explicit CUDA IQ trunk model path (.gguf or .q4iq); selects the CUDA IQ backend (requires --track auto/ud_iq4_xs/iq3_xxs)")
+    ap.add_argument("--pf-chunk", type=int, choices=[4096, 8192], default=None, help="CUDA IQ prefill chunk size override (default: engine auto-picks by VRAM tier); CUDA IQ only — rejected with --engine-cmd, Metal, or NVFP4")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
@@ -3723,6 +3733,10 @@ def main() -> None:
             args.iq_model = validate_iq_model(args.iq_model, args.track)
         except (ValueError, FileNotFoundError) as e:
             ap.error(str(e))
+
+    # Reject unsupported --pf-chunk combinations before any engine work.
+    if args.pf_chunk is not None and args.engine_cmd:
+        ap.error("--pf-chunk cannot be combined with --engine-cmd (the custom command manages its own prefill chunking)")
 
     bind_host = args.host
     if not args.api_key.strip():
@@ -3776,16 +3790,21 @@ def main() -> None:
         backend_desc = f"custom ({cmd[0]})"
     else:
         prec_flag = "--fp4" if args.fp4 else "--fp6"
-        cmd, backend_desc = build_default_engine_cmd(
-            repo_root=repo_root,
-            models_dir=models_dir,
-            track=args.track,
-            prec_flag=prec_flag,
-            max_seq=args.max_seq,
-            kv_mode=args.kv,
-            expert_profile=args.expert_profile,
-            iq_model=args.iq_model,
-        )
+        try:
+            cmd, backend_desc = build_default_engine_cmd(
+                repo_root=repo_root,
+                models_dir=models_dir,
+                track=args.track,
+                prec_flag=prec_flag,
+                max_seq=args.max_seq,
+                kv_mode=args.kv,
+                expert_profile=args.expert_profile,
+                iq_model=args.iq_model,
+                pf_chunk=args.pf_chunk,
+            )
+        except ValueError as e:
+            # Also catches --pf-chunk on a backend auto-selected as NVFP4/Metal.
+            ap.error(str(e))
 
     eff_max_seq = 65536
     if "--max-seq" in cmd:
