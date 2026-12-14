@@ -203,16 +203,18 @@ Measured end-to-end through `tools/serve.py` (`tools/eval_quality_suite.py`). Ra
 
 ## Preview a server launch
 
-Add `--dry-run` to your usual server command before loading a large model.
+From the repository root, preview the defaults or point CUDA IQ at a [local GGUF trunk](docs/gguf-trunk.md). Replace the example path with your own.
 
 ```bash
 python3 tools/serve.py --dry-run
 python3 tools/serve.py --iq-model "/data/my model.gguf" --max-seq 16384 --dry-run --json
 ```
 
-Check the backend, trunk (`model`), PLE, draft, context limit, KV precision and final worker arguments. A `pf_chunk` of `auto` leaves sizing to the engine at startup. Preview checks local paths and can query hardware. It skips port binding, tokenizer loading and worker startup. Remove both preview flags to launch.
+Check the backend, trunk (`model`), PLE, draft, tokenizer, context limit and KV precision. When `pf_chunk` is `auto`, the engine chooses the size at startup. Preview checks local paths and may query hardware. It skips port binding, tokenizer loading and worker startup, so it cannot confirm port availability or memory fit.
 
-With `--dry-run --json`, stdout contains one object with `schema_version: 1` and `phase: "plan"`. Built-in backends include the exact argument array in `argv`. Custom `--engine-cmd` values may contain secrets, so their `argv` and model paths are hidden. Validation failures exit nonzero and return an `errors` array with a code and message.
+For scripts, `--dry-run --json` writes one object to stdout with `schema_version: 1` and `phase: "plan"`. Built-in backends include the exact worker argument array in `argv`. With `--engine-cmd`, `argv`, `model`, `ple`, `draft` and `kv` are `null` to protect private arguments. Validation failures exit nonzero and return an `errors` array with a code and message.
+
+To launch, remove `--dry-run` and, if present, `--json`. The server rejects `--json` on its own.
 
 ## Coding Tools
 
