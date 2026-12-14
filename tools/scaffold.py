@@ -28,6 +28,7 @@ import json
 import os
 import platform
 import re
+import runpy
 import secrets
 import shutil
 import signal
@@ -2055,7 +2056,7 @@ def install_qwen4_cli_shim(repo_root: Path, py_bin: str) -> Optional[Path]:
         shim = bin_dir / "qwen4.cmd"
         shim.write_text(
             "@echo off\r\n"
-            "rem qwen4 Day-2 CLI: connect | doctor | update | status | stop | opencode | chat | --phone\r\n"
+            "rem qwen4 Day-2 CLI: connect | doctor | update | serve | status | stop | opencode | chat | --phone\r\n"
             f'"{py_bin}" "{repo_root / "tools" / "scaffold.py"}" %*\r\n',
             encoding="utf-8",
         )
@@ -2066,7 +2067,7 @@ def install_qwen4_cli_shim(repo_root: Path, py_bin: str) -> Optional[Path]:
         shim = bin_dir / "qwen4"
         shim.write_text(
             "#!/usr/bin/env bash\n"
-            "# qwen4 Day-2 CLI: connect | doctor | update | status | stop | opencode | chat | --phone\n"
+            "# qwen4 Day-2 CLI: connect | doctor | update | serve | status | stop | opencode | chat | --phone\n"
             f'exec "{py_bin}" "{repo_root / "tools" / "scaffold.py"}" "$@"\n',
             encoding="utf-8",
         )
@@ -2102,6 +2103,13 @@ def main() -> None:
         if sub == "update":
             cmd_update(repo_root, rest)
             return
+        if sub == "serve":
+            # Foreground passthrough: run tools/serve.py in this process — its own
+            # parser, signals and SystemExit codes, same as `python tools/serve.py`.
+            # argv[0] set to the serve.py path so its usage banner stays `serve.py`.
+            sys.argv = [str(repo_root / "tools" / "serve.py"), *rest]
+            runpy.run_path(sys.argv[0], run_name="__main__")
+            return
         if sub == "connect":
             cmd_connect(repo_root, rest)
             return
@@ -2126,6 +2134,7 @@ def main() -> None:
             "                                (opencode, claude, codex, pi, hermes, openclaude, cline)\n"
             "  qwen4 doctor                  Inspect hardware, binary GEN_S caps, weights & server\n"
             "  qwen4 update [--check]        Check for or install latest prebuilt release binary\n"
+            "  qwen4 serve [args...]         Run tools/serve.py in the foreground (full flag passthrough)\n"
             "  qwen4 status                  Show live server status, VRAM & decode tok/s telemetry\n"
             "  qwen4 stop                    Stop warm server daemon and free GPU memory\n"
         ),
