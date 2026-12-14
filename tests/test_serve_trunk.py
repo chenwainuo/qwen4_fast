@@ -1,3 +1,5 @@
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -68,7 +70,7 @@ class BuildCmdIqModelTests(unittest.TestCase):
             return serve.build_default_engine_cmd(
                 repo_root=self.repo, models_dir=self.models, track=track,
                 prec_flag="--fp6", max_seq=kw.get("max_seq"), kv_mode=kw.get("kv_mode"),
-                expert_profile=None, iq_model=iq_model)
+                expert_profile=None, iq_model=iq_model, pf_chunk=kw.get("pf_chunk"))
 
     def test_gguf_override_selects_iq_even_on_blackwell(self):
         # GPU claims Blackwell NVFP4-capable; override must still pick the IQ binary.
@@ -144,6 +146,40 @@ class BuildCmdIqModelTests(unittest.TestCase):
         cmd, desc = self.build()
         self.assertTrue(cmd[0].endswith("qwen4_fast"))
         self.assertIn("nvfp4", desc)
+
+    def test_pf_chunk_tokens_defaults_and_spaces(self):
+        spaced = self.trunk.with_name("my trunk.gguf")
+        spaced.write_bytes(b"gguf")
+        for chunk in (8192, 4096):
+            with self.subTest(chunk=chunk):
+                cmd, _ = self.build(iq_model=spaced, pf_chunk=chunk)
+                self.assertEqual(cmd[cmd.index("--pf-chunk") + 1], str(chunk))
+                self.assertEqual(cmd[cmd.index("--model") + 1], str(spaced))
+        cmd, _ = self.build(iq_model=spaced)
+        self.assertNotIn("--pf-chunk", cmd)
+
+    def test_pf_chunk_rejected_off_cuda_iq_or_bad_size(self):
+        nv = self.models / "nvfp4"
+        nv.mkdir(parents=True)
+        (nv / "qwen4_gpu.q4b").write_bytes(b"w")
+        cases = [("nvfp4", dict(track="nvfp4")), ("auto-blackwell", dict(track="auto")),
+                 ("metal", dict(track="metal"))]
+        for label, kw in cases:
+            kw["pf_chunk"] = 8192
+            with self.subTest(label):
+                with self.assertRaises(ValueError) as cm:
+                    self.build(**kw)
+                self.assertIn("--pf-chunk", str(cm.exception))
+        with self.subTest("bad-size"), self.assertRaises(ValueError) as cm:
+            self.build(iq_model=self.trunk, pf_chunk=2048)
+        self.assertIn("--pf-chunk", str(cm.exception))
+
+    def test_main_rejects_pf_chunk_with_engine_cmd(self):
+        argv = ["serve.py", "--engine-cmd", "./myengine --serve-stdin", "--pf-chunk", "8192"]
+        with patch.object(serve.sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                serve.main()
+        self.assertIn("--engine-cmd", err.getvalue())
 
 
 if __name__ == "__main__":
