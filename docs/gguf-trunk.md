@@ -29,11 +29,13 @@ An explicit `--iq-model` selects CUDA IQ. With `--track auto`, it uses the IQ3_X
 
 ## Prefill chunk size
 
-The engine normally picks its prefill chunk size (`pf_chunk`) to match your GPU's VRAM. You can pin it to `4096` or `8192` with `--pf-chunk`; larger chunks use fewer prefill passes. This CUDA-IQ-only flag is rejected for `--engine-cmd`, Metal, and NVFP4 instead of being silently ignored.
+Omit `--pf-chunk` to keep the CUDA IQ engine's automatic choice, which depends on the VRAM tier and, on larger GPUs, the requested context limit. To override it, use `4096` or `8192` with either a GGUF or a Q4IQ trunk. The example reuses `MODELS` and `TRUNK` from [Start the server](#start-the-server).
 
 ```sh
-python3 tools/serve.py --models-dir "$MODELS" --iq-model "$TRUNK" --pf-chunk 8192
+python3 tools/serve.py --models-dir "$MODELS" --iq-model "$TRUNK" --max-seq 16384 --pf-chunk 8192
 ```
+
+Check the native startup log for `pf_chunk=8192`. The server rejects this override with Metal, NVFP4 or `--engine-cmd`. For a custom CUDA IQ command, put the flag inside the command string.
 
 ## What changes at startup
 
