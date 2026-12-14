@@ -126,6 +126,21 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 
 ---
 
+## 预览服务启动配置
+
+在仓库根目录下检查默认配置，或为 CUDA IQ 指定[本地 GGUF 主模型](../gguf-trunk.md)。请将示例路径换成实际文件路径。
+
+```bash
+python3 tools/serve.py --dry-run
+python3 tools/serve.py --iq-model "/data/my model.gguf" --max-seq 16384 --dry-run --json
+```
+
+预览会列出后端、主模型（`model`）、PLE、草稿模型、分词器、上下文上限和 KV 精度。`pf_chunk` 为 `auto` 表示引擎在启动时决定分块大小。预览检查本地路径，可能查询硬件，但不会绑定端口、加载分词器或启动引擎，因此无法确认端口是否可用或显存是否足够。
+
+`--dry-run --json` 向标准输出写入一个 JSON 对象，包含 `schema_version: 1` 和 `phase: "plan"`。内置后端的 `argv` 是引擎实际接收的参数数组。为避免泄露自定义命令中的私密参数，使用 `--engine-cmd` 时，`argv`、`model`、`ple`、`draft` 和 `kv` 均为 `null`。校验失败时程序以非零状态退出，`errors` 数组包含错误码和说明。
+
+正式启动时去掉 `--dry-run`，如有 `--json` 也一起去掉。服务端不接受单独的 `--json`。
+
 ## 编程工具与第三方 UI
 
 **OpenCode** 为首选开箱即用体验（`qwen4 opencode` 自动初始化项目并合并 `opencode.json`）。本地守护进程原生兼容 **OpenAI `/v1/chat/completions`**、**Anthropic `/v1/messages`** 与 **OpenAI `/v1/responses`**，通过 `qwen4 connect <tool> [--write] [--check]` 无损接入：

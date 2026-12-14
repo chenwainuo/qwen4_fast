@@ -201,6 +201,21 @@ Measured end-to-end through `tools/serve.py` (`tools/eval_quality_suite.py`). Ra
 
 ---
 
+## Preview a server launch
+
+From the repository root, preview the defaults or point CUDA IQ at a [local GGUF trunk](docs/gguf-trunk.md). Replace the example path with your own.
+
+```bash
+python3 tools/serve.py --dry-run
+python3 tools/serve.py --iq-model "/data/my model.gguf" --max-seq 16384 --dry-run --json
+```
+
+Check the backend, trunk (`model`), PLE, draft, tokenizer, context limit and KV precision. When `pf_chunk` is `auto`, the engine chooses the size at startup. Preview checks local paths and may query hardware. It skips port binding, tokenizer loading and worker startup, so it cannot confirm port availability or memory fit.
+
+For scripts, `--dry-run --json` writes one object to stdout with `schema_version: 1` and `phase: "plan"`. Built-in backends include the exact worker argument array in `argv`. With `--engine-cmd`, `argv`, `model`, `ple`, `draft` and `kv` are `null` to protect private arguments. Validation failures exit nonzero and return an `errors` array with a code and message.
+
+To launch, remove `--dry-run` and, if present, `--json`. The server rejects `--json` on its own.
+
 ## Coding Tools
 
 **[OpenCode](https://opencode.ai)** is the primary one-command experience — `install.sh` / `deploy.ps1` and `qwen4 opencode` scaffold your project directory and deep-merge `opencode.json` with your exact GPU context limit and native Qwen4 `<think>` + XML tool calling.
