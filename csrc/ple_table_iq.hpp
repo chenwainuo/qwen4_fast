@@ -91,7 +91,15 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
         return out.err.empty() && pos >= 0 && (uint64_t)pos <= out.file_size &&
                n <= out.file_size - (uint64_t)pos && fseeko(f, (int64_t)n, SEEK_CUR) == 0;
     };
-    std::function<bool(uint32_t)> skip_val = [&](uint32_t vt) {
+    // Bound nested-array recursion: a malicious GGUF can nest array-of-array
+    // types arbitrarily deep and overflow the stack. Real GGUF metadata never
+    // nests arrays (max depth 1 in practice); 16 is a generous ceiling.
+    constexpr uint32_t kMaxGgufArrayDepth = 16;
+    std::function<bool(uint32_t, uint32_t)> skip_val = [&](uint32_t vt, uint32_t depth) -> bool {
+        if (vt == 9 && depth >= kMaxGgufArrayDepth) {
+            out.err = "GGUF metadata array nesting too deep";
+            return false;
+        }
         if (vt == 0 || vt == 1 || vt == 7) return skip_bytes(1);
         if (vt == 2 || vt == 3) return skip_bytes(2);
         if (vt == 4 || vt == 5 || vt == 6) return skip_bytes(4);
@@ -100,8 +108,16 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
         if (vt != 9) return false;
         uint32_t et = rd_u32();
         uint64_t n = rd_u64();
+        // Each element costs at least 1 byte on disk, so cap the count too.
+        if (n > 0) {
+            const auto pos = ftello(f);
+            if (pos < 0 || n > out.file_size - (uint64_t)pos) {
+                out.err = "GGUF metadata array too large";
+                return false;
+            }
+        }
         for (uint64_t i = 0; i < n; ++i) {
-            if (!skip_val(et)) return false;
+            if (!skip_val(et, depth + 1)) return false;
         }
         return out.err.empty();
     };
@@ -117,8 +133,8 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
         if (k == "general.alignment") {
             if (vt != 4) return fail("invalid GGUF general.alignment type: " + path);
             align = rd_u32();
-        } else if (!skip_val(vt)) {
-            return fail("invalid or truncated GGUF metadata: " + path);
+        } else if (!skip_val(vt, 0)) {
+            return fail(out.err.empty() ? ("invalid or truncated GGUF metadata: " + path) : (out.err + ": " + path));
         }
     }
     if (align == 0 || align % 8 != 0) return fail("invalid GGUF general.alignment: " + path);

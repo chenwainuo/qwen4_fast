@@ -152,6 +152,60 @@ int main(int argc, char** argv) {
             check(!ple_parse_gguf(p2, bad, true) && !bad.err.empty(), std::string("reject malformed: ") + m.name);
             remove(p2.c_str());
         }
+
+        // Deeply nested array-of-array metadata must be rejected, not recurse
+        // until stack overflow. Build a minimal GGUF by hand: GGUF magic,
+        // version 3, 0 tensors, 1 kv pair whose value is an array nested
+        // `depth` levels deep (each level: elem type 9 = array of array,
+        // count 1), innermost element type 4 (uint32) with one value.
+        {
+            auto w32 = [](std::string& b, uint32_t v) { b.append((char*)&v, 4); };
+            auto w64 = [](std::string& b, uint64_t v) { b.append((char*)&v, 8); };
+            auto build = [&](int depth) {
+                std::string b = "GGUF";
+                w32(b, 3); w64(b, 1); w64(b, 1);          // version, 1 tensor, 1 kv
+                w64(b, 1); b += 'k';                       // key "k"
+                w32(b, 9);                                 // value type: array
+                for (int i = 0; i < depth; ++i) { w32(b, 9); w64(b, 1); }
+                w32(b, 4); w64(b, 1);                      // innermost: array of uint32, count 1
+                w32(b, 42);                                // the value
+                // minimal tensor descriptor so parse reaches end-of-input cleanly
+                w64(b, 1); b += 't';                       // name "t"
+                w32(b, 0);                                 // ndims = 0
+                w32(b, 0);                                 // type F32
+                w64(b, 0);                                 // offset 0
+                // pad to general.alignment (32) and append 32 bytes of tensor
+                // data so the data-offset extent check passes
+                while (b.size() % 32) b += '\0';
+                b.append(32, '\0');
+                return b;
+            };
+            for (int depth : {1, 4, 15}) {
+                const std::string blob = build(depth);
+                const std::string p2 = fx(dir, "nested_array_ok.gguf");
+                FILE* f = fopen(p2.c_str(), "wb");
+                fwrite(blob.data(), 1, blob.size(), f);
+                fclose(f);
+                PleGgufInfo info;
+                const bool ok = ple_parse_gguf(p2, info, false);
+                check(ok, "accept shallow nested array depth=" + std::to_string(depth) +
+                      (ok ? "" : " (" + info.err + ")"));
+                remove(p2.c_str());
+            }
+            for (int depth : {17, 100, 10000}) {
+                const std::string blob = build(depth);
+                const std::string p2 = fx(dir, "nested_array_deep.gguf");
+                FILE* f = fopen(p2.c_str(), "wb");
+                fwrite(blob.data(), 1, blob.size(), f);
+                fclose(f);
+                PleGgufInfo info;
+                const bool accepted = ple_parse_gguf(p2, info, false);
+                check(!accepted && info.err.find("nesting too deep") != std::string::npos,
+                      "reject deep nested array depth=" + std::to_string(depth) +
+                      (accepted ? " (accepted)" : " (" + info.err + ")"));
+                remove(p2.c_str());
+            }
+        }
     }
 
     struct ValidLayout { const char* file; uint64_t offset; };

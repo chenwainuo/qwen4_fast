@@ -31,7 +31,6 @@
 #include <sstream>
 #include <thread>
 #include <future>
-#include <charconv>
 #include <optional>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -131,6 +130,7 @@ struct WinMmapUVA {
 #include "cpu_moe_iq.hpp"
 #include "gguf_trunk.hpp"
 #include "sampling.cuh"
+#include "cli_prompts.hpp"  // shared direct-CLI prompt parsing (IQ + Metal)
 
 // ---------------------------------------------------------------------------------------
 // Generation cancellation: the Python server sends SIGUSR1 when the HTTP client disappears
@@ -3455,6 +3455,7 @@ struct Qwen4IQEngine {
         if (use_sampling) tracker.on_emit(tok);
 
         std::vector<int64_t> out;
+        if (max_new > max_seq) max_new = max_seq;
         out.reserve(max_new);
         auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
         out.push_back(tok);
@@ -3562,6 +3563,7 @@ struct Qwen4IQEngine {
 
         std::vector<int64_t> hist = prompt_ids;
         std::vector<int64_t> out;
+        if (max_new > max_seq) max_new = max_seq;
         out.reserve(max_new);
         auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
         out.push_back(anchor);
@@ -4090,6 +4092,8 @@ int main(int argc, char** argv) {
     std::string mode         = "both";
     std::string ids_str      = "151644,872,198,9707,151645,198,151644,77091,198";
     std::string ids_list_str = "";
+    bool ids_list_given = false;
+    bool ids_given = false;
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
 #ifdef _WIN32
@@ -4189,8 +4193,8 @@ int main(int argc, char** argv) {
         else if (a == "--repetition-penalty") { sample_cfg.repetition_penalty = std::stof(next()); if (sample_cfg.repetition_penalty != 1.0f) allow_sampling = true; }
         else if (a == "--min-p")              sample_cfg.min_p = std::stof(next());
         else if (a == "--mode")            mode         = next();
-        else if (a == "--ids")             ids_str      = next();
-        else if (a == "--ids-list")        ids_list_str = next();
+        else if (a == "--ids")             { ids_str = next(); ids_given = true; }
+        else if (a == "--ids-list")        { ids_list_str = next(); ids_list_given = true; }
         else if (a == "--ids-file" || a == "--prompts-file") ids_file = next();
         else if (a == "--quiet")           { /* accepted for eval_accuracy.py compatibility */ }
         else if (a == "--stop-ids")        stop_str     = next();
@@ -4205,6 +4209,46 @@ int main(int argc, char** argv) {
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
         }
+    }
+
+    // Validate --df-vocab before init: the df lm-head kernels scan
+    // [0, df_vocab) plus the special tail [248032, 248096) when
+    // df_vocab < 248096, so values in (248032, 248096) would double-scan
+    // and values outside [1, VOCAB_SIZE] would read out of bounds.
+    {
+        const int orig = df_vocab;
+        df_vocab = normalize_df_vocab(df_vocab);
+        if (df_vocab < 0) {
+            fprintf(stderr, "ERROR: --df-vocab %d is invalid (expected 1..%d)\n", orig, VOCAB_SIZE);
+            return 1;
+        }
+        if (df_vocab != orig)
+            fprintf(stderr, "NOTE: --df-vocab %d normalized to %d (special-token range must not be partially included)\n",
+                    orig, df_vocab);
+    }
+    // --max-seq / --max-new must be positive on every path, independent
+    // of --dump-logits / --serve-stdin (whose per-request values are
+    // validated separately); a nonpositive value makes the length
+    // guards meaningless.
+    if (max_seq <= 0) {
+        fprintf(stderr, "ERROR: --max-seq must be positive (got %d)\n", max_seq);
+        return 1;
+    }
+    if (max_new <= 0) {
+        fprintf(stderr, "ERROR: --max-new must be positive (got %d)\n", max_new);
+        return 1;
+    }
+
+    // Validate direct-CLI prompts before engine init/prefill (mirrors the
+    // empty_prompt / prompt_too_long guards on the --serve-stdin path).
+    std::vector<std::vector<int64_t>> cli_prompts;
+    std::string cli_source;
+    if (!serve_stdin && load_cli_prompts(ids_file, ids_list_str, ids_str,
+                                         dump_logits.empty(), ids_list_given, ids_given,
+                                         cli_prompts, cli_source)) {
+        if (!validate_cli_prompts(cli_prompts, max_seq, cli_source)) return 1;
+    } else if (!serve_stdin) {
+        return 1;  // load_cli_prompts already reported the open failure
     }
 
     const bool direct = ple_io == "direct";
@@ -4242,18 +4286,7 @@ int main(int argc, char** argv) {
     auto stop_ids = parse_i64_csv(stop_str);
 
     if (!dump_logits.empty()) {
-        std::vector<std::vector<int64_t>> kprompts;
-        if (!ids_file.empty()) {
-            std::ifstream ifs(ids_file);
-            if (!ifs) { fprintf(stderr, "Cannot open ids-file %s\n", ids_file.c_str()); return 1; }
-            std::string line;
-            while (std::getline(ifs, line)) {
-                if (!line.empty()) kprompts.push_back(parse_i64_csv(line));
-            }
-        } else {
-            kprompts.push_back(parse_i64_csv(ids_str));
-        }
-        eng.dump_logits(kprompts, dump_logits);
+        eng.dump_logits(cli_prompts, dump_logits);
         return 0;
     }
 
@@ -4457,24 +4490,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::vector<std::vector<int64_t>> prompts;
-    if (!ids_file.empty()) {
-        std::ifstream ifs(ids_file);
-        if (!ifs) { fprintf(stderr, "Cannot open ids-file %s\n", ids_file.c_str()); return 1; }
-        std::string line;
-        while (std::getline(ifs, line)) {
-            if (!line.empty()) prompts.push_back(parse_i64_csv(line));
-        }
-    } else if (!ids_list_str.empty()) {
-        std::stringstream ss(ids_list_str);
-        std::string item;
-        while (std::getline(ss, item, ';')) {
-            if (!item.empty()) prompts.push_back(parse_i64_csv(item));
-        }
-    } else {
-        prompts.push_back(parse_i64_csv(ids_str));
-    }
-
+    const auto& prompts = cli_prompts;
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         const auto& pr = prompts[pi];
         printf("=== PROMPT_IDX %zu (%zu tokens) ===\n", pi, pr.size());

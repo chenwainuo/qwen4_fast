@@ -115,6 +115,20 @@ static constexpr int HC_COUNT        = 4;
 static constexpr int HC_DIM          = 8192;
 static constexpr int HC_LOW_RANK     = 256;
 static constexpr int VOCAB_SIZE      = 248320;
+// DFlash2 special-token tail appended by the df lm-head kernels: they scan
+// [0, df_vocab) and, when df_vocab < 248096, additionally scan [248032, 248096).
+// A df_vocab inside (248032, 248096) would scan those rows twice, so it is
+// normalized up to 248096 at CLI parse (see validate_df_vocab in the engines).
+static constexpr int DF_SPECIAL_LO   = 248032;
+static constexpr int DF_SPECIAL_HI   = 248096;
+// Returns the normalized df_vocab, or -1 if invalid (<= 0 or > VOCAB_SIZE;
+// 0 is NOT a sentinel -- no caller treats it as "full vocab": the packed
+// kernel would scan 0 rows and the compact-repack guard requires > 0).
+static inline int normalize_df_vocab(int v) {
+    if (v <= 0 || v > VOCAB_SIZE) return -1;
+    if (v > DF_SPECIAL_LO && v < DF_SPECIAL_HI) return DF_SPECIAL_HI;
+    return v;
+}
 static constexpr int NUM_EXPERTS     = 256;
 static constexpr int TOP_K           = 8;
 static constexpr int MOE_INTER       = 512;

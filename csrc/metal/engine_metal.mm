@@ -16,12 +16,14 @@
 #include <array>
 #include <unordered_map>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 
 #include "../model_format_iq.hpp"
+#include "../cli_prompts.hpp"  // shared direct-CLI prompt parsing (IQ + Metal)
 #include "nvme_store.hpp"
 #include "sam_lookup.hpp"
 #include "shaders_embedded.hpp"
@@ -1777,6 +1779,7 @@ struct Qwen4MetalEngine {
         pf_sec = now_sec() - t0;
 
         std::vector<int64_t> out;
+        if (max_new > max_seq) max_new = max_seq;
         out.reserve(max_new);
         auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
         out.push_back(tok);
@@ -1809,6 +1812,7 @@ struct Qwen4MetalEngine {
 
         std::vector<int64_t> hist = prompt_ids;
         std::vector<int64_t> out;
+        if (max_new > max_seq) max_new = max_seq;
         out.reserve(max_new);
         auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
         out.push_back(anchor);
@@ -2153,6 +2157,8 @@ int main(int argc, char** argv) {
     std::string mode         = "both";
     std::string ids_str      = "151644,872,198,9707,151645,198,151644,77091,198";
     std::string ids_list_str = "";
+    bool ids_list_given = false;
+    bool ids_given = false;
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
     int max_seq = 16384, max_new = 128, kv_mode = -1, reserve_mb = 1024, force_vram = 0, df_vocab = 98304, cold_lru_slots = 0;
@@ -2175,8 +2181,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-wy")           { /* accepted for CLI parity */ }
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--mode")            mode         = next();
-        else if (a == "--ids")             ids_str      = next();
-        else if (a == "--ids-list")        ids_list_str = next();
+        else if (a == "--ids")             { ids_str = next(); ids_given = true; }
+        else if (a == "--ids-list")        { ids_list_str = next(); ids_list_given = true; }
         else if (a == "--ids-file" || a == "--prompts-file") ids_file = next();
         else if (a == "--quiet")           { /* accepted for eval_accuracy.py */ }
         else if (a == "--stop-ids")        stop_str     = next();
@@ -2192,6 +2198,44 @@ int main(int argc, char** argv) {
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
         }
+    }
+
+    // Validate --df-vocab before init: the df lm-head kernels scan
+    // [0, df_vocab) plus the special tail [248032, 248096) when
+    // df_vocab < 248096, so values in (248032, 248096) would double-scan
+    // and values outside [1, VOCAB_SIZE] would read out of bounds.
+    {
+        const int orig = df_vocab;
+        df_vocab = normalize_df_vocab(df_vocab);
+        if (df_vocab < 0) {
+            std::fprintf(stderr, "ERROR: --df-vocab %d is invalid (expected 1..%d)\n", orig, VOCAB_SIZE);
+            return 1;
+        }
+        if (df_vocab != orig)
+            std::fprintf(stderr, "NOTE: --df-vocab %d normalized to %d (special-token range must not be partially included)\n",
+                         orig, df_vocab);
+    }
+    // --max-seq / --max-new must be positive on every path, independent
+    // of --serve-stdin (whose per-request values are validated
+    // separately); a nonpositive value makes the length guards meaningless.
+    if (max_seq <= 0) {
+        std::fprintf(stderr, "ERROR: --max-seq must be positive (got %d)\n", max_seq);
+        return 1;
+    }
+    if (max_new <= 0) {
+        std::fprintf(stderr, "ERROR: --max-new must be positive (got %d)\n", max_new);
+        return 1;
+    }
+
+    // Validate direct-CLI prompts before engine init/prefill (mirrors the
+    // empty_prompt / prompt_too_long guards on the --serve-stdin path).
+    std::vector<std::vector<int64_t>> cli_prompts;
+    std::string cli_source;
+    if (!serve_stdin && load_cli_prompts(ids_file, ids_list_str, ids_str, true,
+                                         ids_list_given, ids_given, cli_prompts, cli_source)) {
+        if (!validate_cli_prompts(cli_prompts, max_seq, cli_source)) return 1;
+    } else if (!serve_stdin) {
+        return 1;  // load_cli_prompts already reported the open failure
     }
 
     Qwen4MetalEngine eng;
@@ -2255,23 +2299,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::vector<std::vector<int64_t>> prompts;
-    if (!ids_file.empty()) {
-        std::ifstream ifs(ids_file);
-        if (!ifs) { std::fprintf(stderr, "Cannot open ids-file %s\n", ids_file.c_str()); return 1; }
-        std::string line;
-        while (std::getline(ifs, line)) {
-            if (!line.empty()) prompts.push_back(parse_i64_csv(line));
-        }
-    } else if (!ids_list_str.empty()) {
-        std::stringstream ss(ids_list_str);
-        std::string item;
-        while (std::getline(ss, item, ';')) {
-            if (!item.empty()) prompts.push_back(parse_i64_csv(item));
-        }
-    } else {
-        prompts.push_back(parse_i64_csv(ids_str));
-    }
+    const auto& prompts = cli_prompts;
 
     double run_t0 = now_sec();
     for (size_t pi = 0; pi < prompts.size(); ++pi) {

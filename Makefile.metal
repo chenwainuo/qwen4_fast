@@ -19,7 +19,7 @@ $(EMBED_H): $(SHADERS)
 	  printf ')METAL_SRC";\n'; \
 	} > $@
 
-$(TARGET): csrc/metal/engine_metal.mm csrc/metal/nvme_store.hpp csrc/model_format_iq.hpp $(EMBED_H)
+$(TARGET): csrc/metal/engine_metal.mm csrc/metal/nvme_store.hpp csrc/model_format_iq.hpp csrc/cli_prompts.hpp csrc/ple_table_iq.hpp $(EMBED_H)
 	@echo "[CXX] $@"
 	$(CXX) $(CXXFLAGS) csrc/metal/engine_metal.mm $(LDFLAGS) -o $@
 
