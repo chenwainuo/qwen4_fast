@@ -415,6 +415,7 @@ struct Qwen4IQEngine {
     int max_seq = 65536;
     int max_groups = 16384;
     bool qsa_packed_i8_prefill = false;
+    int scores_cap_groups = 16384;
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
     int pf_chunk = 256;
     int max_verify_T = 8;
@@ -428,6 +429,70 @@ struct Qwen4IQEngine {
     float cvec_scale_mult = 1.0f;
     int df_vocab_limit = VOCAB_SIZE;
     float df_conf_thresh = 0.0f;
+
+    // Opt-in ElasticKV (--dynamic-ctx: 3-tier VRAM + UVA RAM + NVMe SSD paged KV cache)
+    bool dynamic_ctx  = false;
+    int  kv_vram_mb   = -1;
+    int  kv_ram_mb    = -1;
+    std::string kv_ssd_dir = "";
+    int  kv_ssd_mb    = 0;
+    bool kv_trim_idle = false;
+    ElasticKvManager kv_mgr;
+    int* h_topk_stage = nullptr; // pinned host buffer for Tier 2 SSD demand paging
+
+    ~Qwen4IQEngine() {
+        if (h_topk_stage) {
+            cudaFreeHost(h_topk_stage);
+            h_topk_stage = nullptr;
+        }
+    }
+
+    int effective_max_seq() const {
+        return dynamic_ctx ? kv_mgr.max_total_tokens() : max_seq;
+    }
+
+    void ensure_scores_capacity(int needed_tokens) {
+        int needed_groups = (needed_tokens + 3) / 4;
+        if (needed_groups <= scores_cap_groups) return;
+        int new_cap = (scores_cap_groups > 0) ? scores_cap_groups : 16384;
+        while (new_cap < needed_groups && new_cap < max_groups) {
+            new_cap = std::min(max_groups, new_cap * 4);
+        }
+        if (new_cap < needed_groups) new_cap = needed_groups;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (d_qsa_scores) CUDA_CHECK(cudaFree(d_qsa_scores));
+        scores_cap_groups = new_cap;
+        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
+        if (graphs_captured) capture_graphs(false);
+    }
+
+    bool ensure_dynamic_ctx(int needed_tokens, int current_pos) {
+        if (!dynamic_ctx) return true;
+        if (!kv_mgr.ensure_capacity(needed_tokens, current_pos, stream)) return false;
+        ensure_scores_capacity(needed_tokens);
+        return true;
+    }
+
+    void print_kv_stats_line() const {
+        if (!dynamic_ctx) {
+            printf("KV %d 0 0 0 0 0 0 0 0.0 0.0 0.0 %d\n", cur_pos, max_seq);
+            return;
+        }
+        ElasticKvStats st = kv_mgr.get_stats();
+        printf("KV %d %d %d %d %llu %llu %llu %llu %.1f %.1f %.1f %d\n",
+               st.active_tokens,
+               st.vram_pages_total,
+               st.ram_pages_total,
+               st.ssd_pages_total,
+               (unsigned long long)st.vram_evictions,
+               (unsigned long long)st.ram_evictions,
+               (unsigned long long)st.ssd_reads,
+               (unsigned long long)st.ssd_writes,
+               (double)st.vram_alloc_bytes / (1024.0 * 1024.0),
+               (double)st.ram_alloc_bytes / (1024.0 * 1024.0),
+               (double)st.ssd_file_bytes / (1024.0 * 1024.0),
+               kv_mgr.max_total_tokens());
+    }
 
     // Weight storage slabs
     uint8_t* d_dense_slab   = nullptr;
@@ -1453,6 +1518,8 @@ struct Qwen4IQEngine {
         max_groups = (max_seq + 3) / 4;
         if (req_kv_mode >= 0) {
             kv_mode = req_kv_mode;
+        } else if (dynamic_ctx) {
+            kv_mode = 1; // INT8 default in dynamic mode (near-lossless + huge VRAM/RAM/SSD capacity)
         } else {
             // Auto: pick BF16 <= 64K if >=20GB, else INT8 if fits with 100% experts (or <=128K on 12GB), else INT4!
             if (eff_total_b >= (20ULL << 30)) {
@@ -1470,9 +1537,24 @@ struct Qwen4IQEngine {
         allocate_states_and_scratch(!disable_wy && eff_total_b >= (5ULL << 30), eff_total_b < (20ULL << 30));
 
         // 6. Auto-Resident Expert Placement (100% VRAM on >=16GB; Wave 9 Hybrid CPU+GPU + Adaptive Cache + DMA Prefill on <=12GB!)
+        // In --dynamic-ctx mode, reserve Tier 0 KV VRAM + 32 MiB headroom BEFORE computing avail_for_exp
+        // so MoE expert placement never starves Tier 0 KV!
+        size_t kv_vram_budget_bytes = 0;
+        size_t kv_reserve_bytes = 0;
+        if (dynamic_ctx) {
+            int eff_kv_vram_mb = kv_vram_mb;
+            if (eff_kv_vram_mb < 0) {
+                if (eff_total_b >= (20ULL << 30))      eff_kv_vram_mb = 2048;
+                else if (eff_total_b >= (14ULL << 30)) eff_kv_vram_mb = 512;
+                else                                   eff_kv_vram_mb = 256;
+            }
+            kv_vram_budget_bytes = (size_t)eff_kv_vram_mb << 20;
+            kv_reserve_bytes = kv_vram_budget_bytes + (32ULL << 20);
+        }
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
         size_t avail_for_exp = 0;
-        size_t res_b = (size_t)((eff_total_b < (10ULL << 30) && vram_reserve_mb == 384) ? 224 : vram_reserve_mb) << 20;
+        size_t base_res_mb = (size_t)((eff_total_b < (10ULL << 30) && vram_reserve_mb == 384) ? 224 : vram_reserve_mb);
+        size_t res_b = (base_res_mb << 20) + kv_reserve_bytes;
         if (force_vram_mb > 0) {
             size_t used_now = total_b - free_b;
             size_t cap_b = (size_t)force_vram_mb << 20;
@@ -1660,6 +1742,40 @@ struct Qwen4IQEngine {
         }
         mf.close();
 
+        if (dynamic_ctx) {
+            ElasticKvConfig cfg;
+            cfg.kv_mode = kv_mode;
+            cfg.num_layers = NUM_QSA_LAYERS;
+            cfg.max_virtual_seq = max_seq;
+            cfg.vram_budget_bytes = kv_vram_budget_bytes;
+            if (kv_ram_mb < 0) {
+                size_t free_ram = ElasticKvManager::query_free_ram_bytes();
+                size_t half_ram = free_ram / 2;
+                size_t max_auto = 16384ULL << 20;
+                cfg.ram_budget_bytes = std::min(half_ram, max_auto);
+            } else {
+                cfg.ram_budget_bytes = (size_t)kv_ram_mb << 20;
+            }
+            cfg.ssd_dir = kv_ssd_dir;
+            if (!kv_ssd_dir.empty()) {
+                int eff_ssd_mb = (kv_ssd_mb > 0) ? kv_ssd_mb : 32768;
+                cfg.ssd_budget_bytes = (size_t)eff_ssd_mb << 20;
+            } else {
+                cfg.ssd_budget_bytes = 0;
+            }
+            cfg.trim_idle = kv_trim_idle;
+            if (!kv_mgr.init(cfg)) {
+                fprintf(stderr, "ERROR: ElasticKvManager::init() failed!\n");
+                std::exit(1);
+            }
+            printf("ElasticKV enabled: kv=%s virtual_ceiling=%d max_capacity=%d tok | budgets: VRAM=%.0f MiB, RAM=%.0f MiB, SSD=%.0f MiB%s\n",
+                   (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : "INT4"),
+                   kv_mgr.max_virtual_seq(), kv_mgr.max_total_tokens(),
+                   cfg.vram_budget_bytes / 1048576.0,
+                   cfg.ram_budget_bytes / 1048576.0,
+                   cfg.ssd_budget_bytes / 1048576.0,
+                   cfg.ssd_dir.empty() ? "" : (" (" + cfg.ssd_dir + ")").c_str());
+        }
         if (hybrid_offload) {
             CUDA_CHECK(cudaMalloc(&d_exp_in_vram,   NUM_LAYERS * NUM_EXPERTS * sizeof(uint8_t)));
             CUDA_CHECK(cudaMemcpy(d_exp_in_vram, h_exp_in_vram, NUM_LAYERS * NUM_EXPERTS, cudaMemcpyHostToDevice));
@@ -1729,8 +1845,9 @@ struct Qwen4IQEngine {
             printf("Wave 9 Hybrid Offload ON: %d CPU threads (%s) + %d-slot Adaptive VRAM Cache + 2x%d DMA Prefill Staging\n",
                    cpu_pool.n_threads, cpu_pool.use_avx2 ? "AVX2+FMA exact-INT8" : "scalar", vram_experts, PF_STAGE_CAP);
         }
-        printf("Ready! max_seq=%d (%s KV, QSA-Top2048 INT8-TC) | VRAM used: %.2f / %.2f GiB (%.2f GiB free)\n",
-               max_seq, kv_str, (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, free_b / 1073741824.0);
+        printf("Ready! max_seq=%d%s (%s KV, QSA-Top2048 INT8-TC) | VRAM used: %.2f / %.2f GiB (%.2f GiB free)\n",
+               effective_max_seq(), dynamic_ctx ? " [dynamic]" : "", kv_str,
+               (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, free_b / 1073741824.0);
 
         // Warm up cuBLAS BF16-TC + FP16-TC kernels during init() so the very first cold prefill pays ZERO JIT overhead!
         {
@@ -1800,27 +1917,29 @@ struct Qwen4IQEngine {
 
         // KV Cache (10 QSA layers)
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            if (kv_mode == 0) {
-                size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
-                CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
-            } else if (kv_mode == 1) {
-                size_t kb = (size_t)max_seq * 2 * 256 * sizeof(int8_t);
-                size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
-                CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
-                CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
-            } else {
-                size_t kb = (size_t)max_seq * 2 * 128 * sizeof(uint8_t);
-                size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
-                CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
-                CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
-                CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
+            if (!dynamic_ctx) {
+                if (kv_mode == 0) {
+                    size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
+                    CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
+                    CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
+                } else if (kv_mode == 1) {
+                    size_t kb = (size_t)max_seq * 2 * 256 * sizeof(int8_t);
+                    size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
+                    CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
+                    CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
+                    CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
+                    CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
+                } else {
+                    size_t kb = (size_t)max_seq * 2 * 128 * sizeof(uint8_t);
+                    size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
+                    CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
+                    CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
+                    CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
+                    CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
+                }
+                CUDA_CHECK(cudaMalloc(&d_idx_k_grp[q], (size_t)max_groups * 128 * sizeof(int8_t)));
+                CUDA_CHECK(cudaMalloc(&d_idx_k_sc[q],  (size_t)max_groups * sizeof(float)));
             }
-            CUDA_CHECK(cudaMalloc(&d_idx_k_grp[q], (size_t)max_groups * 128 * sizeof(int8_t)));
-            CUDA_CHECK(cudaMalloc(&d_idx_k_sc[q],  (size_t)max_groups * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_idx_tail[q],  3 * 128 * sizeof(__nv_bfloat16)));
             CUDA_CHECK(cudaMalloc(&d_idx_raw_save[q], (size_t)max_verify_T * 128 * sizeof(__nv_bfloat16)));
         }
@@ -1878,9 +1997,16 @@ struct Qwen4IQEngine {
         // Verify-only persistent d_ple_gvn (read by commit_verify_state_body after Layer 39); prefill aliases Phase A!
         CUDA_CHECK(cudaMalloc(&d_ple_gvn, (size_t)(use_phase_alias ? max_verify_T : C) * HC_DIM * sizeof(__nv_bfloat16)));
 
-        // Score buffer: idx_batch tokens * max_groups floats (4 MiB at 64K, 16 MiB at 1M!)
-        idx_batch = (max_groups <= 32768) ? 64 : 16;
-        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * max_groups * sizeof(float)));
+        // Score buffer: static allocates max_groups; dynamic starts at min(max_groups, 16384) (64K tok = 1 MiB) and grows 4x!
+        if (dynamic_ctx) {
+            scores_cap_groups = std::min(max_groups, 16384);
+            idx_batch = 16;
+            CUDA_CHECK(cudaHostAlloc(&h_topk_stage, (size_t)std::max(C, max_verify_T) * 512 * sizeof(int), cudaHostAllocDefault));
+        } else {
+            scores_cap_groups = max_groups;
+            idx_batch = (max_groups <= 32768) ? 64 : 16;
+        }
+        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_topk_ids,      (size_t)C * 8 * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_topk_w,        (size_t)C * 8 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_exp_cnt,       256 * sizeof(int)));
@@ -2247,6 +2373,9 @@ struct Qwen4IQEngine {
             if (d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
             if (d_suf_hint)  CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
         }
+        if (dynamic_ctx) {
+            kv_mgr.reset_sequence(stream);
+        }
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
@@ -2363,7 +2492,8 @@ struct Qwen4IQEngine {
     }
 
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false,
-                             std::future<void>* ple_fill = nullptr) {
+                             std::future<void>* ple_fill = nullptr,
+                             bool ssd_demand_paging = false, int cur_valid_len = 0) {
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
@@ -2560,7 +2690,9 @@ struct Qwen4IQEngine {
                     d_idx_k_grp[qi], d_idx_k_sc[qi],
                     is_verify ? d_idx_raw_save[qi] : nullptr,
                     pos_ptr, pos_imm, kv_mode, ts,
-                    ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr);
+                    ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr,
+                    dynamic_ctx ? kv_mgr.kv_page_ptrs(qi) : nullptr,
+                    dynamic_ctx ? kv_mgr.idx_page_ptrs(qi) : nullptr);
                 if (!is_verify) {
                     k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
                         d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
@@ -2570,40 +2702,92 @@ struct Qwen4IQEngine {
                 const int* topk_arg = nullptr;
                 if (use_sparse) {
                     if (B == 1) {
-                        k_qsa_idx_score_s8tc<1><<<256, 128, 0, stream>>>(
-                            d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                            d_qsa_scores, pos_ptr, pos_imm, max_groups, 1, nullptr);
-                        k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups, nullptr);
+                        if (dynamic_ctx) {
+                            k_qsa_idx_score_s8tc_paged<1><<<256, 128, 0, stream>>>(
+                                d_idx_q_s8, d_idx_q_sc, kv_mgr.idx_page_ptrs(qi),
+                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, 1);
+                        } else {
+                            k_qsa_idx_score_s8tc<1><<<256, 128, 0, stream>>>(
+                                d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
+                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, 1);
+                        }
+                        k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_cap_groups);
                     } else if (B <= 8) {
-                        k_qsa_idx_score_s8tc<8><<<256, 128, 0, stream>>>(
-                            d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                            d_qsa_scores, pos_ptr, pos_imm, max_groups, B, ts);
+                        if (dynamic_ctx) {
+                            k_qsa_idx_score_s8tc_paged<8><<<256, 128, 0, stream>>>(
+                                d_idx_q_s8, d_idx_q_sc, kv_mgr.idx_page_ptrs(qi),
+                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B, ts);
+                        } else {
+                            k_qsa_idx_score_s8tc<8><<<256, 128, 0, stream>>>(
+                                d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
+                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B, ts);
+                        }
                         if (ts != nullptr) {
                             k_qsa_idx_score_spec_tail_iq<<<dim3(B, 2), 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, d_idx_spec_k_s8, d_idx_spec_k_sc,
-                                d_qsa_scores, pos_ptr, pos_imm, max_groups, ts);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, ts);
                         }
-                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups, ts);
+                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_cap_groups, ts);
                     } else {
                         // Wave 4.5: Batched 64-query concurrent QSA indexer (27ms -> ~3ms at B=1024!)
                         for (int q0 = 0; q0 < B; q0 += idx_batch) {
                             int qb = std::min(idx_batch, B - q0);
                             int n_q8 = (qb + 7) / 8;
                             int n_sp = (n_q8 >= 4) ? 64 : 128;
-                            k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
-                                d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
-                                d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
-                                pos_ptr, pos_imm + q0, max_groups, qb);
+                            if (dynamic_ctx) {
+                                k_qsa_idx_score_s8tc_batched_paged<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                    d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                    kv_mgr.idx_page_ptrs(qi), d_qsa_scores,
+                                    pos_ptr, pos_imm + q0, scores_cap_groups, qb);
+                            } else {
+                                k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                    d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                    d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
+                                    pos_ptr, pos_imm + q0, scores_cap_groups, qb);
+                            }
                             k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
-                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups, nullptr);
+                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, scores_cap_groups);
                         }
                     }
                     topk_arg = d_qsa_topk;
                 }
 
-                // Wave 5/24D: Universal GQA-8 FP16-TC QSA Attention (0-overhead 1-CTA-per-query Tree-QSA!)
+                // Tier 2 NVMe SSD Demand Paging (eager mode only, never inside a CUDA Graph!)
+                if (dynamic_ctx && ssd_demand_paging && kv_mgr.layer_has_ssd_pages(qi)) {
+                    int valid_len_host = (cur_valid_len > 0) ? cur_valid_len : (cur_pos + B);
+                    if (use_sparse) {
+                        CUDA_CHECK(cudaMemcpyAsync(h_topk_stage, d_qsa_topk, (size_t)B * 512 * sizeof(int), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        if (!kv_mgr.fault_in_ssd_pages(qi, h_topk_stage, B, valid_len_host, stream)) {
+                            fprintf(stderr, "ERROR: ElasticKvManager::fault_in_ssd_pages(sparse, layer=%d) failed!\n", qi);
+                            std::exit(1);
+                        }
+                    } else {
+                        if (!kv_mgr.fault_in_ssd_pages(qi, nullptr, B, valid_len_host, stream)) {
+                            fprintf(stderr, "ERROR: ElasticKvManager::fault_in_ssd_pages(dense, layer=%d) failed!\n", qi);
+                            std::exit(1);
+                        }
+                    }
+                }
+
+                // Wave 5: Universal GQA-8 FP16-TC QSA Attention + Paged ElasticKV (0-DIFF parity across all tiers!)
                 int n_splits = (is_verify || B == 1) ? 16 : 1;
-                if (kv_mode == 0) {
+                if (dynamic_ctx) {
+                    uint8_t** kv_ptrs = kv_mgr.kv_page_ptrs(qi);
+                    if (kv_mode == 0) {
+                        k_qsa_gqa8_f16tc_paged_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, kv_ptrs, topk_arg,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                    } else if (kv_mode == 1) {
+                        k_qsa_gqa8_f16tc_paged_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, kv_ptrs, topk_arg,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                    } else {
+                        k_qsa_gqa8_f16tc_paged_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, kv_ptrs, topk_arg,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                    }
+                } else if (kv_mode == 0) {
                     k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
@@ -3059,6 +3243,10 @@ struct Qwen4IQEngine {
             }
         };
         int p0 = 64;
+        if (dynamic_ctx && (!ensure_dynamic_ctx(p0 + max_verify_T, p0) || kv_mgr.has_any_ssd_pages())) {
+            fprintf(stderr, "ERROR: profiling requires resident pages for the verification window\n");
+            std::exit(1);
+        }
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
         bench("T=1 dense (graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t1_dense, stream)); }, 30, 1);
@@ -3182,7 +3370,7 @@ struct Qwen4IQEngine {
     // ========================================================================
     // Capture CUDA Graphs for Zero-Overhead T=1/8/16/32/64 and DFlash2!
     // ========================================================================
-    void capture_graphs() {
+    void capture_graphs(bool do_warmup = true) {
         auto clr = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
         clr(graph_t1_dense);         clr(graph_t1_sparse);
         clr(graph_t2_dense);         clr(graph_t2_sparse);
@@ -3212,17 +3400,23 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaGraphDestroy(g));
             return ex;
         };
-        int64_t dummy[128];
-        for (int i = 0; i < 128; ++i) dummy[i] = 1;
-        {
-            PoolGuard _pg(cpu_pool, hybrid_offload);
-            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, dummy, (size_t)max_verify_T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-            ple_stage_batch(dummy, 1, nullptr);
-            forward_target_body(1, false, false, d_pos, 0, true);
-            ple_stage_done();
-            CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (do_warmup) {
+            int64_t dummy[128];
+            for (int i = 0; i < 128; ++i) dummy[i] = 1;
+            if (dynamic_ctx && !ensure_dynamic_ctx(1, 0)) {
+                fprintf(stderr, "ERROR: ElasticKV cannot allocate the warm-up pages\n");
+                std::exit(1);
+            }
+            {
+                PoolGuard _pg(cpu_pool, hybrid_offload);
+                CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, dummy, (size_t)max_verify_T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+                ple_stage_batch(dummy, 1, nullptr);
+                forward_target_body(1, false, false, d_pos, 0, true);
+                ple_stage_done();
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            reset_state();
         }
-        reset_state();
 
         graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true); });
         graph_t1_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true); });
@@ -3308,7 +3502,8 @@ struct Qwen4IQEngine {
     // High-Level Prefill & Generation Loops (nospec, dflash2, hybrid!)
     // ========================================================================
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr,
-                    const q4_sample::TokenTracker* tracker = nullptr) {
+                    const q4_sample::TokenTracker* tracker = nullptr, bool* ok_out = nullptr) {
+        if (ok_out) *ok_out = true;
         int N = (int)ids.size();
         pf_last_reused = 0;
         pf_last_prefilled = 0;
@@ -3324,6 +3519,9 @@ struct Qwen4IQEngine {
             start_pos = prefix_cache.restore_checkpoint(
                 slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                 d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            if (dynamic_ctx) {
+                kv_mgr.truncate_to(start_pos, stream);
+            }
             cur_pos = start_pos;
             df_ctx_len = start_pos;
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -3359,9 +3557,15 @@ struct Qwen4IQEngine {
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
+            if (!ensure_dynamic_ctx(p + B, p)) {
+                fprintf(stderr, "WARNING: ElasticKV memory exhausted during prefill at pos=%d/%d\n", p, N);
+                if (ok_out) *ok_out = false;
+                return -1;
+            }
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
+            bool ssd_dp  = dynamic_ctx && kv_mgr.has_any_ssd_pages();
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             std::future<void> single_ple;
             if (next_ple.valid()) {
@@ -3402,7 +3606,7 @@ struct Qwen4IQEngine {
                     return err;
                 });
             }
-            forward_target_body(B, false, sparse, nullptr, p, is_last, false, &single_ple);
+            forward_target_body(B, false, sparse, nullptr, p, is_last, false, &single_ple, ssd_dp, p + B);
             ple_stage_done();
             // Mirror k_ple_prev_commit_iq (non-verify: commits the chunk's last two tokens)
             if (B >= 2) { h_ple_prev_cpu[0] = ids[p + B - 2]; h_ple_prev_cpu[1] = ids[p + B - 1]; }
@@ -3450,12 +3654,14 @@ struct Qwen4IQEngine {
         q4_sample::TokenTracker tracker;
         if (use_sampling) tracker.init(prompt_ids, sample_cfg);
         double t0 = now_sec();
-        int64_t tok = prefill(prompt_ids, &rng, use_sampling ? &tracker : nullptr);
+        bool pf_ok = true;
+        int64_t tok = prefill(prompt_ids, &rng, use_sampling ? &tracker : nullptr, &pf_ok);
         pf_sec = now_sec() - t0;
-        if (use_sampling) tracker.on_emit(tok);
+        if (pf_ok && use_sampling) tracker.on_emit(tok);
 
         std::vector<int64_t> out;
-        out.reserve(max_new);
+        if (!pf_ok) { dec_sec = 1e-9; return out; }
+        out.reserve(std::min(max_new, 16384));
         auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
         out.push_back(tok);
         if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
@@ -3464,15 +3670,22 @@ struct Qwen4IQEngine {
         double td0 = now_sec();
         PoolGuard _pg(cpu_pool, hybrid_offload);
         int ns_steps = 0;
-        while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+        int seq_limit = effective_max_seq();
+        while ((int)out.size() < max_new && cur_pos + 1 < seq_limit) {
 #if defined(SIGUSR1)
             if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
 #endif
+            if (!ensure_dynamic_ctx(cur_pos + 1, cur_pos)) break;
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
             ple_stage_batch(&tok, 1, nullptr);
-            cudaGraphExec_t g = (cur_pos + 1 > 2051) ? graph_t1_sparse : graph_t1_dense;
-            CUDA_CHECK(cudaGraphLaunch(g, stream));
+            bool sparse = (cur_pos + 1 > 2051);
+            if (dynamic_ctx && kv_mgr.has_any_ssd_pages()) {
+                forward_target_body(1, false, sparse, d_pos, 0, true, false, nullptr, true, cur_pos + 1);
+            } else {
+                cudaGraphExec_t g = sparse ? graph_t1_sparse : graph_t1_dense;
+                CUDA_CHECK(cudaGraphLaunch(g, stream));
+            }
             ple_stage_done();
             h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = tok;
             if (use_sampling) {
@@ -3522,19 +3735,23 @@ struct Qwen4IQEngine {
         if (cpath != nullptr && n_acc > 1) {
             if (kv_mode == 0) {
                 k_qsa_kv_compact_commit_iq<0><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc,
+                    kv_mgr.kv_page_table(), kv_mgr.kv_page_stride());
             } else if (kv_mode == 1) {
                 k_qsa_kv_compact_commit_iq<1><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc,
+                    kv_mgr.kv_page_table(), kv_mgr.kv_page_stride());
             } else {
                 k_qsa_kv_compact_commit_iq<2><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc,
+                    kv_mgr.kv_page_table(), kv_mgr.kv_page_stride());
             }
         }
         // Single all-10-layer launch for QSA Group-4 commit (on tree) + tail commit!
         k_qsa_idx_commit_tree_iq<<<NUM_QSA_LAYERS, 128, 0, stream>>>(
             d_idx_tail_ptrs, d_idx_raw_save_ptrs, d_idx_k_grp_ptrs, d_idx_k_sc_ptrs, d_idx_kn_ptrs,
-            pos_ptr, base_pos_imm, n_acc, cpath);
+            pos_ptr, base_pos_imm, n_acc, cpath,
+            kv_mgr.idx_page_table(), kv_mgr.idx_page_stride());
         if (par_df) {
             CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
         } else if (has_dflash) {
@@ -3556,13 +3773,15 @@ struct Qwen4IQEngine {
         q4_sample::TokenTracker tracker;
         if (use_sampling) tracker.init(prompt_ids, sample_cfg);
         double t0 = now_sec();
-        int64_t anchor = prefill(prompt_ids, &rng, use_sampling ? &tracker : nullptr);
+        bool pf_ok = true;
+        int64_t anchor = prefill(prompt_ids, &rng, use_sampling ? &tracker : nullptr, &pf_ok);
         pf_sec = now_sec() - t0;
-        if (use_sampling) tracker.on_emit(anchor);
+        if (pf_ok && use_sampling) tracker.on_emit(anchor);
 
         std::vector<int64_t> hist = prompt_ids;
         std::vector<int64_t> out;
-        out.reserve(max_new);
+        if (!pf_ok) { dec_sec = 1e-9; avg_accept = 1.0; return out; }
+        out.reserve(std::min(max_new, 16384));
         auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
         out.push_back(anchor);
         hist.push_back(anchor);
@@ -3616,7 +3835,8 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(d_tree_temp, &eff_tt, sizeof(float), cudaMemcpyHostToDevice, stream));
         }
 
-        while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
+        int seq_limit = effective_max_seq();
+        while ((int)out.size() < max_new && cur_pos + 8 < seq_limit) {
 #if defined(SIGUSR1)
             if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
 #endif
@@ -3656,10 +3876,10 @@ struct Qwen4IQEngine {
                         // High-confidence verbatim block match (>=8 consecutive tokens matching source file) -> fast ramp!
                         if (best_ctx >= 8 && avail >= 32) pl_win = std::max(pl_win, std::min(32, max_verify_T));
                         int cap_win = std::min(pl_win, max_verify_T);
-                        if      (cap_win >= 128 && avail >= 64 && rem_new >= 64 && cur_pos + 128 < max_seq) T = 128;
-                        else if (cap_win >= 64  && avail >= 32 && rem_new >= 32 && cur_pos + 64  < max_seq) T = 64;
-                        else if (cap_win >= 32  && avail >= 16 && rem_new >= 16 && cur_pos + 32  < max_seq) T = 32;
-                        else if (cap_win >= 16  && avail >= 8  && rem_new >= 8  && cur_pos + 16  < max_seq) T = 16;
+                        if      (cap_win >= 128 && avail >= 64 && rem_new >= 64 && cur_pos + 128 < seq_limit) T = 128;
+                        else if (cap_win >= 64  && avail >= 32 && rem_new >= 32 && cur_pos + 64  < seq_limit) T = 64;
+                        else if (cap_win >= 32  && avail >= 16 && rem_new >= 16 && cur_pos + 32  < seq_limit) T = 32;
+                        else if (cap_win >= 16  && avail >= 8  && rem_new >= 8  && cur_pos + 16  < seq_limit) T = 16;
                         else T = 8;
                         draft_blk[0] = anchor;
                         for (int k = 1; k < T; ++k) {
@@ -3676,8 +3896,18 @@ struct Qwen4IQEngine {
                 }
             }
 
+            if (!ensure_dynamic_ctx(cur_pos + T, cur_pos)) {
+                if (T > 8) {
+                    T = 8;
+                    if (!ensure_dynamic_ctx(cur_pos + T, cur_pos)) break;
+                } else {
+                    break;
+                }
+            }
+
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
             bool sparse = (cur_pos + T > 2051);
+            bool ssd_dp = dynamic_ctx && kv_mgr.has_any_ssd_pages();
             if (got_lookup) {
                 if (adapt_dma_pending) {
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev_adapt_dma, 0));
@@ -3685,13 +3915,17 @@ struct Qwen4IQEngine {
                 }
                 CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, draft_blk, (size_t)T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
                 ple_stage_batch(draft_blk, T, nullptr);
-                cudaGraphExec_t g = nullptr;
-                if      (T == 128) g = sparse ? graph_t128_sparse : graph_t128_dense;
-                else if (T == 64)  g = sparse ? graph_t64_sparse  : graph_t64_dense;
-                else if (T == 32)  g = sparse ? graph_t32_sparse  : graph_t32_dense;
-                else if (T == 16)  g = sparse ? graph_t16_sparse  : graph_t16_dense;
-                else               g = sparse ? graph_t8_sparse   : graph_t8_dense;
-                CUDA_CHECK(cudaGraphLaunch(g, stream));
+                if (ssd_dp) {
+                    forward_target_body(T, true, sparse, d_pos, 0, true, false, nullptr, true, cur_pos + T);
+                } else {
+                    cudaGraphExec_t g = nullptr;
+                    if      (T == 128) g = sparse ? graph_t128_sparse : graph_t128_dense;
+                    else if (T == 64)  g = sparse ? graph_t64_sparse  : graph_t64_dense;
+                    else if (T == 32)  g = sparse ? graph_t32_sparse  : graph_t32_dense;
+                    else if (T == 16)  g = sparse ? graph_t16_sparse  : graph_t16_dense;
+                    else               g = sparse ? graph_t8_sparse   : graph_t8_dense;
+                    CUDA_CHECK(cudaGraphLaunch(g, stream));
+                }
                 ple_stage_done();
             } else if (has_dflash) {
                 CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
@@ -3715,7 +3949,8 @@ struct Qwen4IQEngine {
                     else if (T == 6) gd = sp_df ? graph_t6_sparse : graph_t6_dense;
                     else           { T = 8; gd = sp_df ? graph_t8_sparse : graph_t8_dense; }
                     ple_stage_batch(draft_blk, T, nullptr);
-                    CUDA_CHECK(cudaGraphLaunch(gd, stream));
+                    if (ssd_dp) forward_target_body(T, true, sp_df, d_pos, 0, true, false, nullptr, true, cur_pos + T);
+                    else CUDA_CHECK(cudaGraphLaunch(gd, stream));
                     ple_stage_done();
                 } else if (tree_adapt) {
                     if (d_suf_hint != nullptr) {
@@ -3737,9 +3972,10 @@ struct Qwen4IQEngine {
                     else if (T == 6) gt = sp_df ? graph_t6_tree_sparse : graph_t6_tree_dense;
                     else           { T = 8; gt = sp_df ? graph_t8_tree_sparse : graph_t8_tree_dense; }
                     ple_stage_batch(h_df_block_pin, T, h_tree_pin);
-                    CUDA_CHECK(cudaGraphLaunch(gt, stream));
+                    if (ssd_dp) forward_target_body(T, true, sp_df, d_pos, 0, true, true, nullptr, true, cur_pos + T);
+                    else CUDA_CHECK(cudaGraphLaunch(gt, stream));
                     ple_stage_done();
-                } else if (ple_direct_mode) {
+                } else if (ple_direct_mode || ssd_dp) {
                     // Direct I/O cannot stage rows for tokens produced mid-graph: split the
                     // draft+verify mega graph, sync the draft block + tree spec to the host,
                     // stage rows for the 8 verify tokens, then launch the verify-only graph.
@@ -3763,10 +3999,12 @@ struct Qwen4IQEngine {
                     bool sp8 = (cur_pos + 8 > 2051);
                     if (tree_active && h_tree_pin->is_linear == 0) {
                         ple_stage_batch(draft_blk, 8, h_tree_pin);
-                        CUDA_CHECK(cudaGraphLaunch(sp8 ? graph_t8_tree_sparse : graph_t8_tree_dense, stream));
+                        if (ssd_dp) forward_target_body(8, true, sp8, d_pos, 0, true, true, nullptr, true, cur_pos + 8);
+                        else CUDA_CHECK(cudaGraphLaunch(sp8 ? graph_t8_tree_sparse : graph_t8_tree_dense, stream));
                     } else {
                         ple_stage_batch(draft_blk, 8, nullptr);
-                        CUDA_CHECK(cudaGraphLaunch(sp8 ? graph_t8_sparse : graph_t8_dense, stream));
+                        if (ssd_dp) forward_target_body(8, true, sp8, d_pos, 0, true, false, nullptr, true, cur_pos + 8);
+                        else CUDA_CHECK(cudaGraphLaunch(sp8 ? graph_t8_sparse : graph_t8_dense, stream));
                     }
                     ple_stage_done();
                 } else {
@@ -4041,11 +4279,16 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
         int N = (int)pr.size();
         for (int p = 0; p < N; p += CHUNK) {
             int C = std::min(CHUNK, N - p);
+            if (!ensure_dynamic_ctx(p + C, p)) {
+                fprintf(stderr, "ERROR: ElasticKV exhausted during logit dump at position %d\n", p);
+                std::exit(1);
+            }
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, pr.data() + p, (size_t)C * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream));
             bool sparse = (p + C > 2051);
             ple_stage_batch(pr.data() + p, C, nullptr);
-            forward_target_body(C, false, sparse, d_pos, p, false);
+            forward_target_body(C, false, sparse, d_pos, p, false, false, nullptr,
+                                dynamic_ctx && kv_mgr.has_any_ssd_pages(), p + C);
             ple_stage_done();
             if (C >= 2) { h_ple_prev_cpu[0] = pr[p + C - 2]; h_ple_prev_cpu[1] = pr[p + C - 1]; }
             else        { h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = pr[p]; }
@@ -4097,6 +4340,13 @@ int main(int argc, char** argv) {
 #else
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 98304;
 #endif
+    bool max_seq_explicit = false;
+    bool dynamic_ctx = false;
+    int  kv_vram_mb  = -1;
+    int  kv_ram_mb   = -1;
+    std::string kv_ssd_dir = "";
+    int  kv_ssd_mb   = 0;
+    bool kv_trim_idle = false;
     int prefix_cache_slots = 0;  // PR #8/#6 opt-in (default off)
     int pf_chunk_cli = 0;
     float cvec_scale = 1.0f, df_conf = -1.0f;
@@ -4188,13 +4438,19 @@ int main(int argc, char** argv) {
         else if (a == "--frequency-penalty")  { sample_cfg.frequency_penalty = std::stof(next()); if (sample_cfg.frequency_penalty != 0.0f) allow_sampling = true; }
         else if (a == "--repetition-penalty") { sample_cfg.repetition_penalty = std::stof(next()); if (sample_cfg.repetition_penalty != 1.0f) allow_sampling = true; }
         else if (a == "--min-p")              sample_cfg.min_p = std::stof(next());
+        else if (a == "--dynamic-ctx")     dynamic_ctx  = true;
+        else if (a == "--kv-vram-mb")      kv_vram_mb   = std::stoi(next());
+        else if (a == "--kv-ram-mb")       kv_ram_mb    = std::stoi(next());
+        else if (a == "--kv-ssd-dir")      kv_ssd_dir   = next();
+        else if (a == "--kv-ssd-mb")       kv_ssd_mb    = std::stoi(next());
+        else if (a == "--kv-trim-idle")    kv_trim_idle = true;
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
         else if (a == "--ids-list")        ids_list_str = next();
         else if (a == "--ids-file" || a == "--prompts-file") ids_file = next();
         else if (a == "--quiet")           { /* accepted for eval_accuracy.py compatibility */ }
         else if (a == "--stop-ids")        stop_str     = next();
-        else if (a == "--max-seq")         max_seq      = std::stoi(next());
+        else if (a == "--max-seq")         { max_seq = std::stoi(next()); max_seq_explicit = true; }
         else if (a == "--max-new")         max_new      = std::stoi(next());
         else if (a == "--vram-reserve-mb") vram_res     = std::stoi(next());
         else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
@@ -4204,6 +4460,16 @@ int main(int argc, char** argv) {
             else if (km == "int8") kv_mode = 1;
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
+        }
+    }
+
+    if (dynamic_ctx) {
+        if (!max_seq_explicit) max_seq = 1048576;
+        if (max_seq < 64 || max_seq > 1048576 || kv_vram_mb < -1 || kv_ram_mb < -1 ||
+            kv_ssd_mb < 0 || (kv_ssd_mb > 0 && kv_ssd_dir.empty())) {
+            fprintf(stderr, "ERROR: ElasticKV requires --max-seq 64..1048576, VRAM/RAM budgets >= -1, "
+                            "and a non-negative SSD budget with --kv-ssd-dir for SSD use.\n");
+            return 1;
         }
     }
 
@@ -4230,6 +4496,12 @@ int main(int argc, char** argv) {
     eng.pf_chunk_override = pf_chunk_cli;
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
+    eng.dynamic_ctx     = dynamic_ctx;
+    eng.kv_vram_mb      = kv_vram_mb;
+    eng.kv_ram_mb       = kv_ram_mb;
+    eng.kv_ssd_dir      = kv_ssd_dir;
+    eng.kv_ssd_mb       = kv_ssd_mb;
+    eng.kv_trim_idle    = kv_trim_idle;
     eng.sample_cfg = sample_cfg;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch);
     if (ple_row_check_flag) {
@@ -4266,10 +4538,10 @@ int main(int argc, char** argv) {
 #if defined(SIGUSR1)
         // Advertise cancellation + delta_prompt + sample_penalties IPC so tools/serve.py knows all are supported.
         std::signal(SIGUSR1, q4_on_cancel_signal);
-        printf("CAPS cancel_sigusr1 delta_prompt sample_penalties\n");
+        printf("CAPS cancel_sigusr1 delta_prompt sample_penalties%s\n", dynamic_ctx ? " elastic_kv" : "");
         fflush(stdout);
 #else
-        printf("CAPS delta_prompt sample_penalties\n");
+        printf("CAPS delta_prompt sample_penalties%s\n", dynamic_ctx ? " elastic_kv" : "");
         fflush(stdout);
 #endif
         printf("READY\n");
@@ -4282,6 +4554,11 @@ int main(int argc, char** argv) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             if (line == "QUIT") break;
+            if (line == "KVSTATS") {
+                eng.print_kv_stats_line();
+                fflush(stdout);
+                continue;
+            }
             // Parse header tokens without copying the potentially 850 KB CSV payload into istringstream.
             const char* p = line.data();
             const char* end = p + line.size();
@@ -4422,14 +4699,19 @@ int main(int argc, char** argv) {
                 continue;
             }
             last_prompt_ids = req_prompt;
-            int avail = eng.max_seq - (int)req_prompt.size() - 16;
+            int eff_cap = eng.effective_max_seq();
+            int avail = eff_cap - (int)req_prompt.size() - 16;
             if (avail < 1) {
-                printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);
+                printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eff_cap);
                 fflush(stdout);
                 continue;
             }
-            if (req_max_new < 1) req_max_new = 1;
-            if (req_max_new > avail) req_max_new = avail;
+            if (req_max_new == 0) {
+                req_max_new = avail;
+            } else {
+                if (req_max_new < 1) req_max_new = 1;
+                if (req_max_new > avail) req_max_new = avail;
+            }
             auto req_stops = (req_stops_str == "-") ? stop_ids : parse_i64_csv(req_stops_str);
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
             std::vector<int64_t> out;
@@ -4448,9 +4730,18 @@ int main(int argc, char** argv) {
                 fflush(stderr);
             }
             eng.log_ple_stats();
+            if (eng.dynamic_ctx && out.empty()) {
+                eng.reset_state();
+                printf("ERR kv_capacity_exhausted\n");
+                fflush(stdout);
+                continue;
+            }
             // PR #8/#6: on a cache hit only the unreused suffix is freshly prefilled.
             double pf_tps = (pf_s > 0.0) ? ((double)eng.pf_last_prefilled / pf_s) : 0.0;
             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
+            if (eng.dynamic_ctx) {
+                eng.print_kv_stats_line();
+            }
             printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
             fflush(stdout);
         }
@@ -4477,11 +4768,17 @@ int main(int argc, char** argv) {
 
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         const auto& pr = prompts[pi];
+        if (dynamic_ctx && pr.size() + 16 >= static_cast<size_t>(eng.effective_max_seq())) {
+            fprintf(stderr, "ERROR: prompt %zu exceeds ElasticKV capacity (%d tokens including headroom)\n",
+                    pi, eng.effective_max_seq());
+            return 1;
+        }
+        int eff_max_new = max_new <= 0 ? std::max(1, eng.effective_max_seq() - (int)pr.size() - 16) : max_new;
         printf("=== PROMPT_IDX %zu (%zu tokens) ===\n", pi, pr.size());
         std::vector<int64_t> ns_out, df_out;
         if (mode == "nospec" || mode == "both" || mode == "hybrid-both") {
             double pf_s = 0, dec_s = 0;
-            ns_out = eng.generate_nospec(pr, max_new, stop_ids, pf_s, dec_s);
+            ns_out = eng.generate_nospec(pr, eff_max_new, stop_ids, pf_s, dec_s);
             eng.log_ple_stats();
             double dec_tps = (ns_out.size() > 1) ? ((ns_out.size() - 1) / dec_s) : 0.0;
             printf("[NOSPEC]  %zu tokens | %.1f tok/s | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
@@ -4490,11 +4787,12 @@ int main(int argc, char** argv) {
             printf("\nALL_NOSPEC_IDS:");
             for (size_t k = 0; k < ns_out.size(); ++k) printf("%s%lld", k ? "," : "", (long long)ns_out[k]);
             printf("\n");
+            if (eng.dynamic_ctx) eng.print_kv_stats_line();
         }
         if ((mode == "dflash2" || mode == "hybrid" || mode == "both" || mode == "hybrid-both") && eng.has_dflash) {
             double pf_s = 0, dec_s = 0, avg_acc = 1.0;
             bool use_pl = (mode == "hybrid" || mode == "hybrid-both");
-            df_out = eng.generate_spec(pr, max_new, stop_ids, use_pl, pf_s, dec_s, avg_acc);
+            df_out = eng.generate_spec(pr, eff_max_new, stop_ids, use_pl, pf_s, dec_s, avg_acc);
             eng.log_ple_stats();
             double dec_tps = (df_out.size() > 1) ? ((df_out.size() - 1) / dec_s) : 0.0;
             printf("[%s] %zu tokens | %.1f tok/s | avg_accept=%.3f | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
@@ -4503,6 +4801,7 @@ int main(int argc, char** argv) {
             printf("\nALL_DFLASH2_IDS:");
             for (size_t k = 0; k < df_out.size(); ++k) printf("%s%lld", k ? "," : "", (long long)df_out[k]);
             printf("\n");
+            if (eng.dynamic_ctx) eng.print_kv_stats_line();
         }
         if ((mode == "both" || mode == "hybrid-both") && !ns_out.empty() && !df_out.empty()) {
             size_t n = std::min(ns_out.size(), df_out.size());
