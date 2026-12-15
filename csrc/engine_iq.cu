@@ -2645,7 +2645,6 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaEventRecord(ev_fork, stream));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
             }
-            k_sh_gate_dot_f32<<<B, 256, 0, sh_st>>>(lw.moe_sh_gate, d_mixed, d_sh_gate_f32);
             if (exact_path && lw.moe_sh_g.is_s8tc && lw.moe_sh_u.is_s8tc
                 && lw.moe_sh_g.gtype == lw.moe_sh_u.gtype && lw.moe_sh_g.N == lw.moe_sh_u.N && lw.moe_sh_g.K == lw.moe_sh_u.K) {
                 int dual_g = 2 * ((lw.moe_sh_g.N + 15) >> 4); // 64 blocks = 78% SM in 1 launch!
@@ -2663,7 +2662,9 @@ struct Qwen4IQEngine {
                 matmul_iq(lw.moe_sh_g, d_mixed, d_q8_2048, d_sh_g, B, false, false, exact_path, sh_st);
                 matmul_iq(lw.moe_sh_u, d_mixed, d_q8_2048, d_sh_u, B, false, false, exact_path, sh_st);
             }
-            k_swiglu_512_to_q8<<<dim3(B, 16), 32, 0, sh_st>>>(d_sh_g, d_sh_u, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr);
+            k_swiglu_512_shgate_q8<<<B, 256, 0, sh_st>>>(
+                lw.moe_sh_gate, d_mixed, d_sh_gate_f32, d_sh_g, d_sh_u, d_sh_act,
+                need_dense_q8 ? d_q8_512 : nullptr);
             matmul_iq(lw.moe_sh_d, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr, d_sh_out, B, false, false, exact_path, sh_st);
             if (par_shared) {
                 CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
@@ -3101,8 +3102,7 @@ struct Qwen4IQEngine {
     }
 
     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm) {
-        k_df_embed_block_iq<<<dim3(8, 8), 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
-        k_df_plain_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_x, df_layers[0].in_norm, d_df_xn, nullptr);
+        k_df_embed_block_rmsnorm_iq<<<8, 256, 0, stream>>>(d_df_anchor, d_embed, df_layers[0].in_norm, d_df_x, d_df_xn);
 
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             const auto& dl = df_layers[l];
@@ -3122,19 +3122,17 @@ struct Qwen4IQEngine {
             k_quantize_bf16_to_q8_1<<<dim3(8, 2048 / 128), 128, 0, stream>>>(d_df_attn, d_df_q8_2048, 2048);
             matmul_iq(dl.o, d_df_attn, d_df_q8_2048, d_df_o, 8, false, true);
 
-            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_c1, nullptr, 1);
-            k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, dl.post_norm, d_df_xn, nullptr);
+            k_df_grouped_conv_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_x, dl.post_norm, d_df_xn, nullptr);
 
             GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
             matmul_iq(mc_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
             k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.mconv_base, d_df_c1, d_df_q8_2048, 0);
             matmul_iq(dl.gu, d_df_c1, d_df_q8_2048, d_df_gu, 8, false, true);
-            k_df_swiglu_6144_q8<<<dim3(8, 192), 32, 0, stream>>>(d_df_gu, d_df_q8_6144);
+            k_df_swiglu_6144_q8<<<dim3(8, 24), 256, 0, stream>>>(d_df_gu, d_df_q8_6144);
             matmul_iq(dl.dn, nullptr, d_df_q8_6144, d_df_dn, 8, false, true);
 
-            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_c1, nullptr, 1);
             const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
-            k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
+            k_df_grouped_conv_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
         }
 
         // Wave 4/8: 8-Warp High-Occupancy Coalesced INT8-TC DFlash2 Top-16 LM-Head (~0.16 ms @ 98K vocab!)

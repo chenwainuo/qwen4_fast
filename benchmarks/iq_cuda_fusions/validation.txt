@@ -1,0 +1,61 @@
+CUDA IQ fusion validation against d0e0fcf
+Windows, RTX 5080 16 GiB, CUDA 12.8, sm_120a, -O3 --use_fast_math
+Qwen4 v2 UD Graft Q4IQ, DFlash2 Q4, --kv int8 --max-seq 32768
+--vram-reserve-mb 2304 --ple-io direct
+
+Greedy parity against a separate build of d0e0fcf with no prefix cache
+20 prompts x nospec/dflash2/hybrid x 0/4 prefix slots = 120 exact token sequences.
+Five board prompts (128 output tokens) plus 16-token completions at prompt lengths
+17/36/48/64/511/512/513/529/576/2051/2052/4097/8193, a repeat and a branch.
+
+Single pass, no prefix cache, decode tokens/s from the engine. Each row is a
+single observation with no correction for run order, load or clock changes.
+The hash is the first 16 hex digits of SHA256(json.dumps(output_token_ids)).
+
+prompt  input  mode       baseline    fused  output hash
+board0     60  nospec        159.4    154.9  f7d01283860f03a8
+board0     60  dflash2       320.2    323.4  f7d01283860f03a8
+board0     60  hybrid        317.2    329.7  f7d01283860f03a8
+board1     61  nospec        120.6    164.8  7d0080719c4494ea
+board1     61  dflash2       486.6    555.4  7d0080719c4494ea
+board1     61  hybrid        537.4    563.5  7d0080719c4494ea
+board2    442  nospec        158.1    160.0  9bb70b597c79c311
+board2    442  dflash2       657.9    681.9  9bb70b597c79c311
+board2    442  hybrid       1056.1   1010.0  9bb70b597c79c311
+board3     64  nospec        156.9    161.1  f89490e8407c0fe5
+board3     64  dflash2       542.2    521.5  f89490e8407c0fe5
+board3     64  hybrid        523.8    536.6  f89490e8407c0fe5
+board4   2048  nospec        149.8    156.1  dc74960d4425b1e7
+board4   2048  dflash2       331.4    339.7  dc74960d4425b1e7
+board4   2048  hybrid        337.1    350.4  dc74960d4425b1e7
+
+tools/eval_accuracy.py --suite gsm8k, greedy DFlash2, 512-token output limit
+Fused build only. Correct answers, no comparison against a reference model.
+v2          : acc=196/200 (98.00%) | avg_tps= 349.9 | avg_accept=5.542 | wall=124.2s
+Incorrect sample indices (zero-based): 12, 87, 119, 163
+
+Direct byte comparison with the original kernels (standalone CUDA harness)
+Inputs from mt19937(42), uniform [-3, 3] scaled by the factors below.
+Shared expert batch sizes 1/8/16/17/36/48/64/511/512/513/529/576/2048.
+DFlash2 batch size 8, post-convolution normalization with Q8_1 on and off.
+scale 0 PASS
+scale 0.0001 PASS
+scale 0.1 PASS
+scale 1 PASS
+scale 7 PASS
+Compared 40481260 bytes with upstream, 0 mismatches
+
+cuobjdump --dump-resource-usage (sm_86 and sm_89 are compile-only)
+arch     kernel                              REG  STACK  LOCAL
+sm_86    k_swiglu_512_shgate_q8               24      0      0
+sm_86    k_df_embed_block_rmsnorm_iq          30      0      0
+sm_86    k_df_grouped_conv_add_rmsnorm_q8     40      0      0
+sm_86    k_df_swiglu_6144_q8                  16      0      0
+sm_89    k_swiglu_512_shgate_q8               24      0      0
+sm_89    k_df_embed_block_rmsnorm_iq          30      0      0
+sm_89    k_df_grouped_conv_add_rmsnorm_q8     40      0      0
+sm_89    k_df_swiglu_6144_q8                  16      0      0
+sm_120a  k_swiglu_512_shgate_q8               32      0      0
+sm_120a  k_df_embed_block_rmsnorm_iq          31      0      0
+sm_120a  k_df_grouped_conv_add_rmsnorm_q8     40      0      0
+sm_120a  k_df_swiglu_6144_q8                  18      0      0
