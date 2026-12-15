@@ -506,6 +506,38 @@ static void test_tier1_to_tier2_ssd_spill_and_fault(cudaStream_t stream, unsigne
     std::printf("  PASS\n");
 }
 
+// A fault for an early layer must never unmap the current prefill chunk
+// in a later layer, even if all the older pages have just been touched.
+static void test_ssd_prefill_write_range(cudaStream_t stream) {
+    ElasticKvConfig cfg{};
+    cfg.kv_mode = 1;
+    cfg.num_layers = NUM_QSA_LAYERS;
+    cfg.max_virtual_seq = 8192;
+    cfg.vram_budget_bytes = 11ULL << 20;
+    cfg.ram_budget_bytes = 32ULL << 20;
+    cfg.ssd_dir = std::filesystem::temp_directory_path().string();
+    cfg.ssd_budget_bytes = 128ULL << 20;
+    ElasticKvManager mgr;
+    REQUIRE(mgr.init(cfg), "init prefill spill");
+    constexpr int chunk = 2048;
+    constexpr int pages = chunk / KV_PAGE_TOKENS;
+    for (int pos = 0; pos < 8192; pos += chunk) {
+        REQUIRE(mgr.ensure_capacity(pos + chunk, pos, stream), "map prefill chunk");
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            uint8_t* ptrs[pages];
+            CHECK_CUDA(cudaMemcpyAsync(ptrs, mgr.kv_page_ptrs(l) + pos / KV_PAGE_TOKENS,
+                                       sizeof(ptrs), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            for (auto p : ptrs) REQUIRE(p, "SSD fault unmapped an active prefill write");
+            k_write_kv_pages<<<pages, 256, 0, stream>>>(mgr.kv_page_ptrs(l), l, pos / KV_PAGE_TOKENS,
+                (pos + chunk) / KV_PAGE_TOKENS, get_kv_page_layout(1).page_bytes, 123);
+            REQUIRE(mgr.fault_in_ssd_pages(l, nullptr, chunk, pos + chunk, stream), "fault prefill history");
+        }
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    REQUIRE(mgr.get_stats().ssd_reads > 0, "exercise prefill SSD faults");
+}
+
 static void test_tiny_ram_overflow_fault(cudaStream_t stream, unsigned long long* d_errors) {
     std::printf("[Test 5] Tiny-RAM overflow UVA slab during fault_in_ssd_pages (needed_set > ram_budget)...\n");
 
@@ -795,6 +827,7 @@ int main(int argc, char** argv) {
         test_lazy_growth_all_modes(stream, d_errors);
         test_tier0_to_tier1_spill(stream, d_errors);
         test_tier1_to_tier2_ssd_spill_and_fault(stream, d_errors);
+        test_ssd_prefill_write_range(stream);
         test_tiny_ram_overflow_fault(stream, d_errors);
         test_graceful_exhaustion(stream);
         test_reset_and_reuse_no_leak(stream, d_errors);

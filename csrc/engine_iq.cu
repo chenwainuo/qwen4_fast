@@ -392,6 +392,83 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
 // ============================================================================
 // Main Multi-Arch Qwen4 IQ Engine
 // ============================================================================
+// All buffers have stable addresses for the lifetime of the captured graphs.
+// The pool and its metadata are charged to the original ElasticKV budget.
+struct ResidentCache {
+    int tokens = 0;
+    size_t bytes = 0;
+    ResidentLayer layers[NUM_QSA_LAYERS]{};
+    ResidentLayer* device = nullptr;
+    uint8_t* storage = nullptr;
+
+    ~ResidentCache() {
+        if (storage) cudaFree(storage);
+    }
+
+    void init(ElasticKvConfig& cfg) {
+        if (!tokens) return;
+        constexpr int count = NUM_QSA_LAYERS;
+        const int groups = (cfg.max_virtual_seq + 3) / 4;
+        const int pages = (cfg.max_virtual_seq + 63) / 64;
+        const int slots = tokens / 4;
+        const int cap = std::min(slots, 128 * 512);
+        const size_t pool_bytes = ((slots + 15) / 16) * get_kv_page_layout(1).page_bytes;
+        const size_t table_bytes = (size_t(groups) + 3 * slots + 2 * cap + 16) * sizeof(int);
+        const size_t stride = align256(pool_bytes + table_bytes);
+        const size_t header = align256(sizeof(layers) + size_t(count) * pages);
+        bytes = header + count * stride;
+        if (bytes + (8ULL << 20) > cfg.vram_budget_bytes) {
+            fprintf(stderr, "ERROR: --kv-resident %d requires %.1f MiB plus at least 8 MiB for ElasticKV. "
+                    "Reduce --kv-resident or increase --kv-vram-mb.\n", tokens, bytes / 1048576.0);
+            std::exit(1);
+        }
+        cfg.vram_budget_bytes -= bytes;
+        CUDA_CHECK(cudaMalloc(&storage, bytes));
+        device = reinterpret_cast<ResidentLayer*>(storage);
+        cfg.host_page_mask = storage + sizeof(layers);
+        CUDA_CHECK(cudaMemset(cfg.host_page_mask, 0, size_t(count) * pages));
+        for (int i = 0; i < count; ++i) {
+            auto& l = layers[i];
+            l.pool = storage + header + i * stride;
+            l.host_page = cfg.host_page_mask + i * pages;
+            l.n_slots = slots;
+            l.max_groups = groups;
+            l.miss_cap = cap;
+            l.ctl = reinterpret_cast<int*>(l.pool + pool_bytes);
+            l.page_table = l.ctl + 16;
+            l.slot_block = l.page_table + groups;
+            l.slot_stamp = l.slot_block + slots;
+            l.slot_ref = l.slot_stamp + slots;
+            l.miss_list = l.slot_ref + slots;
+            l.task_slot = l.miss_list + cap;
+            CUDA_CHECK(cudaMemset(l.ctl, 0, table_bytes));
+            CUDA_CHECK(cudaMemset(l.page_table, 0xff, (groups + 2 * slots) * sizeof(int)));
+        }
+        CUDA_CHECK(cudaMemcpy(device, layers, sizeof(layers), cudaMemcpyHostToDevice));
+        printf("ElasticKV resident: %d tokens/layer, %.2f MiB incl. metadata\n", tokens, bytes / 1048576.0);
+    }
+
+    void truncate(int pos, cudaStream_t stream) const {
+        if (device) {
+            k_resident_truncate<<<dim3((layers[0].n_slots + 255) / 256, NUM_QSA_LAYERS), 256, 0, stream>>>(
+                device, pos / 4);
+        }
+    }
+
+    void log_stats(cudaStream_t stream) const {
+        if (!device || !std::getenv("QWEN4_KV_RESIDENT_STATS")) return;
+        unsigned long long counters[NUM_QSA_LAYERS][2];
+        for (int i = 0; i < NUM_QSA_LAYERS; ++i) {
+            CUDA_CHECK(cudaMemcpyAsync(counters[i], layers[i].ctl + 6, sizeof(counters[i]),
+                                       cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        unsigned long long copies = 0, overflow = 0;
+        for (auto& row : counters) { copies += row[0]; overflow += row[1]; }
+        fprintf(stderr, "[kv-resident] copied_groups=%llu overflow_steps=%llu\n", copies, overflow);
+    }
+};
+
 struct Qwen4IQEngine {
     cudaStream_t stream      = nullptr;
     cudaStream_t stream_aux  = nullptr;
@@ -437,6 +514,7 @@ struct Qwen4IQEngine {
     std::string kv_ssd_dir = "";
     int  kv_ssd_mb    = 0;
     bool kv_trim_idle = false;
+    ResidentCache resident;
     ElasticKvManager kv_mgr;
     int* h_topk_stage = nullptr; // pinned host buffer for Tier 2 SSD demand paging
 
@@ -479,6 +557,8 @@ struct Qwen4IQEngine {
             return;
         }
         ElasticKvStats st = kv_mgr.get_stats();
+        st.vram_alloc_bytes += resident.bytes;
+        resident.log_stats(stream);
         printf("KV %d %d %d %d %llu %llu %llu %llu %.1f %.1f %.1f %d\n",
                st.active_tokens,
                st.vram_pages_total,
@@ -1764,6 +1844,7 @@ struct Qwen4IQEngine {
                 cfg.ssd_budget_bytes = 0;
             }
             cfg.trim_idle = kv_trim_idle;
+            resident.init(cfg);
             if (!kv_mgr.init(cfg)) {
                 fprintf(stderr, "ERROR: ElasticKvManager::init() failed!\n");
                 std::exit(1);
@@ -2374,6 +2455,7 @@ struct Qwen4IQEngine {
             if (d_suf_hint)  CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
         }
         if (dynamic_ctx) {
+            resident.truncate(0, stream);
             kv_mgr.reset_sequence(stream);
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2778,6 +2860,16 @@ struct Qwen4IQEngine {
                         k_qsa_gqa8_f16tc_paged_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                             d_q_rot, kv_ptrs, topk_arg,
                             d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                    } else if (resident.device && use_sparse && pos_ptr && (is_verify || B == 1)) {
+                        // Run after any SSD faults. The mask follows page migrations during graph replay.
+                        const auto& layer = resident.layers[qi];
+                        k_resident_resolve<<<B, 256, 0, stream>>>(resident.device + qi, topk_arg, pos_ptr);
+                        k_resident_fill<<<std::min(256, (layer.miss_cap + 7) / 8), 256, 0, stream>>>(
+                            resident.device + qi, kv_ptrs);
+                        k_qsa_gqa8_f16tc_paged_iq<1, true><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, kv_ptrs, topk_arg,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts,
+                            layer.page_table, layer.pool);
                     } else if (kv_mode == 1) {
                         k_qsa_gqa8_f16tc_paged_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                             d_q_rot, kv_ptrs, topk_arg,
@@ -3520,6 +3612,7 @@ struct Qwen4IQEngine {
                 slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                 d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
             if (dynamic_ctx) {
+                resident.truncate(start_pos, stream);
                 kv_mgr.truncate_to(start_pos, stream);
             }
             cur_pos = start_pos;
@@ -4342,6 +4435,7 @@ int main(int argc, char** argv) {
 #endif
     bool max_seq_explicit = false;
     bool dynamic_ctx = false;
+    int  kv_resident = 0;
     int  kv_vram_mb  = -1;
     int  kv_ram_mb   = -1;
     std::string kv_ssd_dir = "";
@@ -4439,6 +4533,15 @@ int main(int argc, char** argv) {
         else if (a == "--repetition-penalty") { sample_cfg.repetition_penalty = std::stof(next()); if (sample_cfg.repetition_penalty != 1.0f) allow_sampling = true; }
         else if (a == "--min-p")              sample_cfg.min_p = std::stof(next());
         else if (a == "--dynamic-ctx")     dynamic_ctx  = true;
+        else if (a == "--kv-resident") {
+            const std::string value = next();
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, kv_resident);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || kv_resident < 0 || (kv_resident % 4)) {
+                fprintf(stderr, "ERROR: --kv-resident expects a nonnegative multiple of four tokens\n");
+                return 1;
+            }
+        }
         else if (a == "--kv-vram-mb")      kv_vram_mb   = std::stoi(next());
         else if (a == "--kv-ram-mb")       kv_ram_mb    = std::stoi(next());
         else if (a == "--kv-ssd-dir")      kv_ssd_dir   = next();
@@ -4473,6 +4576,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (kv_resident && (!dynamic_ctx || (kv_mode != 1 && kv_mode != -1) ||
+                        kv_resident > max_seq || max_seq > 1048576)) {
+        fprintf(stderr, "ERROR: --kv-resident requires --dynamic-ctx, INT8 KV and resident <= max-seq <= 1048576\n");
+        return 1;
+    }
     const bool direct = ple_io == "direct";
     const size_t ple_cache_rows = ple_cache_rows_cli.value_or(direct ? PLE_DIRECT_CACHE_DEFAULT : 0);
     const bool ple_prefetch = ple_prefetch_cli.value_or(direct);
@@ -4497,6 +4605,7 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.dynamic_ctx     = dynamic_ctx;
+    eng.resident.tokens = kv_resident;
     eng.kv_vram_mb      = kv_vram_mb;
     eng.kv_ram_mb       = kv_ram_mb;
     eng.kv_ssd_dir      = kv_ssd_dir;

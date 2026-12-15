@@ -94,6 +94,8 @@ struct ElasticKvConfig {
     size_t      ssd_budget_bytes   = 0;
     size_t      ssd_min_free_bytes = 2ULL << 30;
     int         pin_tail_pages     = 8;
+    // Optional device mask for sparse decode. Storage belongs to the caller.
+    uint8_t*    host_page_mask = nullptr;
     bool        trim_idle          = false;
 };
 
@@ -257,6 +259,7 @@ public:
 
         d_kv_page_ptrs_.resize(cfg_.num_layers);
         d_idx_page_ptrs_.resize(cfg_.num_layers);
+        if (cfg_.host_page_mask) h_host_page_.resize(kv_ptrs_total);
         h_kv_ptrs_.assign(cfg_.num_layers, std::vector<uint8_t*>(max_kv_pages_, nullptr));
         h_idx_ptrs_.assign(cfg_.num_layers, std::vector<uint8_t*>(max_idx_pages_, nullptr));
         kv_dirty_min_.assign(cfg_.num_layers, INT_MAX);
@@ -372,6 +375,7 @@ public:
         d_kv_page_ptrs_.clear();
         d_idx_page_ptrs_.clear();
         h_kv_ptrs_.clear();
+        h_host_page_.clear();
         h_idx_ptrs_.clear();
         kv_dirty_min_.clear();
         kv_dirty_max_.clear();
@@ -501,6 +505,10 @@ public:
         // 2. Compute VRAM pinning range: Page 0 (attention sink) + tail pages
         const int write_start_pid = current_pos >> KV_PAGE_SHIFT;
         const int last_needed_pid = need_kv_pages - 1;
+        // Faulting a layer advances the protection generation. Keep this
+        // whole batch mapped until all layers have written their K/V rows.
+        write_first_ = write_start_pid;
+        write_last_ = last_needed_pid;
 
         const int max_pin_per_layer = (vram_cap_pages_ > 0) ? (vram_cap_pages_ / cfg_.num_layers) : 0;
         const bool pin_page0        = (max_pin_per_layer >= 2);
@@ -1076,6 +1084,10 @@ private:
 
     void set_kv_ptr(int layer, int pid, uint8_t* ptr) {
         h_kv_ptrs_[layer][pid] = ptr;
+        if (cfg_.host_page_mask) {
+            int key = page_key(layer, pid);
+            h_host_page_[key] = ptr && kv_meta_[key].tier == KvTier::RAM_UVA;
+        }
         if (pid < kv_dirty_min_[layer]) kv_dirty_min_[layer] = pid;
         if (pid > kv_dirty_max_[layer]) kv_dirty_max_[layer] = pid;
     }
@@ -1094,6 +1106,11 @@ private:
             if (lo > hi) continue;
             for (int pos = lo; pos <= hi; pos += kMaxChunk) {
                 int cnt = std::min(kMaxChunk, hi - pos + 1);
+                if (cfg_.host_page_mask) {
+                    int key = page_key(l, pos);
+                    cudaMemcpyAsync(cfg_.host_page_mask + key, h_host_page_.data() + key,
+                                    cnt, cudaMemcpyHostToDevice, stream);
+                }
                 cudaMemcpyAsync(
                     d_kv_page_ptrs_[l] + pos,
                     h_kv_ptrs_[l].data() + pos,
@@ -1455,18 +1472,22 @@ private:
         if (!ssd_enabled_ || ram_lru_.count == 0) return -1;
 
         int victim = -1;
+        auto writing = [&](int key) {
+            int pid = kv_meta_[key].pid;
+            return pid >= write_first_ && pid <= write_last_;
+        };
         // Pass 1: oldest unprotected page in RAM
         for (int k = ram_lru_.tail; k >= 0; k = kv_meta_[k].lru_prev) {
             if (k == exclude_key) continue;
-            if (kv_protect_gen_[k] != pgen) {
+            if (kv_protect_gen_[k] != pgen && !writing(k)) {
                 victim = k;
                 break;
             }
         }
-        // Pass 2 (only during large ensure_capacity): oldest non-excluded page
+        // Pass 2 may relax sink/tail preferences, never the active write range.
         if (victim < 0 && allow_fallback) {
             for (int k = ram_lru_.tail; k >= 0; k = kv_meta_[k].lru_prev) {
-                if (k == exclude_key) continue;
+                if (k == exclude_key || writing(k)) continue;
                 victim = k;
                 break;
             }
@@ -2047,6 +2068,7 @@ private:
     std::vector<uint8_t**>  d_idx_page_ptrs_;
 
     // Host mirrors + dirty ranges
+    std::vector<uint8_t> h_host_page_;
     std::vector<std::vector<uint8_t*>> h_kv_ptrs_;
     std::vector<std::vector<uint8_t*>> h_idx_ptrs_;
     std::vector<int>                   kv_dirty_min_;
@@ -2058,6 +2080,8 @@ private:
     std::vector<KvPageMeta>  kv_meta_;
     std::vector<uint32_t>    kv_protect_gen_;
     uint32_t                 protect_gen_ = 1;
+    int                      write_first_ = 0;
+    int                      write_last_ = -1;
     std::vector<IdxPageMeta> idx_meta_;
     std::vector<int>         layer_ssd_count_;
 

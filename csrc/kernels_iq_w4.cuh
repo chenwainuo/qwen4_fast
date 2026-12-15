@@ -10,6 +10,7 @@
 //  5. GQA-8 FP16-TC Attention (BF16/INT8/INT4 KV -> 3.2x faster prefill QSA!) + 32-query QSA Indexer
 //  6. Zero-stack arbitrary-length GDN conv1d commit (acc_len = 1..64 for dynamic T=16/32/64 Hybrid!)
 
+#include "kernels_elastic_resident.cuh"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -2229,7 +2230,7 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
 }
 
 // Paged GQA-8 FP16-TC Attention (BF16 / INT8 / INT4 KV, 0-diff with flat!)
-template<int KV_MODE>
+template<int KV_MODE, bool RESIDENT = false>
 __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
     const __nv_bfloat16* __restrict__ Q,
     uint8_t* const* __restrict__ kv_page_ptrs,
@@ -2238,7 +2239,8 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits,
-    const TreeSpecIQ* __restrict__ tree_spec = nullptr
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr,
+    const int* __restrict__ slots = nullptr, const uint8_t* __restrict__ pool = nullptr
 ) {
     int b  = blockIdx.x;
     int kh = blockIdx.y;
@@ -2302,8 +2304,17 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
             }
             int vp = (pos >= 0 && pos < valid_len) ? pos : -1;
             if (do_tree && vp >= base_pos) vp = base_pos + (int)tree_spec->anc[b][vp - base_pos];
+            const uint8_t* pg = (vp >= 0) ? kv_page_ptrs[vp >> KV_PAGE_SHIFT] : nullptr;
+            if constexpr (RESIDENT) {
+                static_assert(KV_MODE == 1, "resident cache requires INT8");
+                int slot = (vp >= 0 && (vp >> 2) < (base_pos >> 2)) ? slots[vp >> 2] : -1;
+                if (slot >= 0) {
+                    pg = pool + (slot >> 4) * lay.page_bytes;
+                    vp = (slot & 15) * 4 + (vp & 3);
+                }
+            }
             s_pos[tid] = vp;
-            s_pg[tid]  = (vp >= 0) ? kv_page_ptrs[vp >> KV_PAGE_SHIFT] : nullptr;
+            s_pg[tid] = pg;
         }
         __syncthreads();
 

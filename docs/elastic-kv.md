@@ -17,12 +17,21 @@ For disk spill, add `--kv-ssd-dir /path/to/fast-local-ssd --kv-ssd-mb 8192`. Cho
 |---|---|
 | `--dynamic-ctx` | Enables paged KV and index storage. Without `--max-seq` the virtual limit is 1,048,576 tokens. An explicit dynamic limit must be between 64 and 1,048,576. |
 | `--kv-vram-mb` | Reserves a cache budget before expert placement. Auto uses 256 MiB below 14 GiB of GPU memory, 512 MiB from 14 GiB, and 2,048 MiB from 20 GiB. |
+| `--kv-resident` | Sets the INT8 sparse decode cache size in tokens per layer. Zero disables it (default). |
 | `--kv-ram-mb` | Sets the pinned host cache budget. Auto uses half of available RAM up to 16 GiB. Zero disables this tier. |
 | `--kv-ssd-dir`, `--kv-ssd-mb` | Enables a temporary swap file. The default limit with a directory is 32,768 MiB. Without a directory disk spill stays off. |
 | `--kv-trim-idle` | Releases idle cache storage between requests. |
 | `--auto-grow-output` | Server option for chat completions in dynamic mode. An omitted token limit allows generation until a stop condition or the remaining context limit. Explicit positive limits still apply. Explicit zero returns HTTP 400. |
 
 The reported capacity is bounded by the virtual limit and the number of pages the configured tiers can hold across all attention layers. The engine leaves 16 tokens of headroom for verification. Actual allocations can fail sooner if memory or disk availability changes. Model weights, PLE, index data and staging buffers also require memory. Keep enough VRAM and pinned RAM for active pages. An SSD cannot substitute for the entire working set.
+
+## Optional resident cache for sparse decode
+
+With CUDA IQ and INT8 KV, try `--dynamic-ctx --kv int8 --kv-vram-mb 128 --kv-ram-mb 4096 --kv-resident 8192` when long contexts spill into pinned RAM. Size the cache in tokens per attention layer, in multiples of four. The pool and metadata count against the existing VRAM budget and reduce the space available for regular pages. Leave at least 8 MiB for those pages. A smaller page budget can increase spill and slow prefill. Leave the cache off for a baseline.
+
+ElasticKV keeps the original 64-token pages across VRAM, pinned RAM and optional SSD. At sparse decode time, the GPU copies complete, committed four-token groups selected from pinned RAM into reusable slots. The attention kernel reads the original page on a miss. Speculative writes stay in the original pages, and restoring a prefix discards slots that overlap the rewritten suffix. Set `QWEN4_KV_RESIDENT_STATS=1` to log cumulative group copies and overflow steps to stderr. This diagnostic synchronizes the stream.
+
+@OrpheusFei developed the host-backed KV streaming design and CLOCK replacement in [#11](https://github.com/chenwainuo/qwen4_fast/pull/11) ([e80d1dc](https://github.com/OrpheusFei/qwen4_fast/commit/e80d1dc99d4b0b57473dc9efefde409152d091f0)). @skygunner adapted that work for INT8 sparse decode with parallel CLOCK slot assignment in [#46](https://github.com/chenwainuo/qwen4_fast/pull/46) ([3a41429](https://github.com/skygunner/qwen4_fast/commit/3a41429fb231c283a5b128020c59ae1f5a6a3129)). The implementation in [kernels_elastic_resident.cuh](../csrc/kernels_elastic_resident.cuh) adapts their algorithms to ElasticKV page ownership and prefix restores.
 
 ## Observe cache use
 
@@ -51,6 +60,10 @@ The live tests compare generated IDs in static mode and all three tiers, then gr
 ```bash
 nvcc -O3 -std=c++17 -arch=sm_86 -Icsrc tests/test_elastic_kv.cu -o test_elastic_kv
 ./test_elastic_kv --1m
+nvcc -O3 -std=c++17 -arch=sm_86 -Icsrc tests/test_elastic_resident.cu -o test_elastic_resident
+./test_elastic_resident
 ```
 
 The optional `--1m` test allocates and checks synthetic cache data up to 1,048,576 token positions. This test measures storage integrity. It does not establish model quality or inference speed at that length.
+
+For a paired run with and without resident slots, see the [RTX 5080 measurements and reproduction commands](../benchmarks/elastic_kv_resident/README.md).

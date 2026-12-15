@@ -368,9 +368,12 @@ def build_default_engine_cmd(
     kv_ssd_dir: str = "",
     kv_ssd_mb: int = 0,
     kv_trim_idle: bool = False,
+    kv_resident: int = 0,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
+    if kv_resident and not dynamic_ctx:
+        raise ValueError("--kv-resident requires --dynamic-ctx")
     if iq_model_path is None and (sys.platform == "darwin" or track == "metal"):
         if dynamic_ctx:
             raise ValueError("--dynamic-ctx requires the CUDA IQ backend")
@@ -456,7 +459,12 @@ def build_default_engine_cmd(
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
     is_ud_iq4 = (track == "ud_iq4_xs")
     default_static_seq = 32768 if (0 < vram_mb < 11000) else 65536
-    if kv_mode:
+    if kv_resident:
+        if (kv_mode not in (None, "int8") or kv_resident < 0
+                or kv_resident % 4 or kv_resident > (max_seq or 1048576)):
+            raise ValueError("--kv-resident requires dynamic INT8 KV and a multiple of four within the context")
+        kv = "int8"
+    elif kv_mode:
         kv = kv_mode
     elif is_ud_iq4:
         # 4-bit UD-IQ4_XS fits 100% of 10,240 experts in 24 GB VRAM (20.77 / 23.56 GiB) with INT8 KV!
@@ -489,6 +497,8 @@ def build_default_engine_cmd(
     cmd.extend(["--kv", kv])
     if dynamic_ctx:
         cmd.append("--dynamic-ctx")
+        if kv_resident:
+            cmd.extend(["--kv-resident", str(kv_resident)])
         if kv_vram_mb != -1:
             cmd.extend(["--kv-vram-mb", str(kv_vram_mb)])
         if kv_ram_mb != -1:
@@ -3857,6 +3867,7 @@ def main() -> None:
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
     ap.add_argument("--dynamic-ctx", action="store_true", help="Enable 3-tier ElasticKV dynamic context (VRAM + Pinned RAM + NVMe SSD)")
+    ap.add_argument("--kv-resident", type=int, default=0, help="Resident INT8 sparse KV tokens per layer (multiple of four, 0 disables)")
     ap.add_argument("--kv-vram-mb", type=int, default=-1, help="Tier 0 VRAM KV budget in MiB (-1 = auto)")
     ap.add_argument("--kv-ram-mb", type=int, default=-1, help="Tier 1 Pinned UVA RAM KV budget in MiB (-1 = auto, 0 = off)")
     ap.add_argument("--kv-ssd-dir", default="", help="Tier 2 NVMe SSD KV swap directory (empty = off)")
@@ -3948,6 +3959,8 @@ def main() -> None:
             cmd = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in raw_parts]
         else:
             cmd = shlex.split(args.engine_cmd)
+        if args.kv_resident:
+            ap.error("With --engine-cmd, specify --kv-resident inside the native command")
         backend_desc = f"custom ({cmd[0]})"
     else:
         prec_flag = "--fp4" if args.fp4 else "--fp6"
@@ -3961,6 +3974,7 @@ def main() -> None:
             expert_profile=args.expert_profile,
             iq_model=args.iq_model,
             dynamic_ctx=args.dynamic_ctx,
+            kv_resident=args.kv_resident,
             kv_vram_mb=args.kv_vram_mb,
             kv_ram_mb=args.kv_ram_mb,
             kv_ssd_dir=args.kv_ssd_dir,

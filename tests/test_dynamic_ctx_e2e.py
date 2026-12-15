@@ -217,6 +217,15 @@ class ElasticKVServerTests(unittest.TestCase):
             cmd, _ = srv.build_default_engine_cmd(**args)
             self.assertIn("--max-seq", cmd)
             self.assertNotIn("--dynamic-ctx", cmd)
+            self.assertNotIn("--kv-resident", cmd)
+            for mode, dynamic, slots in [("int8", False, 4), ("int8", True, 3), ("int8", True, -4),
+                                         ("int8", True, 1048580), ("bf16", True, 4), ("int4", True, 4)]:
+                with self.assertRaisesRegex(ValueError, "--kv-resident"):
+                    srv.build_default_engine_cmd(**dict(args, kv_mode=mode), dynamic_ctx=dynamic, kv_resident=slots)
+            with mock.patch.object(srv, "detect_nvidia_gpu", return_value=("GPU", 32768, 12)):
+                cached, _ = srv.build_default_engine_cmd(**dict(args, kv_mode=None), dynamic_ctx=True, kv_resident=8192)
+                self.assertEqual(cached[cached.index("--kv") + 1], "int8")
+                self.assertEqual(cached[cached.index("--kv-resident") + 1], "8192")
             cmd, _ = srv.build_default_engine_cmd(**args, dynamic_ctx=True, kv_vram_mb=256,
                 kv_ram_mb=0, kv_ssd_dir=d, kv_ssd_mb=2048, kv_trim_idle=True)
             self.assertNotIn("--max-seq", cmd)
@@ -611,6 +620,16 @@ class ElasticKVLiveTests(unittest.TestCase):
         assert t2_kv["ssd_pages"] > 0, f"Expected Tier 2 SSD pages > 0, got {t2_kv}"
         assert t2_kv["ssd_writes"] > 0, f"Expected SSD writes > 0, got {t2_kv}"
 
+        # A small resident pool forces replacement while Tier 2 is active.
+        cached_ids, _, cached_kv = _run_single_stdin_gen(
+            _build_live_cmd(assets, ["--dynamic-ctx", "--kv-vram-mb", "24", "--kv-ram-mb", "32",
+                                    "--kv-ssd-dir", str(ssd_dir), "--kv-ssd-mb", "512",
+                                    "--kv", "int8", "--kv-resident", "256"]),
+            prompt_ids, max_new, stop_ids, mode="hybrid",
+        )
+        self.assertEqual(cached_ids, static_ids)
+        self.assertGreater(cached_kv["ssd_pages"], 0)
+        self.assertLessEqual(cached_kv["vram_mb"], 24)
 
     def test_live_dynamic_growth_4k_to_32k_to_64k_plus(self) -> None:
         assets, skip_reason = _resolve_live_assets()
