@@ -316,6 +316,7 @@ For Linux CUDA IQ deployments, see [PLE RAM and direct I/O options](docs/ple/REA
 
 ## Docs
 
+- **[ElasticKV for CUDA IQ](docs/elastic-kv.md)** — Grow a paged KV cache across VRAM, pinned RAM and optional SSD storage.
 - **[Benchmarks & Raw Receipts (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** — Full 17-device matrix vs `llama.cpp`, Dual-Track KLD tables, GPQA/LCB/BFCL breakdown, `2K → 1M` Needle scaling, and Apple Silicon Wave 0→13 log.
 - **[Third-Party UIs (`docs/THIRD_PARTY_UIS.md`)](docs/THIRD_PARTY_UIS.md)** — Connect Strata Desktop, Unsloth Studio, Cherry Studio, Open WebUI, Chatbox, or any OpenAI / Anthropic client to `http://127.0.0.1:8080/v1`.
 - **[Troubleshooting (`docs/TROUBLESHOOTING.md`)](docs/TROUBLESHOOTING.md)** — `qwen4 doctor`, `hf_xet` downloads, CUDA runtime libs, 12 GB VRAM / WSL2 RAM tips, 16 GB Mac memory headroom, and client integration fixes.

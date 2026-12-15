@@ -1,0 +1,13 @@
+arch,kernel,registers,stack_bytes,shared_bytes,local_bytes
+sm_120a,k_resident_fill,40,0,0,0
+sm_120a,k_resident_resolve,32,0,1052,0
+sm_120a,k_resident_truncate,16,0,0,0
+sm_120a,k_qsa_gqa8_f16tc_paged_iq,80,0,25376,0
+sm_86,k_resident_fill,40,0,0,0
+sm_86,k_resident_resolve,30,0,28,0
+sm_86,k_resident_truncate,18,0,0,0
+sm_86,k_qsa_gqa8_f16tc_paged_iq,82,0,24352,0
+sm_89,k_resident_fill,40,0,0,0
+sm_89,k_resident_resolve,30,0,28,0
+sm_89,k_resident_truncate,18,0,0,0
+sm_89,k_qsa_gqa8_f16tc_paged_iq,76,0,24352,0

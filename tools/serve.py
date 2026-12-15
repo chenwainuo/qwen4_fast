@@ -8,6 +8,7 @@ Zero extra dependencies beyond `transformers` / `tokenizers` / `jinja2` already 
 
 Supports:
   - GET  /health
+  - GET  /v1/kv-stats
   - GET  /v1/telemetry (and /metrics.json)
   - GET  /v1/models
   - GET  /api/v1/models (LM Studio metadata plus models[].qwen4_fast.reasoning)
@@ -19,6 +20,7 @@ Supports:
   - Qwen4 <think>...</think> -> OpenAI `reasoning_content` / Anthropic `thinking`
   - Qwen4 <tool_call><function=...><parameter=...> -> OpenAI `tool_calls` (multi-turn safe)
   - Optional thinking budget (`--thinking-budget`, request `thinking_budget`): thinking that overruns is closed and answered
+  - Optional 3-tier ElasticKV (`--dynamic-ctx`) telemetry and `--auto-grow-output` (`max_new=0`)
 """
 from __future__ import annotations
 
@@ -360,10 +362,21 @@ def build_default_engine_cmd(
     kv_mode: Optional[str],
     expert_profile: Optional[str],
     iq_model: Optional[Any] = None,
+    dynamic_ctx: bool = False,
+    kv_vram_mb: int = -1,
+    kv_ram_mb: int = -1,
+    kv_ssd_dir: str = "",
+    kv_ssd_mb: int = 0,
+    kv_trim_idle: bool = False,
+    kv_resident: int = 0,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
+    if kv_resident and not dynamic_ctx:
+        raise ValueError("--kv-resident requires --dynamic-ctx")
     if iq_model_path is None and (sys.platform == "darwin" or track == "metal"):
+        if dynamic_ctx:
+            raise ValueError("--dynamic-ctx requires the CUDA IQ backend")
         chip, mem_gb = detect_apple_silicon()
         metal_bin = repo_root / "qwen4_fast_metal"
         if not metal_bin.exists():
@@ -421,6 +434,8 @@ def build_default_engine_cmd(
             track = "ud_iq4_xs" if vram_mb >= 22000 else "iq3_xxs"
 
     if track == "nvfp4":
+        if dynamic_ctx:
+            raise ValueError("--dynamic-ctx requires the CUDA IQ backend")
         binary = nvfp4_bin
         if not binary.exists():
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
@@ -443,8 +458,13 @@ def build_default_engine_cmd(
     if not binary.exists():
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
     is_ud_iq4 = (track == "ud_iq4_xs")
-    seq = max_seq or (32768 if (0 < vram_mb < 11000) else 65536)
-    if kv_mode:
+    default_static_seq = 32768 if (0 < vram_mb < 11000) else 65536
+    if kv_resident:
+        if (kv_mode not in (None, "int8") or kv_resident < 0
+                or kv_resident % 4 or kv_resident > (max_seq or 1048576)):
+            raise ValueError("--kv-resident requires dynamic INT8 KV and a multiple of four within the context")
+        kv = "int8"
+    elif kv_mode:
         kv = kv_mode
     elif is_ud_iq4:
         # 4-bit UD-IQ4_XS fits 100% of 10,240 experts in 24 GB VRAM (20.77 / 23.56 GiB) with INT8 KV!
@@ -464,10 +484,33 @@ def build_default_engine_cmd(
         "--model", str(model_path),
         "--ple-gguf", str(models_dir / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
         "--dflash", str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq"),
-        "--max-seq", str(seq),
-        "--kv", kv,
-        "--serve-stdin",
     ]
+    if max_seq is not None:
+        cmd.extend(["--max-seq", str(max_seq)])
+        seq_label = str(max_seq)
+    elif not dynamic_ctx:
+        cmd.extend(["--max-seq", str(default_static_seq)])
+        seq_label = str(default_static_seq)
+    else:
+        seq_label = "dynamic"
+
+    cmd.extend(["--kv", kv])
+    if dynamic_ctx:
+        cmd.append("--dynamic-ctx")
+        if kv_resident:
+            cmd.extend(["--kv-resident", str(kv_resident)])
+        if kv_vram_mb != -1:
+            cmd.extend(["--kv-vram-mb", str(kv_vram_mb)])
+        if kv_ram_mb != -1:
+            cmd.extend(["--kv-ram-mb", str(kv_ram_mb)])
+        if kv_ssd_dir:
+            cmd.extend(["--kv-ssd-dir", kv_ssd_dir])
+        if kv_ssd_mb > 0:
+            cmd.extend(["--kv-ssd-mb", str(kv_ssd_mb)])
+        if kv_trim_idle:
+            cmd.append("--kv-trim-idle")
+
+    cmd.append("--serve-stdin")
     prof = expert_profile
     if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -478,9 +521,10 @@ def build_default_engine_cmd(
             prof = str(cand_b)
     if prof:
         cmd.extend(["--expert-profile", prof])
-    desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+    dyn_tag = ", dynamic_ctx=on" if dynamic_ctx else ""
+    desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq_label}{dyn_tag}, gpu={gpu_name or 'CUDA'})"
     if iq_model_path is not None:
-        desc = f"iq ({iq_model_path.name}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+        desc = f"iq ({iq_model_path.name}, kv={kv}, max_seq={seq_label}{dyn_tag}, gpu={gpu_name or 'CUDA'})"
     return cmd, desc
 
 
@@ -828,13 +872,64 @@ def _close_generator(gen: Any) -> None:
         close()
 
 
+def default_kv_stats(dynamic_ctx: bool = False) -> Dict[str, Any]:
+    return {
+        "dynamic_ctx": bool(dynamic_ctx),
+        "active_tokens": 0,
+        "vram_pages": 0,
+        "ram_pages": 0,
+        "ssd_pages": 0,
+        "vram_evictions": 0,
+        "ram_evictions": 0,
+        "ssd_reads": 0,
+        "ssd_writes": 0,
+        "vram_mb": 0.0,
+        "ram_mb": 0.0,
+        "ssd_mb": 0.0,
+        "max_tokens_capacity": 0,
+    }
+
+
+def parse_kv_stats_line(line: str, dynamic_ctx: bool = True) -> Optional[Dict[str, Any]]:
+    """Parse an engine `KV ...` telemetry line into the standardized JSON dict."""
+    parts = line.strip().split()
+    if len(parts) < 13 or parts[0] != "KV":
+        return None
+    try:
+        return {
+            "dynamic_ctx": bool(dynamic_ctx),
+            "active_tokens": int(parts[1]),
+            "vram_pages": int(parts[2]),
+            "ram_pages": int(parts[3]),
+            "ssd_pages": int(parts[4]),
+            "vram_evictions": int(parts[5]),
+            "ram_evictions": int(parts[6]),
+            "ssd_reads": int(parts[7]),
+            "ssd_writes": int(parts[8]),
+            "vram_mb": float(parts[9]),
+            "ram_mb": float(parts[10]),
+            "ssd_mb": float(parts[11]),
+            "max_tokens_capacity": int(parts[12]),
+        }
+    except ValueError:
+        return None
+
+
 class EngineWorker:
     """Thread-safe manager around the persistent `--serve-stdin` CUDA engine process."""
 
-    def __init__(self, cmd: List[str], default_mode: str = "hybrid", sampling_enabled: bool = False):
+    def __init__(
+        self,
+        cmd: List[str],
+        default_mode: str = "hybrid",
+        sampling_enabled: bool = False,
+        dynamic_ctx: Optional[bool] = None,
+    ):
         self.cmd = cmd
         self.default_mode = default_mode
         self.sampling_enabled = sampling_enabled
+        self.dynamic_ctx = bool(dynamic_ctx) if dynamic_ctx is not None else ("--dynamic-ctx" in cmd)
+        self.last_kv_stats: Dict[str, Any] = default_kv_stats(self.dynamic_ctx)
         self.proc: Optional[subprocess.Popen[str]] = None
         self.lock = threading.Lock()
         # Set from the engine's `CAPS ...` handshake (see start()). Older binaries
@@ -875,6 +970,7 @@ class EngineWorker:
         self.cancel_supported = False
         self.delta_prompt_supported = False
         self.sample_penalties_supported = False
+        has_elastic_kv = False
         self._last_prompt_arr = None
         while True:
             line = self.proc.stdout.readline()
@@ -883,6 +979,9 @@ class EngineWorker:
                 raise RuntimeError(f"Engine exited before READY (rc={rc})")
             s = line.strip()
             if s == "READY":
+                if self.dynamic_ctx and not has_elastic_kv:
+                    self.stop()
+                    raise RuntimeError("Engine did not advertise elastic_kv. Rebuild CUDA IQ and pass --dynamic-ctx.")
                 print("[serve] Engine READY (weights resident in VRAM).", flush=True)
                 return
             if s.startswith("CAPS"):
@@ -891,6 +990,7 @@ class EngineWorker:
                 self.cancel_supported = "cancel_sigusr1" in caps and hasattr(signal, "SIGUSR1")
                 self.delta_prompt_supported = "delta_prompt" in caps
                 self.sample_penalties_supported = "sample_penalties" in caps
+                has_elastic_kv = "elastic_kv" in caps
                 print(
                     f"[serve] Engine caps: {' '.join(sorted(caps))}"
                     f" (cancel={'on' if self.cancel_supported else 'off'},"
@@ -936,6 +1036,13 @@ class EngineWorker:
                         proc.wait(timeout=5)
                     except Exception:
                         pass
+        if proc is not None:
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
         self.proc = None
         self._last_prompt_arr = None
 
@@ -977,6 +1084,36 @@ class EngineWorker:
             )
         return f"GEN {use_mode} {max_new} {stops_csv} {prompt_csv}\n"
 
+    def query_kv_stats(self) -> Dict[str, Any]:
+        """Query live ElasticKV tier stats via `KVSTATS`, or return cached `last_kv_stats` if busy."""
+        if not self.dynamic_ctx or not self.lock.acquire(blocking=False):
+            return dict(self.last_kv_stats)
+        try:
+            if self.proc is None or self.proc.poll() is not None:
+                return dict(self.last_kv_stats)
+            assert self.proc.stdin is not None and self.proc.stdout is not None
+            try:
+                self.proc.stdin.write("KVSTATS\n")
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                return dict(self.last_kv_stats)
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    return dict(self.last_kv_stats)
+                s = line.strip()
+                if not s:
+                    continue
+                if s.startswith("KV "):
+                    parsed = parse_kv_stats_line(s, dynamic_ctx=self.dynamic_ctx)
+                    if parsed is not None:
+                        self.last_kv_stats = parsed
+                    return dict(self.last_kv_stats)
+                if s.startswith("ERR "):
+                    return dict(self.last_kv_stats)
+        finally:
+            self.lock.release()
+
     def stream_tokens(
         self,
         prompt_ids: List[int],
@@ -994,7 +1131,7 @@ class EngineWorker:
     ) -> Iterable[Tuple[str, Any]]:
         """
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
-        ending with ('done', stats_dict) or raising RuntimeError on ERR.
+        ending with ('done', stats_dict) or raising RuntimeError/ValueError on crash/ERR.
         """
         use_mode = mode or self.default_mode
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
@@ -1083,6 +1220,10 @@ class EngineWorker:
                     if s.startswith("T "):
                         ids = [int(x) for x in s[2:].split(",") if x]
                         yield ("tokens", ids)
+                    elif s.startswith("KV "):
+                        parsed = parse_kv_stats_line(s, dynamic_ctx=self.dynamic_ctx)
+                        if parsed is not None:
+                            self.last_kv_stats = parsed
                     elif s.startswith("DONE "):
                         finished = True
                         parts = s.split()
@@ -1123,7 +1264,11 @@ class EngineWorker:
                             self.proc = None
                             break
                         ds = dline.strip()
-                        if ds.startswith("DONE ") or ds.startswith("ERR "):
+                        if ds.startswith("KV "):
+                            parsed = parse_kv_stats_line(ds, dynamic_ctx=self.dynamic_ctx)
+                            if parsed is not None:
+                                self.last_kv_stats = parsed
+                        elif ds.startswith("DONE ") or ds.startswith("ERR "):
                             break
                     drain_dt = time.monotonic() - drain_t0
                     if cancelled and drain_dt > CLIENT_CANCEL_DRAIN_WARN_S:
@@ -1351,7 +1496,9 @@ class ServerContext:
         default_reasoning_effort: str,
         default_max_tokens: int,
         backend_desc: str,
-        max_seq: int = 65536,
+        auto_grow_output: bool = False,
+        dynamic_ctx: Optional[bool] = None,
+        max_seq: Optional[int] = None,
         track: str = "auto",
         api_key: str = "",
         default_temp: Optional[float] = None,
@@ -1373,7 +1520,18 @@ class ServerContext:
         self.default_reasoning_effort = default_reasoning_effort
         self.default_max_tokens = default_max_tokens
         self.backend_desc = backend_desc
-        self.max_seq = max_seq
+        self.auto_grow_output = bool(auto_grow_output)
+        self.dynamic_ctx = bool(dynamic_ctx) if dynamic_ctx is not None else bool(getattr(worker, "dynamic_ctx", False))
+        if self.dynamic_ctx:
+            cap = 0
+            if hasattr(worker, "query_kv_stats"):
+                try:
+                    cap = int((worker.query_kv_stats() or {}).get("max_tokens_capacity", 0) or 0)
+                except Exception:
+                    cap = 0
+            self.max_seq = min(int(max_seq or 1048576), cap) if cap > 0 else int(max_seq or 1048576)
+        else:
+            self.max_seq = int(max_seq) if max_seq is not None else 65536
         self.vision_enabled = False
         self.track = track
         self.api_key = api_key
@@ -1647,7 +1805,8 @@ class ServerContext:
             )
         # Room for the whole reply. Thinking never takes all of it when budgeted: the answer keeps
         # THINK_BUDGET_MIN_ANSWER_TOKENS, or half the room when the room is smaller than twice that.
-        room = min(max_tokens, max(1, self.max_seq - len(prompt_ids) - CONTEXT_MARGIN_TOKENS))
+        capacity = max(1, self.max_seq - len(prompt_ids) - CONTEXT_MARGIN_TOKENS)
+        room = min(max_tokens, capacity) if max_tokens > 0 else capacity
         if budget > 0:
             max_new = max(1, min(budget, max(room - THINK_BUDGET_MIN_ANSWER_TOKENS, room // 2)))
         elif answer_reserve and room > 64:
@@ -2380,7 +2539,18 @@ def make_handler(ctx: ServerContext):
                             "features": ["search"],
                             "pid": os.getpid(),
                         })
+                        if hasattr(ctx.worker, "query_kv_stats"):
+                            payload.update({
+                                "dynamic_ctx": ctx.dynamic_ctx,
+                                "auto_grow_output": ctx.auto_grow_output,
+                                "kv_stats": ctx.worker.query_kv_stats(),
+                            })
                 self._send_json(200, payload)
+                return
+            if path in ("/v1/kv-stats", "/kv-stats"):
+                if not self._check_auth():
+                    return
+                self._send_json(200, ctx.worker.query_kv_stats())
                 return
             if path in ("/v1/telemetry", "/telemetry", "/metrics.json"):
                 if not self._check_auth():
@@ -2491,7 +2661,7 @@ def make_handler(ctx: ServerContext):
             tools = body.get("tools")
             stream = bool(body.get("stream", False))
             include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
-            max_tokens = _max_tokens(body, "chat", ctx.default_max_tokens)
+            max_tokens = _max_tokens(body, "chat", 0 if getattr(ctx, "auto_grow_output", False) else ctx.default_max_tokens)
 
             raw_stops = body.get("stop")
             stop_strings: List[str] = []
@@ -3483,7 +3653,9 @@ def make_handler(ctx: ServerContext):
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls_out:
                     finish_reason = "tool_calls"
-                elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+                elif hit_eos_token or hit_stop_string:
+                    finish_reason = "stop"
+                elif max_tokens > 0 and comp_tokens < max_tokens:
                     finish_reason = "stop"
                 else:
                     finish_reason = "length"
@@ -3521,6 +3693,10 @@ def make_handler(ctx: ServerContext):
                     f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
                     f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason}\n"
                 )
+            except ValueError as e:
+                sys.stderr.write(f"[error] stream invalid request: {e}\n")
+                if client_alive:
+                    self._send_sse({"error": {"message": str(e), "type": "invalid_request_error"}})
             except Exception as e:
                 sys.stderr.write(f"[error] stream failed: {e}\n")
                 if client_alive:
@@ -3626,7 +3802,9 @@ def make_handler(ctx: ServerContext):
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls:
                     finish_reason = "tool_calls"
-                elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+                elif hit_eos_token or hit_stop_string:
+                    finish_reason = "stop"
+                elif max_tokens > 0 and comp_tokens < max_tokens:
                     finish_reason = "stop"
                 else:
                     finish_reason = "length"
@@ -3688,6 +3866,14 @@ def main() -> None:
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
+    ap.add_argument("--dynamic-ctx", action="store_true", help="Enable 3-tier ElasticKV dynamic context (VRAM + Pinned RAM + NVMe SSD)")
+    ap.add_argument("--kv-resident", type=int, default=0, help="Resident INT8 sparse KV tokens per layer (multiple of four, 0 disables)")
+    ap.add_argument("--kv-vram-mb", type=int, default=-1, help="Tier 0 VRAM KV budget in MiB (-1 = auto)")
+    ap.add_argument("--kv-ram-mb", type=int, default=-1, help="Tier 1 Pinned UVA RAM KV budget in MiB (-1 = auto, 0 = off)")
+    ap.add_argument("--kv-ssd-dir", default="", help="Tier 2 NVMe SSD KV swap directory (empty = off)")
+    ap.add_argument("--kv-ssd-mb", type=int, default=0, help="Tier 2 NVMe SSD KV swap limit in MiB (default: 32768 when dir set)")
+    ap.add_argument("--kv-trim-idle", action="store_true", help="Trim idle Tier 1/2 KV slabs between requests")
+    ap.add_argument("--auto-grow-output", action="store_true", help="When client omits max_tokens, send max_new=0 so output grows dynamically until EOS")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")
@@ -3773,6 +3959,8 @@ def main() -> None:
             cmd = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in raw_parts]
         else:
             cmd = shlex.split(args.engine_cmd)
+        if args.kv_resident:
+            ap.error("With --engine-cmd, specify --kv-resident inside the native command")
         backend_desc = f"custom ({cmd[0]})"
     else:
         prec_flag = "--fp4" if args.fp4 else "--fp6"
@@ -3785,9 +3973,21 @@ def main() -> None:
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
             iq_model=args.iq_model,
+            dynamic_ctx=args.dynamic_ctx,
+            kv_resident=args.kv_resident,
+            kv_vram_mb=args.kv_vram_mb,
+            kv_ram_mb=args.kv_ram_mb,
+            kv_ssd_dir=args.kv_ssd_dir,
+            kv_ssd_mb=args.kv_ssd_mb,
+            kv_trim_idle=args.kv_trim_idle,
         )
 
-    eff_max_seq = 65536
+    effective_dynamic_ctx = "--dynamic-ctx" in cmd
+    if args.dynamic_ctx and not effective_dynamic_ctx:
+        ap.error("Include --dynamic-ctx in the custom --engine-cmd")
+    if args.auto_grow_output and not effective_dynamic_ctx:
+        ap.error("--auto-grow-output requires --dynamic-ctx")
+    eff_max_seq: Optional[int] = None if effective_dynamic_ctx else 65536
     if "--max-seq" in cmd:
         try:
             eff_max_seq = int(cmd[cmd.index("--max-seq") + 1])
@@ -3852,11 +4052,15 @@ def main() -> None:
             eff_pc_slots = 0
 
     try:
-        worker = EngineWorker(cmd, default_mode=args.mode, sampling_enabled=sampling_enabled)
+        worker = EngineWorker(
+            cmd,
+            default_mode=args.mode,
+            sampling_enabled=sampling_enabled,
+            dynamic_ctx=effective_dynamic_ctx,
+        )
     except Exception:
         httpd.server_close()
         raise
-
     ctx = ServerContext(
         worker=worker,
         tokenizer=tokenizer,
@@ -3864,6 +4068,8 @@ def main() -> None:
         default_reasoning_effort=args.reasoning_effort,
         default_max_tokens=args.max_tokens,
         backend_desc=backend_desc,
+        auto_grow_output=args.auto_grow_output,
+        dynamic_ctx=effective_dynamic_ctx,
         max_seq=eff_max_seq,
         track=eff_track,
         api_key=args.api_key,
@@ -3906,7 +4112,7 @@ def main() -> None:
         f"  Telemetry: {ui_url}/v1/telemetry\n"
         f"  Model ID : {args.model_id}\n"
         f"  Backend  : {backend_desc}\n"
-        f"  Context  : {eff_max_seq:,} tok · Mode: {args.mode} · reasoning={args.reasoning_effort}\n"
+        f"  Context  : {ctx.max_seq:,} tok · Mode: {args.mode} · reasoning={args.reasoning_effort}\n"
         f"  Sampling : {samp_desc}\n"
         + (f"  Cache    : HybridPrefixCache ({eff_pc_slots} slots)\n" if eff_pc_slots > 0 else "")
         + (f"  Thinking : budget {ctx.thinking_budget:,} tok per reply, then a forced close\n" if ctx.thinking_budget > 0 else "")
