@@ -3,6 +3,8 @@ import io
 import json
 import os
 import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +81,46 @@ class StopDaemonTests(unittest.TestCase):
         self.killpg_mock.assert_not_called()
         self.assertTrue(self.server_file.exists())
         self.assertNotIn("✓ Stopped", out)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+                         "Linux pidfd required")
+    def test_stop_manual_server_in_shared_process_group(self):
+        root = self.server_file.parent
+        (root / "serve.py").write_text(
+            "import socket, signal\n"
+            "with socket.create_server(('127.0.0.1', 0)) as sock:\n"
+            "    print(sock.getsockname()[1], flush=True)\n"
+            "    signal.pause()\n", encoding="utf-8")
+        with subprocess.Popen([sys.executable, "./serve.py"], cwd=root,
+                              stdout=subprocess.PIPE, text=True) as server:
+            try:
+                port = int(server.stdout.readline())
+                health = ("qwen4_fast", {"pid": server.pid})
+                with patch.object(scaffold, "__file__", str(root / "scaffold.py")), \
+                     patch.object(scaffold, "probe_qwen4_health", return_value=health), \
+                     patch.object(scaffold.os, "killpg") as killpg:
+                    # Even a real serve.py PID must own the port reported by /health.
+                    with patch.object(sys, "argv", ["qwen4", "stop", "--port", "1"]):
+                        with self.assertRaisesRegex(SystemExit, "1"):
+                            scaffold.main()
+                    self.assertIsNone(server.poll())
+                    with patch.object(sys, "argv", ["qwen4", "stop", "--port", str(port)]):
+                        scaffold.main()
+                    killpg.assert_not_called()
+                self.assertEqual(server.wait(timeout=2), -signal.SIGTERM)
+            finally:
+                server.terminate()
+
+    def test_explicit_stop_rejects_unrelated_health_pid(self):
+        health = ("qwen4_fast", {"pid": os.getpid()})
+        with patch.object(scaffold, "probe_qwen4_health", return_value=health), \
+             patch.object(sys, "argv", ["qwen4", "stop"]), \
+             patch.object(scaffold.os, "killpg") as killpg, \
+             patch.object(scaffold.signal, "pidfd_send_signal", create=True) as send:
+            with self.assertRaisesRegex(SystemExit, "1"):
+                scaffold.main()
+            killpg.assert_not_called()
+            send.assert_not_called()
 
     def test_refuses_when_not_process_group_leader(self):
         self._server_data = {"pid": 1234, "port": 18080}
