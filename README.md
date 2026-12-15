@@ -310,6 +310,14 @@ All pre-packed weights (`nvfp4/`, `ud_iq4_xs/`, `iq3_xxs/`, `tokenizer-compat/`)
 
 For Linux CUDA IQ deployments, see [PLE RAM and direct I/O options](docs/ple/README.md#choosing-the-io-mode) for external n-gram tables, memory costs and measured prefill/decode trade-offs.
 
+**Long contexts on VRAM-limited CUDA IQ cards.** A large INT8 KV allocation can displace hot MoE experts even when a conversation is still short. To keep more experts on the GPU, try these native `qwen4_fast_iq` flags with your existing model and PLE settings:
+
+```sh
+--max-seq 262144 --kv int8 --kv-resident 16384 --pf-chunk 4096
+```
+
+`--kv-resident` sets the GPU cache size in tokens per attention layer (multiple of 4, at most `--max-seq`). The full INT8 KV stays in pinned host RAM. At 256K, budget about 2.66 GiB of extra host RAM, plus 170 MiB of GPU cache at 16K and 272 MiB of GPU prefill scratch, excluding metadata. First-token latency can increase. Compare `Experts resident` and throughput on the same prompt after restarting with `--kv-resident 0` (default, full KV on GPU). Look for `--kv-resident ON` when enabled. See the [greedy parity check](tests/check_kv_resident.py) for a reproducible comparison.
+
 > **Note on 8 GB GPUs:** With Wave 12.5 hybrid CPU AVX2+FMA / PCIe cold-expert co-execution and a 32K INT8 KV cap, an **RTX 3070 8 GB** reaches **`154.4 tok/s`** (`standard-v1` short, `+20.5%` vs Strata) and **`176.4` greedy / `167.8` sample** on the 16-prompt A2A suite (`3/3 128/128 0-Diff`). Model host-RAM buffers total **`22.96 GiB`** (`0.95` embed + `10.73` PLE + `11.28` cold-expert pool), so we recommend **`32–64 GB` system RAM** (verified on a `125 GiB` RAM EPYC host; not directly tested on a 32 GB consumer desktop).
 
 ---

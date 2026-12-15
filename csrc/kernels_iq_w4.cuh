@@ -15,6 +15,7 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cmath>
+#include "kernels_kv_stream.cuh"  // --kv-resident: QsaStreamCtx (nullptr = feature off)
 
 namespace q4iq {
 
@@ -2012,7 +2013,8 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits,
-    const TreeSpecIQ* __restrict__ tree_spec = nullptr
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr,
+    const QsaStreamCtx* __restrict__ sctx = nullptr   // --kv-resident (INT8 <KV_MODE==1> only)
 ) {
     int b  = blockIdx.x;
     int kh = blockIdx.y;
@@ -2024,6 +2026,9 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     int gth = lane & 3;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     const bool do_tree = (tree_spec != nullptr && !tree_spec->is_linear);
+    // --kv-resident: slot pool pointers (null when feature off -> flat/authoritative path)
+    const uint8_t* slot_pool = (sctx && KV_MODE == 1) ? sctx->slot_pool : nullptr;
+    const int page_bytes = (sctx && KV_MODE == 1) ? sctx->page_bytes : 0;
 
     int valid_len   = do_tree ? (base_pos + (int)tree_spec->depth[b] + 1) : (base_pos + b + 1);
     int tail_start  = valid_len & ~3;
@@ -2043,6 +2048,7 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     __shared__ float s_m[8];
     __shared__ float s_l[8];
     __shared__ int   s_pos[16];
+    __shared__ int   s_slot[16];   // --kv-resident: per-item slot (-1 = authoritative host copy)
 
     for (int idx = tid; idx < 8 * 32; idx += 128) {
         int qh_l = idx >> 5, c = (idx & 31) * 8;
@@ -2077,8 +2083,20 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                     pos = base_pos + (int)tree_spec->anc[b][pos - base_pos];
                 }
                 s_pos[tid] = pos;
+                // --kv-resident: residency lookup for this item's block. Uses the (possibly
+                // tree-remapped) store position pos, matching the store/compact writers;
+                // slot_block consistency is re-checked so a stale slot can never be read.
+                s_slot[tid] = -1;
+                if (slot_pool != nullptr) {
+                    int blk = pos >> 2;
+                    if (blk >= 0 && blk < sctx->max_groups) {
+                        int sl = sctx->page_table[blk];
+                        if (sl >= 0 && sl < sctx->n_slots && sctx->slot_block[sl] == blk) s_slot[tid] = sl;
+                    }
+                }
             } else {
                 s_pos[tid] = -1;
+                s_slot[tid] = -1;
             }
         }
         __syncthreads();
@@ -2103,10 +2121,22 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                     }
                 } else if constexpr (KV_MODE == 1) {
                     int blk32 = c >> 5;
-                    half2 ksc2 = __half2half2(K_scales[kv_base * 8 + blk32]);
-                    half2 vsc2 = __half2half2(V_scales[kv_base * 8 + blk32]);
-                    uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256 + c);
-                    uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256 + c);
+                    int slot = s_slot[kt];
+                    uint2 ku, vu;
+                    half2 ksc2, vsc2;
+                    if (slot >= 0) {   // --kv-resident: resident slot page (identical bytes to host rows)
+                        const uint8_t* pg = slot_pool + (size_t)slot * page_bytes;
+                        int t = pos & 3;
+                        ku   = *reinterpret_cast<const uint2*>(pg + kResKRegion() + (size_t)t * 512 + kh * 256 + c);
+                        vu   = *reinterpret_cast<const uint2*>(pg + kResVRegion() + (size_t)t * 512 + kh * 256 + c);
+                        ksc2 = __half2half2(*reinterpret_cast<const half*>(pg + kResKscRegion() + (size_t)t * 32 + kh * 16 + blk32 * 2));
+                        vsc2 = __half2half2(*reinterpret_cast<const half*>(pg + kResVscRegion() + (size_t)t * 32 + kh * 16 + blk32 * 2));
+                    } else {           // flat VRAM cache, or authoritative host copy over UVA
+                        ksc2 = __half2half2(K_scales[kv_base * 8 + blk32]);
+                        vsc2 = __half2half2(V_scales[kv_base * 8 + blk32]);
+                        ku   = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256 + c);
+                        vu   = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256 + c);
+                    }
                     if constexpr (PACKED_I8) {
                         qsa_i8x4_to_half2(ku.x, hk[0], hk[1]);
                         qsa_i8x4_to_half2(ku.y, hk[2], hk[3]);
