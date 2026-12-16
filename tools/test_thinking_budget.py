@@ -120,11 +120,13 @@ class FakeWorker:
             full = [thinking_token(i) for i in range(self.think_len)] + [THINK_END] + self.answer_ids()
         return full[done:]
 
-    def stream_tokens(self, prompt_ids, max_new, stop_ids, mode=None, temperature=0.0, top_p=1.0, top_k=0, seed=None):
+    def stream_tokens(self, prompt_ids, max_new, stop_ids, mode=None, temperature=0.0, top_p=1.0, top_k=0, seed=None, img_lines=None):
         self.calls.append({
             "prompt_ids": list(prompt_ids), "max_new": max_new, "stop_ids": list(stop_ids), "mode": mode,
             "temperature": temperature, "top_p": top_p, "top_k": top_k, "seed": seed,
         })
+        if img_lines is not None:
+            self.calls[-1]["img_lines"] = list(img_lines)
         # The real worker holds a plain lock for the whole generation: a second generation started before
         # the first is closed would hang there.
         if not self.lock.acquire(timeout=LOCK_TIMEOUT_SEC):
@@ -282,6 +284,11 @@ class BudgetCase(unittest.TestCase):
 
 class TestOverrunOnEveryPath(BudgetCase):
     """A model that would think for ever: every path must return closed reasoning, then the answer."""
+
+    def test_image_replayed_after_thinking_budget(self) -> None:
+        lines = ["IMG fixture"]
+        list(self.srv.ctx.stream_reply([1, 2, 3], MAX_TOKENS, (BUDGET, 0.7), img_lines=lines))
+        self.assertEqual([call.get("img_lines") for call in self.worker.calls], [lines, lines])
 
     def test_chat_sync(self) -> None:
         r = self.srv.post("/v1/chat/completions", chat_body())

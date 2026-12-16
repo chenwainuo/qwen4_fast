@@ -230,6 +230,14 @@ class TestServeQuality(unittest.TestCase):
         para = list(range(200, 240))
         self.assertEqual(detect_thinking_loop([99, 98, 97] + para * 4), 40)
 
+    def test_thinking_budget_replays_media_for_answer(self):
+        worker = _LoopingWorker()
+        ctx = ServerContext(worker, _SimpleTok(), "qwen4", "high", 256, "test")
+        media = ["IMG first\n", "IMG2 second\n"]
+        prompt = [248056, 248056, TOK_THINK_START]
+        list(ctx.stream_reply(prompt, 256, (16, 0.0), img_lines=media, starts_in_think=True))
+        self.assertEqual([call["kw"]["img_lines"] for call in worker.calls], [media, media])
+
     def test_thinking_loop_guard_breaks_loop_and_answers(self):
         worker = _LoopingWorker(loop=True)
         ctx = ServerContext(

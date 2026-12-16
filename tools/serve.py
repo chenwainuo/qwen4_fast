@@ -70,6 +70,376 @@ DEFAULT_THINK_LOOP_NOTE = "I am repeating myself; let me stop thinking and give 
 VALID_DECODE_MODES = ("hybrid", "dflash2", "nospec")
 
 
+# --- vision (mmproj) support helpers ------------------------------------------------
+# The engine loads an mmproj clip tower via --mmproj; serve.py smart-resizes each
+# image (Qwen-VL rule: keep aspect, align to 32, pixel count clamped), expands each
+# template <|image_pad|> in place into (w/32)*(h/32) vision tokens, and ships raw
+# RGB plus the grid as an "IMG" stdin line before the GEN line. Video parts are
+# anchored by dummy image parts so their frame-group pads land at the original
+# content position (each 2-frame group preceded by its midpoint timestamp).
+VISION_ALIGN = 32  # patch 16 * spatial merge 2
+VISION_PAD_TOKEN = "<|image_pad|>"
+VISION_MIN_PIXELS = 8 * 32 * 32
+VISION_MAX_PIXELS = 4096 * 32 * 32
+VISION_ENGINE_MAX_PIXELS = 1024 * 1024  # engine buffer cap for the vision tower
+
+
+def _smart_resize(w: int, h: int, max_pix: Optional[int] = None):
+    """Qwen-VL style resize: preserve aspect ratio, align to 32, clamp pixel count."""
+    import math
+    f = VISION_ALIGN
+    wb = max(f, round(w / f) * f)
+    hb = max(f, round(h / f) * f)
+    max_pix = min(VISION_MAX_PIXELS, max_pix or VISION_ENGINE_MAX_PIXELS)
+    if wb * hb > max_pix:
+        beta = math.sqrt(w * h / max_pix)
+        wb = max(f, math.floor(w / beta / f) * f)
+        hb = max(f, math.floor(h / beta / f) * f)
+    elif wb * hb < VISION_MIN_PIXELS:
+        beta = math.sqrt(VISION_MIN_PIXELS / (w * h))
+        wb = max(f, math.ceil(w * beta / f) * f)
+        hb = max(f, math.ceil(h * beta / f) * f)
+    # Minimum side alignment can push very thin images past the engine cap.
+    if wb * hb > max_pix:
+        if wb >= hb:
+            wb = max_pix // hb // f * f
+        else:
+            hb = max_pix // wb // f * f
+    return wb, hb
+
+
+VISION_VIDEO_MAX_FRAMES = 512         # hard ceiling; fixed 2fps, frames = min(ceil(2*duration), ceiling)
+VISION_VIDEO_MAX_PIXELS = 512 * 512   # per frame, keeps video token cost sane
+
+
+def _walk_video_b64(obj, out):
+    """Collect video payloads (data: URLs) from content parts in order."""
+    if isinstance(obj, dict):
+        t = obj.get("type")
+        if t in ("video", "video_url"):
+            u = obj.get("video") or obj.get("video_url")
+            url = u.get("url") if isinstance(u, dict) else u
+            if isinstance(url, str) and url.startswith("data:") and "," in url:
+                out.append(url.split(",", 1)[1])
+        for v in obj.values():
+            _walk_video_b64(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_video_b64(v, out)
+    return out
+
+
+VIDEO_DECODE_TIMEOUT = 60  # seconds; covers the whole ffmpeg read, not just proc.wait()
+
+
+def _decode_video_frames(b64str: str, max_pix: int, max_frames: int):
+    """Decode a video to raw RGB frames at 2 fps via ffmpeg. Returns (w, h, [frames])."""
+    import base64
+    import os
+    import subprocess
+    import tempfile
+    raw = base64.b64decode(b64str)
+    fd, path = tempfile.mkstemp(suffix=".bin")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        del raw
+        pr = subprocess.run(
+            ["ffprobe", "-protocol_whitelist", "file", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path],
+            capture_output=True, text=True, timeout=60)
+        dims = pr.stdout.strip().split("x")
+        if len(dims) < 2:
+            return None
+        w, h = int(dims[0]), int(dims[1])
+        # fixed 2fps sampling; frame count adapts to duration (whole clip covered at
+        # 2fps up to VISION_VIDEO_MAX_FRAMES frames, then the ceiling truncates)
+        fps_eff = 2.0
+        cap = max_frames
+        try:
+            pr2 = subprocess.run(
+                ["ffprobe", "-protocol_whitelist", "file", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", path],
+                capture_output=True, text=True, timeout=60)
+            d = float(pr2.stdout.strip())
+            if d > 0:
+                cap = min(max_frames, int(math.ceil(2.0 * d)))
+        except Exception:
+            pass
+        vw, vh = _smart_resize(w, h, max_pix)
+        fsz = vw * vh * 3
+        # Pipe output to a temp file and let subprocess.run own the timeout/kill
+        # for the whole read (a bare stdout.read() before wait() can block forever).
+        with tempfile.TemporaryFile() as out:
+            result = subprocess.run(
+                ["ffmpeg", "-protocol_whitelist", "file", "-v", "error", "-i", path,
+                 "-vf", f"fps={fps_eff},scale={vw}:{vh}:flags=area",
+                 "-frames:v", str(cap),
+                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                stdout=out, stderr=subprocess.DEVNULL, timeout=VIDEO_DECODE_TIMEOUT)
+            if result.returncode:
+                return None
+            out.seek(0)
+            frames = []
+            while len(frames) < cap:
+                buf = out.read(fsz)
+                if len(buf) < fsz:
+                    break
+                frames.append(buf)
+        if not frames:
+            return None
+        return vw, vh, frames, fps_eff
+    finally:
+        os.unlink(path)
+
+
+def _walk_image_b64(obj, out):
+    """Collect base64 image payloads (data: URLs / anthropic base64 sources) in order."""
+    if isinstance(obj, dict):
+        t = obj.get("type")
+        if t == "image_url":
+            u = obj.get("image_url")
+            url = u.get("url") if isinstance(u, dict) else u
+            if isinstance(url, str) and url.startswith("data:") and "," in url:
+                out.append(url.split(",", 1)[1])
+        elif t == "input_image":
+            u = obj.get("image_url")
+            if isinstance(u, str) and u.startswith("data:") and "," in u:
+                out.append(u.split(",", 1)[1])
+        elif t == "image":
+            src = obj.get("source")
+            if isinstance(src, dict) and src.get("type") == "base64" and src.get("data"):
+                out.append(src["data"])
+        for v in obj.values():
+            _walk_image_b64(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_image_b64(v, out)
+    return out
+
+
+def _decode_image_to_768_rgb(b64str: str):
+    """Decode an encoded image to smart-resized RGB; returns (w, h, raw b64).
+
+    Pillow is an OPTIONAL enhancement (not a heavy runtime dep): without it we
+    cannot resize and return None so the caller fails loudly.
+    """
+    import base64
+    import io
+    try:
+        from PIL import Image
+        from PIL.Image import DecompressionBombError
+    except ImportError:
+        return None
+    try:
+        raw = base64.b64decode(b64str)
+        im = Image.open(io.BytesIO(raw))
+        im = im.convert("RGB")
+        w, h = im.size
+        wb, hb = _smart_resize(w, h)
+        if (wb, hb) != (w, h):
+            im = im.resize((wb, hb), Image.BILINEAR)
+        return wb, hb, base64.b64encode(im.tobytes()).decode()
+    except DecompressionBombError as e:
+        raise ValueError(f"image too large: {e}") from e
+
+
+def _walk_media_parts(obj, out=None):
+    """(kind, payload) pairs in content order: ("img", b64) / ("vid", b64)."""
+    if out is None:
+        out = []
+    if isinstance(obj, dict):
+        t = obj.get("type")
+        if t == "image_url":
+            u = obj.get("image_url")
+            url = u.get("url") if isinstance(u, dict) else u
+            if isinstance(url, str) and url.startswith("data:") and "," in url:
+                out.append(("img", url.split(",", 1)[1]))
+        elif t in ("video", "video_url"):
+            u = obj.get("video") or obj.get("video_url")
+            url = u.get("url") if isinstance(u, dict) else u
+            if isinstance(url, str) and url.startswith("data:") and "," in url:
+                out.append(("vid", url.split(",", 1)[1]))
+        elif t == "input_image":
+            u = obj.get("image_url")
+            if isinstance(u, str) and u.startswith("data:") and "," in u:
+                out.append(("img", u.split(",", 1)[1]))
+        elif t == "image":
+            src = obj.get("source")
+            if isinstance(src, dict) and src.get("type") == "base64" and src.get("data"):
+                out.append(("img", src["data"]))
+        for v in obj.values():
+            _walk_media_parts(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_media_parts(v, out)
+    return out
+
+
+_DUMMY_IMG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+
+def _replace_video_parts(obj):
+    """Deep copy with video parts swapped for 1x1 image parts (template pad anchor)."""
+    import copy
+
+    def rec(o):
+        if isinstance(o, dict):
+            if o.get("type") in ("video", "video_url"):
+                return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + _DUMMY_IMG_B64}}
+            return {k: rec(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [rec(v) for v in o]
+        return copy.deepcopy(o)
+
+    return rec(obj)
+
+
+_MEDIA_TYPES = ("image_url", "video", "video_url", "input_image", "image")
+
+
+def _media_part_to_openai(part: Any) -> Optional[Dict[str, Any]]:
+    """Native (Anthropic / Responses) media block -> canonical OpenAI content part.
+
+    Only inline payloads (base64 sources / data: URLs) are kept: the engine needs the raw
+    pixels, and a part that cannot be decoded must never reach the template (it would
+    render an <|image_pad|> with no matching IMG line). Returns None for anything else.
+    """
+    if not isinstance(part, dict):
+        return None
+    t = part.get("type")
+    if t in ("image_url", "input_image"):
+        u = part.get("image_url")
+        url = u.get("url") if isinstance(u, dict) else u
+        if isinstance(url, str) and url.startswith("data:") and "," in url:
+            return {"type": "image_url", "image_url": {"url": url}}
+        return None
+    if t == "image":
+        src = part.get("source")
+        if isinstance(src, dict):
+            if src.get("type") == "base64" and src.get("data"):
+                return {"type": "image_url", "image_url": {
+                    "url": f"data:{src.get('media_type') or 'image/png'};base64,{src['data']}"}}
+            if src.get("type") == "url":
+                url = src.get("url")
+                if isinstance(url, str) and url.startswith("data:") and "," in url:
+                    return {"type": "image_url", "image_url": {"url": url}}
+        return None
+    if t in ("video", "video_url"):
+        u = part.get("video") or part.get("video_url")
+        url = u.get("url") if isinstance(u, dict) else u
+        if isinstance(url, str) and url.startswith("data:") and "," in url:
+            return part
+        return None
+    return None
+
+
+def _strip_history_media(messages: List[Dict[str, Any]]) -> None:
+    """Only the LAST user message keeps its media; earlier turns get a text placeholder.
+
+    Re-sending a video in every request re-uploads/re-decodes/re-encodes it and buries
+    the new image under thousands of stale vision pads.
+    """
+    if not isinstance(messages, list) or not messages:
+        return
+    last_user = -1
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            last_user = i
+    for i, m in enumerate(messages):
+        if i == last_user or not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in _MEDIA_TYPES for p in c):
+            m["content"] = [
+                p if not (isinstance(p, dict) and p.get("type") in _MEDIA_TYPES)
+                else {"type": "text", "text": "[media omitted from history]"}
+                for p in c
+            ]
+
+
+def _expand_media_pads(prompt_ids, media, pad_id, tokenizer):
+    """Expand each single-pad run in content order and build the engine IMG / IMG2 lines.
+
+    Returns (prompt_ids, lines, error_message); error_message is None on success.
+    """
+    lines: List[str] = []
+    import base64 as _b64
+    queue = []
+    for kind, payload in media:
+        if kind == "img":
+            try:
+                d = _decode_image_to_768_rgb(payload)  # smart-resized (w, h, b64)
+            except (ValueError, OSError, TypeError):
+                return prompt_ids, lines, "Invalid image data"
+            if d is None:
+                return prompt_ids, lines, "image input requires Pillow on the server (pip install pillow)"
+            queue.append(("img", d))
+        else:
+            try:
+                dec = _decode_video_frames(payload, VISION_VIDEO_MAX_PIXELS, VISION_VIDEO_MAX_FRAMES)
+            except (ValueError, OSError, TypeError, subprocess.TimeoutExpired):
+                dec = None
+            if dec is None:
+                return prompt_ids, lines, "video decode failed (ffmpeg required)"
+            vw, vh, frames, fps_eff = dec
+            groups = []
+            step = 2.0 / fps_eff  # seconds per sampled frame
+            fi = 0
+            gj = 0
+            while fi < len(frames):
+                f0 = frames[fi]
+                f1 = frames[fi + 1] if fi + 1 < len(frames) else f0
+                groups.append((vw, vh, f0, f1, gj * step + step / 2))
+                gj += 1
+                fi += 2
+            queue.append(("vid", groups))
+    # expand each single-pad run in place, in content order
+    out = []
+    qi = 0
+    i = 0
+    n_ids = len(prompt_ids)
+    while i < n_ids:
+        if prompt_ids[i] == pad_id:
+            j = i
+            while j < n_ids and prompt_ids[j] == pad_id:
+                j += 1
+            if qi >= len(queue):
+                return prompt_ids, lines, "media/pad run count mismatch after template encoding"
+            kind, payload = queue[qi]
+            qi += 1
+            if kind == "img":
+                w, h, b = payload
+                cells = (w // 32) * (h // 32)
+                p0 = len(out)
+                out.extend([pad_id] * cells)
+                lines.append(f"IMG {w} {h} {pad_id} {w // 32} {h // 32} {p0} {b}\n")
+            else:
+                for (vw, vh, f0, f1, mid) in payload:
+                    ts_tok = tokenizer.encode(f"<{mid:.1f} seconds>", add_special_tokens=False)
+                    cells = (vw // 32) * (vh // 32)
+                    p0 = len(out) + len(ts_tok)
+                    out.extend(ts_tok)
+                    out.extend([pad_id] * cells)
+                    lines.append(f"IMG2 {vw} {vh} {pad_id} {vw // 32} {vh // 32} {p0} "
+                                 f"{_b64.b64encode(f0).decode()} {_b64.b64encode(f1).decode()}\n")
+            i = j
+            continue
+        out.append(prompt_ids[i])
+        i += 1
+    if qi != len(queue):
+        return prompt_ids, lines, "media/pad run count mismatch after template encoding"
+    prompt_ids = out
+    import sys as _sys
+    try:
+        print(f"[media] queue={[(k, (len(p) if k == 'vid' else 1)) for k, p in queue]} "
+              f"runs_expanded={qi} lines={len(lines)} ids={len(prompt_ids)}",
+              file=_sys.stderr, flush=True)
+    except Exception:
+        pass  # logging must never break the request path
+    return prompt_ids, lines, None
+
+
 def detect_thinking_loop(
     tokens: List[int],
     min_period: int = 6,
@@ -360,6 +730,7 @@ def build_default_engine_cmd(
     kv_mode: Optional[str],
     expert_profile: Optional[str],
     iq_model: Optional[Any] = None,
+    mmproj: Optional[str] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
@@ -478,6 +849,8 @@ def build_default_engine_cmd(
             prof = str(cand_b)
     if prof:
         cmd.extend(["--expert-profile", prof])
+    if mmproj:
+        cmd.extend(["--mmproj", mmproj])
     desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
     if iq_model_path is not None:
         desc = f"iq ({iq_model_path.name}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
@@ -725,11 +1098,15 @@ def _anthropic_content_text(content: Any) -> str:
     return str(content)
 
 
-def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]], Dict[str, Any]]:
+def anthropic_to_openai(body: Dict[str, Any], *, keep_media: bool = False) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]], Dict[str, Any]]:
     """Shared Anthropic Messages -> (OpenAI messages, tools, fake OpenAI body).
 
     Used by both /v1/messages and /v1/messages/count_tokens so their token
     accounting (and reasoning settings) can never drift apart.
+
+    keep_media=True keeps decodable image/video blocks as OpenAI content parts in
+    their original block order (the template then renders one <|image_pad|> per
+    part); the default leaves the text-only conversion byte-identical.
     """
     oa_msgs: List[Dict[str, Any]] = []
     sys_val = body.get("system")
@@ -749,6 +1126,7 @@ def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opt
             oa_msgs.append({"role": role, "content": str(content)})
             continue
         text_parts: List[str] = []
+        ordered_parts: List[Dict[str, Any]] = []
         tool_calls: List[Dict[str, Any]] = []
         tool_results: List[Dict[str, Any]] = []
         for blk in content:
@@ -757,6 +1135,8 @@ def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opt
             btype = blk.get("type")
             if btype == "text":
                 text_parts.append(str(blk.get("text", "")))
+                if keep_media:
+                    ordered_parts.append({"type": "text", "text": str(blk.get("text", ""))})
             elif btype == "tool_use":
                 tool_calls.append({
                     "id": blk.get("id") or f"call_{uuid.uuid4().hex[:12]}",
@@ -777,6 +1157,12 @@ def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opt
                 txt = blk.get("thinking") or blk.get("text") or ""
                 if txt:
                     text_parts.append(str(txt))
+                    if keep_media:
+                        ordered_parts.append({"type": "text", "text": str(txt)})
+            elif keep_media:
+                mp = _media_part_to_openai(blk)
+                if mp is not None:
+                    ordered_parts.append(mp)
         if role == "assistant":
             msg_obj: Dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts)}
             if tool_calls:
@@ -785,7 +1171,9 @@ def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opt
         else:
             for tr in tool_results:
                 oa_msgs.append(tr)
-            if text_parts:
+            if keep_media and any(p.get("type") != "text" for p in ordered_parts):
+                oa_msgs.append({"role": role, "content": ordered_parts})
+            elif text_parts:
                 oa_msgs.append({"role": role, "content": "\n".join(text_parts)})
             elif not tool_results:
                 oa_msgs.append({"role": role, "content": ""})
@@ -987,6 +1375,7 @@ class EngineWorker:
         top_p: float = 1.0,
         top_k: int = 0,
         seed: Optional[int] = None,
+        img_lines: Optional[List[str]] = None,
         presence_penalty: float = 0.0,
         frequency_penalty: float = 0.0,
         repetition_penalty: float = 1.0,
@@ -996,6 +1385,9 @@ class EngineWorker:
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
         ending with ('done', stats_dict) or raising RuntimeError on ERR.
         """
+        if img_lines is None:
+            img_lines = []
+
         use_mode = mode or self.default_mode
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
         eff_seed = int(seed) if seed is not None else (int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1))
@@ -1004,7 +1396,6 @@ class EngineWorker:
             if self.proc is None or self.proc.poll() is not None:
                 self.start()
             assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-
             cur_arr: Optional[array.array] = None
             used_delta = False
             req_line = ""
@@ -1018,7 +1409,9 @@ class EngineWorker:
                     or min_p != 0.0
                 )
             )
-            if self.delta_prompt_supported and prompt_ids:
+            # Vision: a request that ships IMG lines must not use delta prefix reuse - its
+            # prefix would be rebuilt from the previous prompt (the engine refuses it too).
+            if self.delta_prompt_supported and prompt_ids and not img_lines:
                 cur_arr = _prompt_to_i64_array(prompt_ids)
                 if self._last_prompt_arr is not None and len(self._last_prompt_arr) >= 64:
                     lcp, crc = _lcp_and_crc32(self._last_prompt_arr, cur_arr)
@@ -1046,10 +1439,15 @@ class EngineWorker:
                     presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
                     repetition_penalty=repetition_penalty, min_p=min_p,
                 )
+            if img_lines:
+                # A prompt that carried image pads must never seed a later delta prefix.
+                self._last_prompt_arr = None
 
             def _send(line_to_send: str) -> None:
                 assert self.proc is not None and self.proc.stdin is not None
                 try:
+                    for il in img_lines:
+                        self.proc.stdin.write(il)
                     self.proc.stdin.write(line_to_send)
                     self.proc.stdin.flush()
                 except BrokenPipeError:
@@ -1060,6 +1458,8 @@ class EngineWorker:
                         presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
                         repetition_penalty=repetition_penalty, min_p=min_p,
                     )
+                    for il in img_lines:
+                        self.proc.stdin.write(il)
                     self.proc.stdin.write(full_line)
                     self.proc.stdin.flush()
 
@@ -1584,6 +1984,7 @@ class ServerContext:
         top_p: float = 1.0,
         top_k: int = 0,
         seed: Optional[int] = None,
+        img_lines: Optional[List[str]] = None,
         presence_penalty: float = 0.0,
         frequency_penalty: float = 0.0,
         repetition_penalty: float = 1.0,
@@ -1610,11 +2011,13 @@ class ServerContext:
             return self.worker.stream_tokens(
                 prompt_ids, max_tokens, self.stop_ids,
                 mode=mode, temperature=temperature, top_p=top_p, top_k=top_k, seed=seed,
+                img_lines=img_lines,
                 **pen_kw,
             )
         return self._stream_reply_budgeted(
             prompt_ids, max_tokens, think_budget, mode, temperature, top_p, top_k, seed,
-            pen_kw=pen_kw, loop_guard=use_loop_guard, answer_reserve=use_answer_reserve,
+            img_lines=img_lines, pen_kw=pen_kw, loop_guard=use_loop_guard,
+            answer_reserve=use_answer_reserve,
         )
 
     def _stream_reply_budgeted(
@@ -1627,6 +2030,7 @@ class ServerContext:
         top_p: float,
         top_k: int,
         seed: Optional[int],
+        img_lines: Optional[List[str]] = None,
         pen_kw: Optional[Dict[str, Any]] = None,
         loop_guard: bool = False,
         answer_reserve: bool = False,
@@ -1672,6 +2076,8 @@ class ServerContext:
             gen = self.worker.stream_tokens(
                 prompt_ids + written if written else prompt_ids, max_new, self.stop_ids,
                 mode=mode, temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
+                # Each prefill consumes the queued media, including the thinking phase.
+                img_lines=img_lines,
                 **extra_pen,
             )
             try:
@@ -1740,6 +2146,17 @@ class ServerContext:
             "decode_tps": (n_gen / dec_sec) if dec_sec > 0.0 else 0.0,
             "avg_accept": sum(n * float(st.get("avg_accept", 1.0)) for n, st in phases) / n_gen,
         })
+
+    def image_pad_id(self) -> int:
+        pid = getattr(self, "_img_pad_id", None)
+        if pid is None:
+            try:
+                v = self.tokenizer.convert_tokens_to_ids(VISION_PAD_TOKEN)
+                pid = int(v) if isinstance(v, int) else 248056
+            except Exception:
+                pid = 248056
+            self._img_pad_id = pid
+        return pid
 
     def encode_chat(
         self,
@@ -2370,6 +2787,7 @@ def make_handler(ctx: ServerContext):
                 origin = (self.headers.get("Origin") or "").strip()
                 if not (origin and not self._is_allowed_origin(origin)):
                     if self._is_loopback() or self._has_valid_key():
+                        vision_on = bool(getattr(ctx, "vision_enabled", False))
                         payload.update({
                             "model": ctx.model_id,
                             "max_seq": ctx.max_seq,
@@ -2377,7 +2795,8 @@ def make_handler(ctx: ServerContext):
                             "backend": ctx.backend_desc,
                             "mode": getattr(ctx.worker, "default_mode", "hybrid"),
                             "sampling_enabled": bool(getattr(ctx.worker, "sampling_enabled", False)),
-                            "features": ["search"],
+                            "vision": vision_on,
+                            "features": ["search"] + (["vision"] if vision_on else []),
                             "pid": os.getpid(),
                         })
                 self._send_json(200, payload)
@@ -2500,11 +2919,46 @@ def make_handler(ctx: ServerContext):
             elif isinstance(raw_stops, list):
                 stop_strings = [s for s in raw_stops if isinstance(s, str) and s]
 
+            # strip media from history: only the LAST user message keeps its media.
+            # Re-sending a video in every request re-uploads/re-decodes/re-encodes
+            # it (tens of seconds per turn) and buries the new image under thousands
+            # of stale vision pads (the model then confabulates "no image").
+            _MEDIA_TYPES = ("image_url", "video", "video_url", "input_image", "image")
+            if isinstance(messages, list) and messages:
+                last_user = -1
+                for i, m in enumerate(messages):
+                    if isinstance(m, dict) and m.get("role") == "user":
+                        last_user = i
+                for i, m in enumerate(messages):
+                    if i == last_user or not isinstance(m, dict):
+                        continue
+                    c = m.get("content")
+                    if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in _MEDIA_TYPES for p in c):
+                        m["content"] = [
+                            p if not (isinstance(p, dict) and p.get("type") in _MEDIA_TYPES)
+                            else {"type": "text", "text": "[media omitted from history]"}
+                            for p in c
+                        ]
+
+            # media in content order (images and videos interleaved). The template
+            # renders one <|image_pad|> per image part; video parts are replaced by
+            # dummy image parts so their pads anchor at the original content position.
+            media = _walk_media_parts(messages)
+            enc_messages = _replace_video_parts(messages) if any(k == "vid" for k, _ in media) else messages
             try:
-                prompt_ids, starts_in_think = ctx.encode_chat(messages, tools, body)
+                prompt_ids, starts_in_think = ctx.encode_chat(enc_messages, tools, body)
             except Exception as e:
                 self._send_json(400, {"error": {"message": f"Chat template encoding failed: {e}", "type": "invalid_request_error"}})
                 return
+
+            pad_id = ctx.image_pad_id()
+            lines = []
+            if media:
+                prompt_ids, lines, media_err = _expand_media_pads(prompt_ids, media, pad_id, ctx.tokenizer)
+                if media_err:
+                    self._send_json(400, {"error": {"message": media_err, "type": "invalid_request_error"}})
+                    return
+            # (lines are passed per-request to stream_tokens; no shared state)
 
             req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
             created = int(time.time())
@@ -2532,6 +2986,7 @@ def make_handler(ctx: ServerContext):
                     sampling=sampling,
                     req_mode=req_mode,
                     think_budget=think_budget,
+                    img_lines=lines,
                     extra_reply_kw=extra_kw,
                 )
             else:
@@ -2541,6 +2996,7 @@ def make_handler(ctx: ServerContext):
                     sampling=sampling,
                     req_mode=req_mode,
                     think_budget=think_budget,
+                    img_lines=lines,
                     extra_reply_kw=extra_kw,
                 )
 
@@ -2609,18 +3065,33 @@ def make_handler(ctx: ServerContext):
                 self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "stop_sequences must be a list of non-empty strings"}})
                 return
 
-            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)  # shape validated in do_POST via _validate_body
+            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body, keep_media=True)  # shape validated in do_POST via _validate_body
 
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
             max_tokens = _max_tokens(body, "anthropic", ctx.default_max_tokens)
             max_tokens = min(max_tokens, max(1, ctx.max_seq))  # bound runaway lengths; handlers also clamp by context below
 
+            # strip media from history: only the LAST user message keeps its media.
+            _strip_history_media(oa_msgs)
+            # media in content order (images and videos interleaved). The template
+            # renders one <|image_pad|> per image part; video parts are replaced by
+            # dummy image parts so their pads anchor at the original content position.
+            media = _walk_media_parts(oa_msgs)
+            enc_msgs = _replace_video_parts(oa_msgs) if any(k == "vid" for k, _ in media) else oa_msgs
             try:
-                prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
+                prompt_ids, starts_in_think = ctx.encode_chat(enc_msgs, oa_tools, fake_oa_body)
             except Exception as e:
                 self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
                 return
+
+            pad_id = ctx.image_pad_id()
+            lines: List[str] = []
+            if media:
+                prompt_ids, lines, media_err = _expand_media_pads(prompt_ids, media, pad_id, ctx.tokenizer)
+                if media_err:
+                    self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": media_err}})
+                    return
 
             msg_id = f"msg_{uuid.uuid4().hex[:24]}"
             in_toks = len(prompt_ids)
@@ -2663,6 +3134,7 @@ def make_handler(ctx: ServerContext):
                         gen = ctx.stream_reply(
                             prompt_ids, max_tokens, think_budget,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                            img_lines=lines,
                             **extra_kw,
                         )
                         for ev_type, payload in gen:
@@ -2860,6 +3332,7 @@ def make_handler(ctx: ServerContext):
                 gen = ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                    img_lines=lines,
                     **extra_kw,
                 )
                 for ev_type, payload in gen:
@@ -2999,6 +3472,20 @@ def make_handler(ctx: ServerContext):
                         role = item.get("role", "user")
                         c = item.get("content", "")
                         if isinstance(c, list):
+                            parts: List[Dict[str, Any]] = []
+                            has_media = False
+                            for x in c:
+                                if not isinstance(x, dict):
+                                    continue
+                                mp = _media_part_to_openai(x)
+                                if mp is not None:
+                                    parts.append(mp)
+                                    has_media = True
+                                elif "text" in x:
+                                    parts.append({"type": "text", "text": x.get("text", "")})
+                            if has_media:
+                                oa_msgs.append({"role": role, "content": parts})
+                                continue
                             c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict) and "text" in x)
                         oa_msgs.append({"role": role, "content": str(c)})
             if not oa_msgs:
@@ -3024,11 +3511,26 @@ def make_handler(ctx: ServerContext):
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
             max_tokens = min(_max_tokens(body, "responses", ctx.default_max_tokens), max(1, ctx.max_seq))
+            # strip media from history: only the LAST user message keeps its media.
+            _strip_history_media(oa_msgs)
+            # media in content order (images and videos interleaved). The template
+            # renders one <|image_pad|> per image part; video parts are replaced by
+            # dummy image parts so their pads anchor at the original content position.
+            media = _walk_media_parts(oa_msgs)
+            enc_msgs = _replace_video_parts(oa_msgs) if any(k == "vid" for k, _ in media) else oa_msgs
             try:
-                prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, body)
+                prompt_ids, starts_in_think = ctx.encode_chat(enc_msgs, oa_tools, body)
             except Exception as e:
                 self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                 return
+
+            pad_id = ctx.image_pad_id()
+            lines: List[str] = []
+            if media:
+                prompt_ids, lines, media_err = _expand_media_pads(prompt_ids, media, pad_id, ctx.tokenizer)
+                if media_err:
+                    self._send_json(400, {"error": {"message": media_err, "type": "invalid_request_error"}})
+                    return
 
             resp_id = f"resp_{uuid.uuid4().hex[:24]}"
             msg_item_id = f"msg_{uuid.uuid4().hex[:20]}"
@@ -3064,6 +3566,7 @@ def make_handler(ctx: ServerContext):
                         for ev_type, payload in ctx.stream_reply(
                             prompt_ids, max_tokens, think_budget,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                            img_lines=lines,
                             **extra_kw,
                         ):
                             if ev_type == "done":
@@ -3189,6 +3692,7 @@ def make_handler(ctx: ServerContext):
                 for ev_type, payload in ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                    img_lines=lines,
                     **extra_kw,
                 ):
                     if ev_type == "done":
@@ -3295,6 +3799,7 @@ def make_handler(ctx: ServerContext):
             sampling: Tuple[float, float, int, Optional[int]] = (0.0, 1.0, 0, None),
             req_mode: Optional[str] = None,
             think_budget: Optional[Tuple[int, float]] = None,
+            img_lines: Optional[List[str]] = None,
             extra_reply_kw: Optional[Dict[str, Any]] = None,
         ) -> None:
             self.send_response(200)
@@ -3369,6 +3874,7 @@ def make_handler(ctx: ServerContext):
                 for ev_type, payload in ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                    img_lines=img_lines,
                     **(extra_reply_kw or {}),
                 ):
                     if ev_type == "done":
@@ -3542,6 +4048,7 @@ def make_handler(ctx: ServerContext):
             sampling: Tuple[float, float, int, Optional[int]] = (0.0, 1.0, 0, None),
             req_mode: Optional[str] = None,
             think_budget: Optional[Tuple[int, float]] = None,
+            img_lines: Optional[List[str]] = None,
             extra_reply_kw: Optional[Dict[str, Any]] = None,
         ) -> None:
             in_think = starts_in_think
@@ -3561,6 +4068,7 @@ def make_handler(ctx: ServerContext):
                     for ev_type, payload in ctx.stream_reply(
                         prompt_ids, max_tokens, think_budget,
                         mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                        img_lines=img_lines,
                         **(extra_reply_kw or {}),
                     ):
                         if ev_type == "done":
@@ -3687,6 +4195,7 @@ def main() -> None:
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
+    ap.add_argument("--mmproj", default=None, help="vision mmproj gguf path; enables image input on /v1/chat/completions")
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
@@ -3712,6 +4221,8 @@ def main() -> None:
     ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
+    if args.mmproj and args.engine_cmd:
+        ap.error("with --engine-cmd, put --mmproj in the engine command")
 
     # Reject unsupported --iq-model combinations before any host/tokenizer/engine work.
     if args.iq_model is not None:
@@ -3785,7 +4296,10 @@ def main() -> None:
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
             iq_model=args.iq_model,
+            mmproj=args.mmproj,
         )
+        if args.mmproj and "--mmproj" not in cmd:
+            ap.error("--mmproj requires the CUDA IQ backend")
 
     eff_max_seq = 65536
     if "--max-seq" in cmd:
@@ -3880,6 +4394,8 @@ def main() -> None:
         thinking_answer_reserve=args.thinking_answer_reserve,
     )
     httpd.RequestHandlerClass = make_handler(ctx)
+    # vision capability: the engine was launched with an mmproj (image encoder)
+    ctx.vision_enabled = "--mmproj" in cmd
 
     def handle_sig(signum: int, _frame: Any) -> None:
         print(f"\n[serve] Shutting down (signal {signum})...", flush=True)

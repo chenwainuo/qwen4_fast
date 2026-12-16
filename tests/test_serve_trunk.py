@@ -67,8 +67,8 @@ class BuildCmdIqModelTests(unittest.TestCase):
         with patch.object(serve, "detect_nvidia_gpu", return_value=gpu):
             return serve.build_default_engine_cmd(
                 repo_root=self.repo, models_dir=self.models, track=track,
-                prec_flag="--fp6", max_seq=kw.get("max_seq"), kv_mode=kw.get("kv_mode"),
-                expert_profile=None, iq_model=iq_model)
+                prec_flag="--fp6", max_seq=kw.pop("max_seq", None), kv_mode=kw.pop("kv_mode", None),
+                expert_profile=None, iq_model=iq_model, **kw)
 
     def test_gguf_override_selects_iq_even_on_blackwell(self):
         # GPU claims Blackwell NVFP4-capable; override must still pick the IQ binary.
@@ -135,6 +135,20 @@ class BuildCmdIqModelTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError) as cm:
             self.build(iq_model=self.trunk)
         self.assertIn("qwen4_fast_iq", str(cm.exception))
+
+    def test_iq_mmproj_with_spaces_reaches_cmd_once(self):
+        proj = self.trunk.parent / "my models" / "vision mmproj.gguf"
+        cmd, _ = self.build(iq_model=self.trunk, mmproj=str(proj))
+        self.assertEqual(cmd[0], str(self.iq_bin))
+        self.assertEqual(cmd.count("--mmproj"), 1)
+        self.assertEqual(cmd[cmd.index("--mmproj") + 1], str(proj))
+
+    def test_metal_without_projector_has_no_mmproj(self):
+        (self.repo / "qwen4_fast_metal").write_bytes(b"bin")
+        cmd, _ = self.build(track="metal")
+        self.assertEqual(cmd[0], str(self.repo / "qwen4_fast_metal"))
+        self.assertIn("--serve-stdin", cmd)
+        self.assertNotIn("--mmproj", cmd)
 
     def test_no_override_picks_nvfp4_on_blackwell(self):
         # Guard: without --iq-model, existing auto behaviour is untouched.
