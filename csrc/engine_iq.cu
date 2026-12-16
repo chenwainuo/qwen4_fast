@@ -4402,6 +4402,12 @@ int main(int argc, char** argv) {
             else                   kv_mode = -1;
             unknown_kv_mode = kv_mode == -1 && km != "auto";
         }
+        else if (a == "--kv-stream" || a == "--kv-stream-slots" ||
+                 a.rfind("--kv-stream=", 0) == 0 || a.rfind("--kv-stream-slots=", 0) == 0 ||
+                 a.rfind("--kv-resident=", 0) == 0) {
+            fprintf(stderr, "ERROR: use --kv int8 --kv-resident N (tokens per layer, separate arguments)\n");
+            return 1;
+        }
         else if (a == "--kv-resident") {
             const std::string value = next();
             const auto end = value.data() + value.size();

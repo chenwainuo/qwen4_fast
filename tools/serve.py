@@ -360,10 +360,13 @@ def build_default_engine_cmd(
     kv_mode: Optional[str],
     expert_profile: Optional[str],
     iq_model: Optional[Any] = None,
+    kv_resident: Optional[int] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
     if iq_model_path is None and (sys.platform == "darwin" or track == "metal"):
+        if kv_resident:
+            raise ValueError("--kv-resident requires the CUDA IQ backend, not Metal")
         chip, mem_gb = detect_apple_silicon()
         metal_bin = repo_root / "qwen4_fast_metal"
         if not metal_bin.exists():
@@ -421,6 +424,8 @@ def build_default_engine_cmd(
             track = "ud_iq4_xs" if vram_mb >= 22000 else "iq3_xxs"
 
     if track == "nvfp4":
+        if kv_resident:
+            raise ValueError("--kv-resident requires the CUDA IQ backend, not NVFP4")
         binary = nvfp4_bin
         if not binary.exists():
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
@@ -454,6 +459,9 @@ def build_default_engine_cmd(
     else:
         kv = "int8"
 
+    if kv_resident and kv != "int8":
+        raise ValueError(f"--kv-resident requires INT8 KV (resolved kv={kv}; pass --kv int8)")
+
     model_path = iq_model_path if iq_model_path is not None else (
         models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq"
         if is_ud_iq4
@@ -468,6 +476,8 @@ def build_default_engine_cmd(
         "--kv", kv,
         "--serve-stdin",
     ]
+    if kv_resident is not None:
+        cmd.extend(["--kv-resident", str(kv_resident)])
     prof = expert_profile
     if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -3688,6 +3698,7 @@ def main() -> None:
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
+    ap.add_argument("--kv-resident", type=int, metavar="N", default=None, help="Resident KV tokens per QSA layer (CUDA IQ, nonzero requires INT8 KV; default: engine default)")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")
@@ -3712,6 +3723,9 @@ def main() -> None:
     ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
+
+    if args.kv_resident is not None and args.engine_cmd:
+        ap.error("--kv-resident cannot be combined with --engine-cmd; specify it inside --engine-cmd instead")
 
     # Reject unsupported --iq-model combinations before any host/tokenizer/engine work.
     if args.iq_model is not None:
@@ -3776,16 +3790,20 @@ def main() -> None:
         backend_desc = f"custom ({cmd[0]})"
     else:
         prec_flag = "--fp4" if args.fp4 else "--fp6"
-        cmd, backend_desc = build_default_engine_cmd(
-            repo_root=repo_root,
-            models_dir=models_dir,
-            track=args.track,
-            prec_flag=prec_flag,
-            max_seq=args.max_seq,
-            kv_mode=args.kv,
-            expert_profile=args.expert_profile,
-            iq_model=args.iq_model,
-        )
+        try:
+            cmd, backend_desc = build_default_engine_cmd(
+                repo_root=repo_root,
+                models_dir=models_dir,
+                track=args.track,
+                prec_flag=prec_flag,
+                max_seq=args.max_seq,
+                kv_mode=args.kv,
+                expert_profile=args.expert_profile,
+                iq_model=args.iq_model,
+                kv_resident=args.kv_resident,
+            )
+        except ValueError as e:
+            ap.error(str(e))
 
     eff_max_seq = 65536
     if "--max-seq" in cmd:
