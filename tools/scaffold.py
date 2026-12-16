@@ -661,8 +661,10 @@ def _stop_manual_server(pid: int, port: int) -> bool:
             proc = Path("/proc") / str(pid)
             argv = (proc / "cmdline").read_bytes().split(b"\0")
             script = Path(__file__).with_name("serve.py")
-            if (proc.stat().st_uid != os.getuid() or len(argv) < 2
-                    or not (proc / "cwd" / os.fsdecode(argv[1])).samefile(script)):
+            script_index = 2 if len(argv) > 1 and argv[1] == b"-u" else 1
+            if (proc.stat().st_uid != os.getuid() or len(argv) <= script_index
+                    or not argv[script_index]
+                    or not (proc / "cwd" / os.fsdecode(argv[script_index])).samefile(script)):
                 print(f"Refusing to stop PID {pid}: not this user's {script}.")
                 return False
             # A /health PID alone is untrusted. Match the listening socket to an open fd.

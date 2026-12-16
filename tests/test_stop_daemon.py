@@ -91,7 +91,12 @@ class StopDaemonTests(unittest.TestCase):
             "with socket.create_server(('127.0.0.1', 0)) as sock:\n"
             "    print(sock.getsockname()[1], flush=True)\n"
             "    signal.pause()\n", encoding="utf-8")
-        with subprocess.Popen([sys.executable, "./serve.py"], cwd=root,
+        for flags in ([], ["-u"]):
+            with self.subTest(flags=flags):
+                self._check_manual_stop(root, flags)
+
+    def _check_manual_stop(self, root, flags):
+        with subprocess.Popen([sys.executable, *flags, "./serve.py"], cwd=root,
                               stdout=subprocess.PIPE, text=True) as server:
             try:
                 port = int(server.stdout.readline())
