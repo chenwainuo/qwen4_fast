@@ -3355,6 +3355,8 @@ struct Qwen4IQEngine {
         // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
         // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
         int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
+        // Keep the earlier checkpoint for equal repeats and the aligned end for appends.
+        const bool save_end = prefix_cache.enabled && prefix_cache.slots.size() >= 2 && N % pf_chunk == 0;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
@@ -3415,7 +3417,8 @@ struct Qwen4IQEngine {
                 dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
             }
             cur_pos = p + B;
-            if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
+            if (prefix_cache.enabled && cur_pos > start_pos &&
+                (cur_pos == ckpt_target || (save_end && cur_pos == N))) {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                     d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
