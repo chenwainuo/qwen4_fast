@@ -4867,7 +4867,17 @@ __device__ __forceinline__ void stile_kbx_mma_1x8(
     }
 }
 
-template<int GTYPE>
+// Map sign bits 0..3 onto byte MSBs, then sign-extend those bytes.
+template<bool Permute>
+__device__ __forceinline__ int gu_sign4(uint32_t sg, int shift) {
+    if constexpr (!Permute) return iq_expand_sign4(sg, shift);
+    uint32_t x = ((sg >> shift) & 15u) * 0x10204080u;
+    int mask;
+    asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(x));
+    return mask;
+}
+
+template<int GTYPE, bool Permute = false>
 __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
     const uint8_t* __restrict__ base, int st_idx, int lane, int gid, int gth, int tb0, bool do0, bool do1,
     const int sXq[64][65], const half2 sXds[64][9],
@@ -5002,10 +5012,10 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
             uint32_t qh0 = (uint32_t)st->qh[sub8][gid], qh1 = (uint32_t)st->qh[sub8][gid + 8];
             uint32_t sg0 = st->signs[sub8][gid], sg1 = st->signs[sub8][gid + 8];
             uint32_t qw  = st->q[sub8][lane];
-            int sa0 = iq_expand_sign4(sg0, sh_lo);
-            int sa2 = iq_expand_sign4(sg0, sh_hi);
-            int sa1 = iq_expand_sign4(sg1, sh_lo);
-            int sa3 = iq_expand_sign4(sg1, sh_hi);
+            int sa0 = gu_sign4<Permute>(sg0, sh_lo);
+            int sa2 = gu_sign4<Permute>(sg0, sh_hi);
+            int sa1 = gu_sign4<Permute>(sg1, sh_lo);
+            int sa3 = gu_sign4<Permute>(sg1, sh_hi);
             uint32_t a0 = (uint32_t)__vsub4((int)iq3s_grid[((qw      ) & 0xFFu) | (((qh0 >>  gth     ) & 1u) << 8)] ^ sa0, sa0);
             uint32_t a2 = (uint32_t)__vsub4((int)iq3s_grid[((qw >>  8) & 0xFFu) | (((qh0 >> (gth + 4)) & 1u) << 8)] ^ sa2, sa2);
             uint32_t a1 = (uint32_t)__vsub4((int)iq3s_grid[((qw >> 16) & 0xFFu) | (((qh1 >>  gth     ) & 1u) << 8)] ^ sa1, sa1);
@@ -5047,10 +5057,10 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
             uint32_t qh0 = (uint32_t)st->qh[sub8][gid], qh1 = (uint32_t)st->qh[sub8][gid + 8];
             uint32_t sg0 = st->signs[sub8][gid], sg1 = st->signs[sub8][gid + 8];
             uint32_t q0  = st->q[sub8][gid], q1 = st->q[sub8][gid + 8];
-            int sa0 = iq_expand_sign4(sg0, sg_lo);
-            int sa2 = iq_expand_sign4(sg0, sg_hi);
-            int sa1 = iq_expand_sign4(sg1, sg_lo);
-            int sa3 = iq_expand_sign4(sg1, sg_hi);
+            int sa0 = gu_sign4<Permute>(sg0, sg_lo);
+            int sa2 = gu_sign4<Permute>(sg0, sg_hi);
+            int sa1 = gu_sign4<Permute>(sg1, sg_lo);
+            int sa3 = gu_sign4<Permute>(sg1, sg_hi);
             uint32_t idx0_lo = ((q0 >>  q_sh      ) & 0xFFu) | (((qh0 >>  qh_sh     ) & 3u) << 8);
             uint32_t idx0_hi = ((q0 >> (q_sh + 16)) & 0xFFu) | (((qh0 >> (qh_sh + 4)) & 3u) << 8);
             uint32_t idx1_lo = ((q1 >>  q_sh      ) & 0xFFu) | (((qh1 >>  qh_sh     ) & 3u) << 8);
@@ -5402,9 +5412,9 @@ __global__ void __launch_bounds__(256, 2) k_moe_gu_silu_s8tc_pf_stile(
             }
             __syncthreads();
 
-            stile_kbx_mma_2x8_smem<GTYPE>(base_g, st0 + kbx, lane, gid, gth, tb0, do0, do1, sXq, sXds,
+            stile_kbx_mma_2x8_smem<GTYPE, GTYPE == GGML_TYPE_IQ3_S>(base_g, st0 + kbx, lane, gid, gth, tb0, do0, do1, sXq, sXds,
                 ag00,ag01,ag02,ag03, ag10,ag11,ag12,ag13);
-            stile_kbx_mma_2x8_smem<GTYPE>(base_u, st0 + kbx, lane, gid, gth, tb0, do0, do1, sXq, sXds,
+            stile_kbx_mma_2x8_smem<GTYPE, GTYPE == GGML_TYPE_IQ3_S>(base_u, st0 + kbx, lane, gid, gth, tb0, do0, do1, sXq, sXds,
                 au00,au01,au02,au03, au10,au11,au12,au13);
             __syncthreads();
         }
