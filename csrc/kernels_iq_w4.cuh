@@ -3587,6 +3587,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched(
 // 8. Chunk-64 Schur-Complement WY Gated DeltaNet Prefill (10x faster: 53ms -> ~6ms!)
 //    Adapted for GGUF V-reorder (kh = vh & 15) + F32 conv_w/conv_state/ba!
 // ============================================================================
+template<bool FromHalf = false>
 __global__ void __launch_bounds__(128) k_pf_gdn_conv1d_save_halo_iq(
     const __nv_bfloat16* __restrict__ qkvz, // [C, 12288]
     const float* __restrict__ conv_state,   // [3, 8192] F32
@@ -3602,19 +3603,20 @@ __global__ void __launch_bounds__(128) k_pf_gdn_conv1d_save_halo_iq(
     } else if (slot < n_chunks) {
         int b0 = slot * 64 - 3;
         #pragma unroll
-        for (int k = 0; k < 3; ++k) halo[((size_t)slot * 3 + k) * GDN_QKV_DIM + c] = __bfloat162float(qkvz[(size_t)(b0 + k) * 12288 + c]);
+        for (int k = 0; k < 3; ++k) halo[((size_t)slot * 3 + k) * GDN_QKV_DIM + c] = gdn_read_qkvz<FromHalf>(qkvz, (size_t)(b0 + k) * 12288 + c);
     } else {
         int b0 = C - 3;
         #pragma unroll
         for (int k = 0; k < 3; ++k) {
             int p = b0 + k;
             float v = (p < 0) ? conv_state[(size_t)(3 + p) * GDN_QKV_DIM + c]
-                              : __bfloat162float(qkvz[(size_t)p * 12288 + c]);
+                              : gdn_read_qkvz<FromHalf>(qkvz, (size_t)p * 12288 + c);
             halo[((size_t)n_chunks * 3 + k) * GDN_QKV_DIM + c] = v;
         }
     }
 }
 
+template<bool FromHalf = false>
 __global__ void __launch_bounds__(128) k_pf_gdn_conv1d_silu_par_iq(
     __nv_bfloat16* __restrict__ qkvz,     // [C, 12288]
     const float* __restrict__ conv_w,     // [8192, 4] F32
@@ -3631,7 +3633,7 @@ __global__ void __launch_bounds__(128) k_pf_gdn_conv1d_silu_par_iq(
     float h2 = halo[((size_t)ch * 3 + 2) * GDN_QKV_DIM + c];
     int b0 = ch * 64, b1 = min(C, b0 + 64);
     for (int b = b0; b < b1; ++b) {
-        float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
+        float x = gdn_read_qkvz<FromHalf>(qkvz, (size_t)b * 12288 + c);
         float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
         qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
         h0 = h1; h1 = h2; h2 = x;

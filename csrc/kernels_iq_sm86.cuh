@@ -3132,6 +3132,15 @@ __global__ void __launch_bounds__(128, 4) k_gdn_recurrence_iq(
 
 // GDN Per-Head RMSNorm(direct) * SIGMOID(z) -> BF16 + inline Q8_1 [B, 128]!
 // Grid: (B, 32), Block: (128)
+// Match k_half_to_bf16_inplace's round-to-nearest before any GDN arithmetic.
+template<bool FromHalf>
+__device__ __forceinline__ float gdn_read_qkvz(const __nv_bfloat16* p, size_t i) {
+    if constexpr (FromHalf)
+        return __bfloat162float(__float2bfloat16_rn(__half2float(reinterpret_cast<const half*>(p)[i])));
+    return __bfloat162float(p[i]);
+}
+
+template<bool FromHalf = false>
 __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
     __nv_bfloat16* __restrict__ y_io,       // [B, 4096]
     const __nv_bfloat16* __restrict__ qkvz, // [B, 12288] (8192..12287 = z)
@@ -3142,7 +3151,7 @@ __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
     int hv = blockIdx.y;
     int d  = threadIdx.x;
     float yv = __bfloat162float(y_io[(size_t)b * 4096 + hv * 128 + d]);
-    float zv = __bfloat162float(qkvz[(size_t)b * 12288 + 8192 + hv * 128 + d]);
+    float zv = gdn_read_qkvz<FromHalf>(qkvz, (size_t)b * 12288 + 8192 + hv * 128 + d);
 
     float sq = warp_reduce_sum(yv * yv);
     __shared__ float sm[4];
