@@ -1400,6 +1400,8 @@ class ServerContext:
         self.last_decode_tps: float = 0.0
         self.last_avg_accept: float = 1.0
         self.last_finish_reason: str = ""
+        self.last_stop_reason = ""
+        self.last_response_id = ""
         self._mem_cache_ts: float = 0.0
         self._mem_cache: Dict[str, Any] = {}
 
@@ -1444,6 +1446,8 @@ class ServerContext:
             self.active_requests = max(0, self.active_requests - 1)
             if stats is not None or finish_reason:
                 self.last_prompt_tokens = int(prompt_tokens)
+                self.last_stop_reason = (stats or {}).get("stop_reason", "")
+                self.last_response_id = (stats or {}).get("response_id", "")
                 if stats is not None:
                     self.last_completion_tokens = int(stats.get("completion_tokens", 0))
                     self.last_prefill_tps = float(stats.get("prefill_tps", 0.0))
@@ -1475,6 +1479,8 @@ class ServerContext:
                 "last_decode_tps": round(self.last_decode_tps, 2),
                 "last_avg_accept": round(self.last_avg_accept, 2),
                 "last_finish_reason": self.last_finish_reason,
+                "last_stop_reason": self.last_stop_reason,
+                "last_response_id": self.last_response_id,
             }
         return {
             "status": "ok",
@@ -3050,14 +3056,50 @@ def make_handler(ctx: ServerContext):
             req_mode = ctx.extract_mode(body)
             extra_kw = _extra_reply_kw(body, starts_in_think)
 
+            stop_id = None
+            tool_parse_failed = 0
+            stats: Dict[str, Any] = {}
+            in_think = starts_in_think; in_tool = False
+            finish_reason = "error"
+
+            def parse_tool(ids: List[int]) -> Optional[Dict[str, Any]]:
+                nonlocal tool_parse_failed
+                parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(ids, skip_special_tokens=False), oa_tools)
+                if not parsed:
+                    tool_parse_failed += 1
+                return parsed
+
+            def finish_response(tool_count: int, text_chars: int) -> None:
+                out = stats.get("completion_tokens", 0)
+                if finish_reason == "cancelled":
+                    stop = "client_disconnect"
+                elif finish_reason == "error":
+                    stop = "error"
+                elif stop_id is not None:
+                    stop = "eos"
+                elif out >= max_tokens:
+                    stop = "max_tokens"
+                elif out >= ctx.max_seq - in_toks - CONTEXT_MARGIN_TOKENS:
+                    stop = "context_limit"
+                else:
+                    stop = "unknown"
+                ctx.end_request(in_toks, dict(stats, stop_reason=stop, response_id=resp_id), finish_reason)
+                sys.stderr.write(
+                    f"[gen] responses-{'stream' if stream else 'sync'} prompt={in_toks} comp={out} "
+                    f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
+                    f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason} "
+                    f"stop={stop} stop_id={stop_id} engine_done={int('completion_tokens' in stats)} tool_calls={tool_count} "
+                    f"tool_parse_failed={tool_parse_failed} unclosed_tool={int(in_tool)} "
+                    f"text_chars={text_chars} id={resp_id} time={time.strftime('%Y-%m-%dT%H:%M:%S%z')}\n"
+                )
+
             if not stream:
-                in_think = starts_in_think; in_tool = False
                 # Ordered segments so non-stream output preserves the same
                 # text/tool interleaving the SSE path emits.
                 segments: List[Tuple[str, List[int]]] = []
                 cur_tool: List[int] = []
-                stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
-                ended = False
+                tool_items: List[Dict[str, Any]] = []
+                out_text = ""
                 ctx.begin_request()
                 try:
                     try:
@@ -3069,7 +3111,9 @@ def make_handler(ctx: ServerContext):
                             if ev_type == "done":
                                 stats = payload; break
                             for tid in payload:
-                                if tid in ctx.stop_ids: continue
+                                if tid in ctx.stop_ids:
+                                    stop_id = tid
+                                    continue
                                 if in_tool:
                                     if tid == ctx.id_tc_end:
                                         segments.append(("tool", list(cur_tool))); cur_tool.clear(); in_tool = False
@@ -3094,7 +3138,6 @@ def make_handler(ctx: ServerContext):
                         segments.append(("tool", list(cur_tool)))
                     # Mirror SSE: one message item placed where first text
                     # appeared; function calls keep their relative order.
-                    tool_items: List[Dict[str, Any]] = []
                     text_parts: List[str] = []
                     msg_index: Optional[int] = None
                     for kind, seg_ids in segments:
@@ -3103,7 +3146,7 @@ def make_handler(ctx: ServerContext):
                                 msg_index = len(tool_items)
                             text_parts.append(ctx.tokenizer.decode(seg_ids, skip_special_tokens=False))
                         else:
-                            parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(seg_ids, skip_special_tokens=False), oa_tools)
+                            parsed = parse_tool(seg_ids)
                             if parsed:
                                 tool_items.append({
                                     "id": f"fc_{uuid.uuid4().hex[:16]}", "type": "function_call", "status": "completed",
@@ -3120,21 +3163,13 @@ def make_handler(ctx: ServerContext):
                         output_items.insert(msg_index if msg_index is not None else 0, msg_item)
                     out_toks = stats.get("completion_tokens", 0)
                     finish_reason = "tool_calls" if has_tools else "completed"
-                    ctx.end_request(in_toks, stats, finish_reason)
-                    ended = True
                 finally:
-                    if not ended:
-                        ctx.end_request()
+                    finish_response(len(tool_items), len(out_text))
                 self._send_json(200, {
                     "id": resp_id, "object": "response", "created_at": created, "status": "completed",
                     "model": model_name, "output": output_items, "output_text": out_text,
                     "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
                 })
-                sys.stderr.write(
-                    f"[gen] responses-sync prompt={in_toks} comp={out_toks} "
-                    f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
-                    f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason}\n"
-                )
                 return
 
             # Responses SSE Streaming
@@ -3150,15 +3185,13 @@ def make_handler(ctx: ServerContext):
                 "type": "response.created",
                 "response": {"id": resp_id, "object": "response", "created_at": created, "status": "in_progress", "model": model_name, "output": []},
             })
-            in_think = starts_in_think; in_tool = False; just_left_think = False
+            just_left_think = False
             content_dec = IncrementalDecoder(ctx.tokenizer)
             tool_ids: List[int] = []
             output_items: List[Dict[str, Any]] = []
             acc_text = ""
             msg_started = False
             msg_index = -1
-            stats = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
-            finish_reason = ""
 
             def ensure_msg_started():
                 nonlocal msg_started, msg_index, alive
@@ -3181,11 +3214,14 @@ def make_handler(ctx: ServerContext):
                 output_items.append(fc_item)
                 if alive:
                     alive = self._send_sse_event("response.output_item.added", {"type": "response.output_item.added", "output_index": out_idx, "item": fc_item})
-                    alive = self._send_sse_event("response.function_call_arguments.done", {"type": "response.function_call_arguments.done", "item_id": fc_item["id"], "output_index": out_idx, "arguments": fc_item["arguments"]})
-                    alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": out_idx, "item": fc_item})
+                    alive = alive and self._send_sse_event("response.function_call_arguments.done", {"type": "response.function_call_arguments.done", "item_id": fc_item["id"], "output_index": out_idx, "arguments": fc_item["arguments"]})
+                    alive = alive and self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": out_idx, "item": fc_item})
 
             ctx.begin_request()
             try:
+                if not alive:
+                    finish_reason = "cancelled"
+                    return
                 for ev_type, payload in ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
@@ -3195,14 +3231,17 @@ def make_handler(ctx: ServerContext):
                         stats = payload; break
                     if not alive or self._peer_closed():
                         # Client is gone: stop decoding instead of burning the rest of max_tokens.
-                        break
+                        finish_reason = "cancelled"
+                        return
                     for tid in payload:
                         if not alive:
                             break
-                        if tid in ctx.stop_ids: continue
+                        if tid in ctx.stop_ids:
+                            stop_id = tid
+                            continue
                         if in_tool:
                             if tid == ctx.id_tc_end:
-                                parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
+                                parsed = parse_tool(tool_ids)
                                 tool_ids.clear(); in_tool = False
                                 if parsed:
                                     emit_fc(parsed)
@@ -3215,7 +3254,7 @@ def make_handler(ctx: ServerContext):
                             rem = content_dec.flush()
                             if rem and alive:
                                 ensure_msg_started(); acc_text += rem
-                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": rem})
+                                alive = alive and self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": rem})
                             content_dec.reset(); in_tool = True; tool_ids.clear(); continue
                         if not in_think:
                             piece = content_dec.push(tid)
@@ -3224,29 +3263,31 @@ def make_handler(ctx: ServerContext):
                                 if piece: just_left_think = False
                             if piece and alive:
                                 ensure_msg_started(); acc_text += piece
-                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": piece})
+                                alive = alive and self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": piece})
 
+                if not alive:
+                    finish_reason = "cancelled"
+                    return
                 if in_tool and tool_ids:
-                    parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
+                    parsed = parse_tool(tool_ids)
                     tool_ids.clear()
                     if parsed:
                         emit_fc(parsed)
                 rem = content_dec.flush()
                 if rem and alive:
                     ensure_msg_started(); acc_text += rem
-                    alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": rem})
+                    alive = alive and self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": rem})
                 if msg_started:
                     msg_done = {"id": msg_item_id, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": acc_text, "annotations": []}]}
                     if alive:
                         alive = self._send_sse_event("response.output_text.done", {"type": "response.output_text.done", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "text": acc_text})
-                        alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": msg_index, "item": msg_done})
+                        alive = alive and self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": msg_index, "item": msg_done})
                 final_items = list(output_items)
                 if msg_started:
                     final_items.insert(msg_index, msg_done)
                 out_toks = stats.get("completion_tokens", 0)
-                finish_reason = "tool_calls" if output_items else "completed"
                 if alive:
-                    self._send_sse_event("response.completed", {
+                    alive = self._send_sse_event("response.completed", {
                         "type": "response.completed",
                         "response": {
                             "id": resp_id, "object": "response", "created_at": created, "status": "completed",
@@ -3254,17 +3295,15 @@ def make_handler(ctx: ServerContext):
                             "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
                         },
                     })
-                sys.stderr.write(
-                    f"[gen] responses-stream prompt={in_toks} comp={out_toks} "
-                    f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
-                    f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason}\n"
-                )
+                finish_reason = "tool_calls" if output_items else "completed"
+                if not alive:
+                    finish_reason = "cancelled"
             except Exception as e:
-                sys.stderr.write(f"[error] responses stream failed: {e}\n")
+                sys.stderr.write(f"[error] responses stream failed id={resp_id}: {type(e).__name__}\n")
                 if alive:
                     self._send_sse_event("error", {"type": "error", "error": {"message": str(e), "type": "server_error"}})
             finally:
-                ctx.end_request(in_toks, stats, finish_reason)
+                finish_response(len(output_items), len(acc_text))
 
         def _send_sse(self, obj: Dict[str, Any]) -> bool:
             if self._peer_closed():
