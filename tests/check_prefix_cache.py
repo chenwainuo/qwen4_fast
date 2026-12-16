@@ -14,6 +14,8 @@ Covers, in one server process per configuration (same binary, same input):
                      (reused, prefilled) = (0,9000), (8192,808),
                      (8192,872), (8192,808), (0,9000) for base, repeat,
                      append, branch, mutation-miss.
+  exact multiple   : with --pf-chunk 4096 and 2 slots, an N that is an exact
+                     multiple of the chunk also saves an end checkpoint at N.
 """
 import re
 import subprocess
@@ -93,5 +95,27 @@ def check(engine_args):
     print(f"PASS cache-on parity + exact counts {expected_counts}", flush=True)
 
 
+def check_exact_multiples(engine_args):
+    chunk = 4096
+    base = make_prompt(2 * chunk)
+    extended = base + make_prompt(140, tail_seed=7)
+    edited = base.copy()
+    edited[chunk + 100] += 1
+    single = make_prompt(chunk, tail_seed=23)
+    single_extended = single + make_prompt(140, tail_seed=7)
+    requests = [base, base, extended, edited, single, single, single_extended]
+    pf = ["--pf-chunk", str(chunk)]
+
+    off, err_off = run_gen(engine_args, pf + ["--no-prefix-cache"], requests)
+    assert counts(err_off) == [], counts(err_off)
+    on, err_on = run_gen(engine_args, pf + ["--prefix-cache-slots", "2"], requests)
+    expected = [(0, 2 * chunk), (chunk, chunk), (2 * chunk, 140),
+                (chunk, chunk), (0, chunk), (0, chunk), (chunk, 140)]
+    assert counts(err_on) == expected, counts(err_on)
+    assert on == off, (on, off)
+    print(f"PASS exact-multiple parity + counts {expected}", flush=True)
+
+
 if __name__ == "__main__":
     check(sys.argv[1:])
+    check_exact_multiples(sys.argv[1:])
