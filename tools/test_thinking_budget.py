@@ -652,7 +652,9 @@ class TestBudgetOffIsTheOldServer(unittest.TestCase):
             for path, body in self.REQUESTS:
                 reply = srv.post(path, body)
                 out.append((self.VOLATILE.sub("X", json.dumps(reply)), list(srv.worker.calls),
-                            [line for line in srv.log.splitlines() if line.startswith("[gen]")]))
+                            # Responses now appends stop diagnostics, including a per-request ID and timestamp.
+                            [line.partition(" stop=")[0] if line.startswith("[gen] responses-") else line
+                             for line in srv.log.splitlines() if line.startswith("[gen]")]))
         finally:
             srv.close()
         return out
