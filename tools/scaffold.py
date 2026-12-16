@@ -1844,9 +1844,8 @@ def _parse_sha256sums(text: str) -> Dict[str, str]:
         m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", s)
         if m:
             digest = m.group(1).lower()
-            fname = m.group(2).strip().lstrip("./")
+            fname = m.group(2).strip()
             out[fname] = digest
-            out[Path(fname).name] = digest
     return out
 
 
@@ -1894,7 +1893,11 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
     api_url = os.environ.get("QWEN4_RELEASE_API_URL") or f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
 
     try:
-        req = urllib.request.Request(api_url, headers=_github_headers())
+        headers = _github_headers()
+        token_header = headers.pop("Authorization", None)
+        req = urllib.request.Request(api_url, headers=headers)
+        if token_header and api_url.startswith("https://api.github.com/"):
+            req.add_unredirected_header("Authorization", token_header)
         with urllib.request.urlopen(req, timeout=15) as resp:
             rel = json.loads(resp.read().decode("utf-8"))
     except Exception as e:
@@ -1948,6 +1951,10 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
         print(f"ERROR: Asset {asset_name} not found in release {latest_tag} (available: {avail}).", file=sys.stderr)
         sys.exit(1)
 
+    if not sums_asset or not sums_asset.get("browser_download_url"):
+        print(f"ERROR: SHA256SUMS.txt is missing from release {latest_tag}; update aborted.", file=sys.stderr)
+        sys.exit(1)
+
     dl_url = str(target_asset["browser_download_url"])
     # Stage inside repo_root so final os.replace() stays atomic on the same filesystem
     with tempfile.TemporaryDirectory(prefix=".qwen4_update_", dir=str(repo_root)) as tmp_str:
@@ -1963,31 +1970,27 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
             sys.exit(1)
 
         actual_sha = _sha256_file(archive_path)
-        if sums_asset and sums_asset.get("browser_download_url"):
-            try:
-                sreq = urllib.request.Request(str(sums_asset["browser_download_url"]), headers={"User-Agent": "qwen4_fast-updater"})
-                with urllib.request.urlopen(sreq, timeout=30) as sresp:
-                    sums_txt = sresp.read().decode("utf-8", errors="replace")
-                sums_map = _parse_sha256sums(sums_txt)
-                expected_sha = sums_map.get(asset_name)
-                if expected_sha:
-                    if actual_sha != expected_sha:
-                        print(
-                            f"ERROR: SHA-256 mismatch for {asset_name}!\n"
-                            f"  Expected: {expected_sha}\n"
-                            f"  Got     : {actual_sha}\n"
-                            f"  Aborting update without modifying existing binaries.",
-                            file=sys.stderr,
-                        )
-                        sys.exit(1)
-                    print(f"  ✓ SHA-256 verified ({actual_sha[:16]}...)", flush=True)
-                else:
-                    print(f"  Note: {asset_name} not listed in SHA256SUMS.txt (sha256={actual_sha[:16]}...).", flush=True)
-            except Exception as e:
-                print(f"ERROR: Failed to fetch/verify SHA256SUMS.txt: {e}", file=sys.stderr)
-                sys.exit(1)
-        else:
-            print(f"  Note: SHA256SUMS.txt not attached to {latest_tag} (archive sha256={actual_sha[:16]}...).", flush=True)
+        try:
+            sreq = urllib.request.Request(str(sums_asset["browser_download_url"]), headers={"User-Agent": "qwen4_fast-updater"})
+            with urllib.request.urlopen(sreq, timeout=30) as sresp:
+                sums_txt = sresp.read().decode("utf-8", errors="replace")
+            expected_sha = _parse_sha256sums(sums_txt).get(asset_name)
+        except Exception as e:
+            print(f"ERROR: Failed to fetch/verify SHA256SUMS.txt: {e}", file=sys.stderr)
+            sys.exit(1)
+        if not expected_sha:
+            print(f"ERROR: {asset_name} is missing from SHA256SUMS.txt; update aborted.", file=sys.stderr)
+            sys.exit(1)
+        if actual_sha != expected_sha:
+            print(
+                f"ERROR: SHA-256 mismatch for {asset_name}!\n"
+                f"  Expected: {expected_sha}\n"
+                f"  Got     : {actual_sha}\n"
+                f"  Aborting update without modifying existing binaries.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"  ✓ SHA-256 verified ({actual_sha[:16]}...)", flush=True)
 
         extract_dir = tmp_dir / "extracted"
         extract_dir.mkdir(parents=True, exist_ok=True)
