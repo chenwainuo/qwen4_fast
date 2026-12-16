@@ -125,6 +125,7 @@ struct WinMmapUVA {
 #include <unistd.h>
 #endif
 
+#include <type_traits>
 #include "model_format_iq.hpp"
 #include "ple_table_iq.hpp"
 #include "kernels_iq_sm86.cuh"
@@ -414,6 +415,7 @@ struct Qwen4IQEngine {
     void* d_cublas_ws = nullptr;
     int max_seq = 65536;
     int max_groups = 16384;
+    bool gdn_defer_round = false;
     bool qsa_packed_i8_prefill = false;
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
     int pf_chunk = 256;
@@ -725,8 +727,9 @@ struct Qwen4IQEngine {
         const block_q8_1* X_q8,
         void* Y,
         int B, bool out_f32, bool allow_s8tc_drafter = false, bool exact_verify = false,
-        cudaStream_t st_override = nullptr
+        cudaStream_t st_override = nullptr, bool* kept_half = nullptr
     ) {
+        if (kept_half) *kept_half = false;
         cudaStream_t st = (st_override != nullptr) ? st_override : stream;
         bool use_exact = exact_verify || (B <= 64);
         if (W.gtype == GGML_TYPE_BF16 && use_exact) {
@@ -876,6 +879,7 @@ struct Qwen4IQEngine {
                 Y,          CUDA_R_16F, W.N,
                 CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
             ));
+            if (kept_half) { *kept_half = true; return; }
             size_t n_y = (size_t)B * W.N;
             k_half_to_bf16_inplace<<<(n_y + 1023) / 1024, 256, 0, stream>>>(Y, n_y);
             return;
@@ -963,6 +967,7 @@ struct Qwen4IQEngine {
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
         num_sms = std::max(1, prop.multiProcessorCount);
+        gdn_defer_round = prop.major == 8 && prop.minor == 6;
         qsa_packed_i8_prefill = prop.major == 8 && prop.minor == 6;
         size_t free_b = 0, total_b = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -2491,18 +2496,26 @@ struct Qwen4IQEngine {
                     matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_buf, B, true, false, exact_path, stream_aux);
                     CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
                 }
-                matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, qkvz_buf, B, false, false, exact_path);
+                // Conv writes QKV back as BF16; the untouched Z tail is rounded at the gate.
+                const bool use_wy = !is_verify && B >= 64 && d_wy_W != nullptr;
+                bool half_qkvz = false;
+                matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, qkvz_buf, B, false, false, exact_path,
+                          nullptr, gdn_defer_round && use_wy && !exact_path && B > 64 ? &half_qkvz : nullptr);
                 if (!par_ba) {
                     matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_buf, B, true, false, exact_path);
                 }
-                if (!is_verify && B >= 64 && d_wy_W != nullptr) {
+                if (use_wy) {
                     // Wave 4.5: Chunk-64 Schur-Complement WY Gated DeltaNet Prefill (53ms -> ~15ms!)
                     int n_ch  = (B + 63) / 64;
                     int C_pad = n_ch * 64;
-                    k_pf_gdn_conv1d_save_halo_iq<<<dim3(64, n_ch + 1), 128, 0, stream>>>(
-                        qkvz_buf, d_gdn_conv_state[gi], d_wy_halo, B, n_ch);
-                    k_pf_gdn_conv1d_silu_par_iq<<<dim3(64, n_ch), 128, 0, stream>>>(
-                        qkvz_buf, lw.gdn_conv, d_wy_halo, d_gdn_conv_state[gi], B, n_ch);
+                    auto launch_conv = [&](auto tag) {
+                        k_pf_gdn_conv1d_save_halo_iq<decltype(tag)::value><<<dim3(64, n_ch + 1), 128, 0, stream>>>(
+                            qkvz_buf, d_gdn_conv_state[gi], d_wy_halo, B, n_ch);
+                        k_pf_gdn_conv1d_silu_par_iq<decltype(tag)::value><<<dim3(64, n_ch), 128, 0, stream>>>(
+                            qkvz_buf, lw.gdn_conv, d_wy_halo, d_gdn_conv_state[gi], B, n_ch);
+                    };
+                    if (half_qkvz) launch_conv(std::true_type{});
+                    else launch_conv(std::false_type{});
                     k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
                         qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
                         d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
@@ -2528,7 +2541,8 @@ struct Qwen4IQEngine {
                             d_gdn_core, B, nullptr);
                     }
                 }
-                k_gdn_norm_gate_q8<<<dim3(B, 32), 128, 0, stream>>>(d_gdn_core, qkvz_buf, lw.gdn_norm, need_dense_q8 ? d_q8_4096 : nullptr);
+                if (half_qkvz) k_gdn_norm_gate_q8<true><<<dim3(B, 32), 128, 0, stream>>>(d_gdn_core, qkvz_buf, lw.gdn_norm, need_dense_q8 ? d_q8_4096 : nullptr);
+                else k_gdn_norm_gate_q8<false><<<dim3(B, 32), 128, 0, stream>>>(d_gdn_core, qkvz_buf, lw.gdn_norm, need_dense_q8 ? d_q8_4096 : nullptr);
                 used_sk2_out = launch_out_sk2(lw.gdn_out);
                 if (!used_sk2_out) {
                     matmul_iq(lw.gdn_out, d_gdn_core, need_dense_q8 ? d_q8_4096 : nullptr, d_block_out, B, false, false, exact_path);
