@@ -1906,6 +1906,15 @@ struct Qwen4IQEngine {
                    kv_resident_slots, kv_resident_tokens,
                    (double)((size_t)kv_resident_slots * page_bytes) / 1048576.0,
                    host_total / 1073741824.0, page_bytes);
+            // Count the shared staging layer, page/slot tables, CLOCK state and copy tasks.
+            const int64_t metadata = sizeof(QsaStreamCtx) + sizeof(int) *
+                (max_groups + 3LL * kv_resident_slots + 16 + 2LL * kv_resident_miss_cap);
+            const int64_t saved_per_layer = (int64_t)(max_seq - kv_resident_tokens) * page_bytes / 4 - metadata;
+            const int64_t net = NUM_QSA_LAYERS * saved_per_layer - (int64_t)(2 * kb_r + 2 * sb_r);
+            printf("  Estimated KV VRAM savings vs native INT8 incl. staging and metadata: %+.2f MiB\n",
+                   net / 1048576.0);
+            if (net <= 0)
+                printf("  WARNING: no VRAM saved. Reduce --kv-resident or set it to 0 to disable streaming.\n");
         }
 
         // KV Cache (10 QSA layers)
