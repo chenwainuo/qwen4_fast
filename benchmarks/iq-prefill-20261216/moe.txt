@@ -1,0 +1,37 @@
+2026-12-16 | overlap resident MoE down with staged expert copies | parent d0e0fcf
+RTX 3080 Ti 12 GB, Linux x86_64, sm_86, CUDA 12.8, -O3 --use_fast_math.
+IQ3_XXS mixed experts, IQ4_NL PLE, Q4 DFlash2, repository expert profile.
+INT8 KV, pf-chunk 4096, 192 MiB reserve, greedy, 128 new tokens.
+
+Single-process samples by build. Engine-reported prefill tokens/s.
+4096/20480/40960-token build_niah_prompt_ids(n,1234567), cache off, direct PLE,
+65536 window. Same IDs and mode order. Stock ran the subset after one warmup.
+Candidate samples come from the full parity suite, so warmup histories differ.
+One observation per mode, no confidence interval or additive speedup claim.
+variant,length,nospec_pf,dflash2_pf,hybrid_pf,median_pf,delta_median_pct
+stock,4096,4890.5,5565.5,5526.0,5526.0,0.0
+stock,20480,5416.5,5407.9,5398.2,5407.9,0.0
+stock,40960,5373.9,5367.5,5363.0,5367.5,0.0
+moe,4096,5584.4,5576.2,5569.8,5576.2,0.908
+moe,20480,5415.6,5412.5,5405.6,5412.5,0.085
+moe,40960,5376.7,5369.1,5370.1,5370.1,0.048
+
+Cold prefill at 261454 input tokens, 262144 window, 4902 resident experts
+First nospec request before cache hits, one sample each, RAM PLE.
+stock 4503.1 tokens/s, moe 4532.2 tokens/s, change +0.65%.
+
+All three modes matched each other and the recorded control on the four board
+prompts (PROMPTS_BOARD), 4095/4096/4097, 20479/20480/20481, and 40960.
+The same checks passed for a 261454-token retrieval test with a 262144 window,
+RAM PLE and four prefix slots. All three found the needle. The three lengths
+in the table also matched fresh stock directly in all three modes.
+
+Separate diagnostic build, 512-row prefill with the output head still in
+8-row batches, first 512 IDs of build_niah_prompt_ids(4096,1234567),
+2048 MiB reserve. tools/eval_kld.py _eval_track, 511 positions, mean KLD 0.
+Same quantized model as stock. This is a regression check without a BF16 reference.
+SHA-256 of both FP16 Q4LG dumps
+8faa955a6a0cc8842e22710c179c57505ed04a844f427a2a1e999c724d3a4f95
+
+CUDA 12.8 cuobjdump nonzero STACK counts for stock and candidate
+sm_86 0, sm_89 0, sm_120a 19 (unchanged). Only sm_86 was executed.

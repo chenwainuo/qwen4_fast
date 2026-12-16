@@ -2860,6 +2860,19 @@ struct Qwen4IQEngine {
                         next_ntiles = stage_cold_batch(0, 0, std::min(PF_STAGE_CAP, n_cold_act));
                     }
 
+                    // Release staging slot 0 before hot down so the third DMA overlaps it.
+                    const bool defer_hot_dn = n_hot_tiles > 0 && n_batches >= 3;
+                    auto launch_hot_dn = [&](int hot_grid) {
+                        if (use_stile_dn) {
+                            #define CALL_MOE_DN_HOT(GT) k_moe_down_s8tc_pf_stile<GT><<<dim3(hot_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off)
+                            DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_MOE_DN_HOT);
+                            #undef CALL_MOE_DN_HOT
+                        } else {
+                            #define CALL_MOE_DN_HOTW(GT) k_moe_down_s8tc_pf_wl<GT><<<dim3(hot_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                            DISPATCH_MOE_S8TC_TYPE(lw.dn_type, CALL_MOE_DN_HOTW);
+                            #undef CALL_MOE_DN_HOTW
+                        }
+                    };
                     // 2. Launch HOT VRAM MoE on stream while Batch 0 is staging.
                     if (n_hot_tiles > 0) {
                         int hot_grid = std::max(1, n_hot_tiles);
@@ -2872,15 +2885,7 @@ struct Qwen4IQEngine {
                             DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_HOTW);
                             #undef CALL_MOE_GU_HOTW
                         }
-                        if (use_stile_dn) {
-                            #define CALL_MOE_DN_HOT(GT) k_moe_down_s8tc_pf_stile<GT><<<dim3(hot_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off)
-                            DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_MOE_DN_HOT);
-                            #undef CALL_MOE_DN_HOT
-                        } else {
-                            #define CALL_MOE_DN_HOTW(GT) k_moe_down_s8tc_pf_wl<GT><<<dim3(hot_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
-                            DISPATCH_MOE_S8TC_TYPE(lw.dn_type, CALL_MOE_DN_HOTW);
-                            #undef CALL_MOE_DN_HOTW
-                        }
+                        if (!defer_hot_dn) launch_hot_dn(hot_grid);
                     }
 
                     // 3. Double-buffered async DMA staging for remaining COLD experts!
@@ -2893,6 +2898,7 @@ struct Qwen4IQEngine {
                             int c1 = std::min(c0 + PF_STAGE_CAP, n_cold_act);
                             next_ntiles = stage_cold_batch(b + 1, c0, c1);
                         }
+                        if (defer_hot_dn && b == 1) launch_hot_dn(n_hot_tiles);
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev_dma[buf], 0));
                         int cg = std::max(1, cur_ntiles);
                         if (use_stile_gu) {
