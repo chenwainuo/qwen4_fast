@@ -11,7 +11,7 @@ from unittest.mock import patch
 from tools import serve
 
 POST_PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens",
-              "/v1/responses", "/v1/search")
+              "/v1/responses", "/v1/search", "/api/show")
 
 
 def wire(ctx, request: bytes) -> bytes:
@@ -46,6 +46,7 @@ class PostFramingTests(unittest.TestCase):
         out = wire(make_ctx(), post(path, headers, body))
         self.assertEqual(statuses(out), [400], f"{path} {headers!r} -> {statuses(out)} {out[:200]!r}")
         self.assertIn(b"Connection: close", out)
+        self.assertIn(b"framing", out)
 
     def test_transfer_encoding_rejected_all_post_routes(self):
         for path in POST_PATHS:
@@ -77,6 +78,21 @@ class PostFramingTests(unittest.TestCase):
                 # 400 from messages validation, not framing rejection.
                 self.assertEqual(statuses(out), [400])
                 self.assertNotIn(b"framing", out)
+
+    def test_show_identical_duplicate_lengths_accepted(self):
+        body = b'{"model":"test-model"}'
+        for headers in (b"Content-Length: %d\r\nContent-Length: %d\r\n" % (len(body), len(body)),
+                        b"Content-Length: %d, %d\r\n" % (len(body), len(body))):
+            with self.subTest(headers=headers):
+                self.assertEqual(statuses(wire(make_ctx(), post("/api/show", headers, body))), [200])
+
+    def test_show_oversize_closes_before_pipelined_request(self):
+        request = post("/api/show", b"Content-Length: 65537\r\n",
+                       b"GET /health HTTP/1.1\r\nHost: test\r\n\r\n")
+        out = wire(make_ctx(), request)
+        self.assertEqual(statuses(out), [400])
+        self.assertIn(b"Connection: close", out)
+        self.assertIn(b"body too large", out)
 
     def test_malformed_content_length_rejected(self):
         for clen_hdr in (b"Content-Length:\r\n",

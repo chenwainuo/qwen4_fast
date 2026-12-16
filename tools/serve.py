@@ -2315,11 +2315,14 @@ def make_handler(ctx: ServerContext):
             self.end_headers()
 
         def _handle_show(self) -> None:
+            if self._framing_reject("Invalid or unsupported request framing"):
+                return
             if not self._check_auth():
                 return
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
-                if clen < 0 or clen > SHOW_MAX_BODY_BYTES:
+                clen = self._content_length() or 0
+                if clen > SHOW_MAX_BODY_BYTES:
+                    self.close_connection = True
                     raise ValueError("body too large")
                 body = json.loads(self.rfile.read(clen).decode("utf-8"))
                 if not isinstance(body, dict):
