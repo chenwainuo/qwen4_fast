@@ -29,6 +29,7 @@ import os
 import platform
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -652,19 +653,64 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def stop_daemon() -> bool:
+def _stop_manual_server(pid: int, port: int) -> bool:
+    """Signal only this checkout's Linux listener, never its shell or pipeline."""
+    try:
+        fd = os.pidfd_open(pid)
+        try:
+            proc = Path("/proc") / str(pid)
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
+            script = Path(__file__).with_name("serve.py")
+            script_index = 2 if len(argv) > 1 and argv[1] == b"-u" else 1
+            if (proc.stat().st_uid != os.getuid() or len(argv) <= script_index
+                    or not argv[script_index]
+                    or not (proc / "cwd" / os.fsdecode(argv[script_index])).samefile(script)):
+                print(f"Refusing to stop PID {pid}: not this user's {script}.")
+                return False
+            # A /health PID alone is untrusted. Match the listening socket to an open fd.
+            addresses = {f"00000000:{port:04X}", f"{socket.htonl(0x7F000001):08X}:{port:04X}"}
+            rows = (line.split() for line in Path("/proc/net/tcp").read_text().splitlines())
+            listeners = {f"socket:[{row[9]}]" for row in rows
+                         if len(row) >= 10 and row[3] == "0A" and row[1] in addresses}
+            if not any(os.readlink(link) in listeners for link in (proc / "fd").iterdir()):
+                print(f"Refusing to stop PID {pid}: cannot verify listener on port {port}.")
+                return False
+            print(f"Stopping manual qwen4_fast server (PID {pid}, port {port})...")
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+            if not select.select([fd], [], [], 10)[0]:
+                print(f"PID {pid} still running after stop request.")
+                return False
+        finally:
+            os.close(fd)
+    except (OSError, OverflowError) as e:
+        print(f"Cannot stop manual server PID {pid}: {type(e).__name__}")
+        return False
+    print("✓ Stopped manual qwen4_fast server.")
+    return True
+
+
+def stop_daemon(*, allow_manual: bool = False, port_override: Optional[int] = None) -> bool:
     info = _load_json(SERVER_FILE)
     pid = int(info.get("pid") or 0)
     port = int(info.get("port") or 8080)
+    if port_override is not None:
+        if not 1 <= port_override <= 65535:
+            print(f"Invalid port: {port_override}")
+            return False
+        if pid and port_override != port:
+            print(f"Refusing to stop: recorded daemon is on port {port}, not {port_override}.")
+            return False
+        port = port_override
     st, data = probe_qwen4_health(info.get("host") or "127.0.0.1", port)
     if st == "qwen4_fast":
         try:
             health_pid = int(data.get("pid") or 0)
         except (TypeError, ValueError):
             health_pid = 0
-        # Never trust a bare health pid: only the recorded pid we launched
-        # (start_new_session => own process group) may be signalled, and only
-        # while live /health confirms that same pid owns the port.
+        if (allow_manual and not pid and health_pid > 0
+                and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            return _stop_manual_server(health_pid, port)
+        # Group signals are reserved for a recorded daemon launched with start_new_session.
         if not pid or health_pid != pid:
             print(f"Refusing to stop: recorded PID {pid or 'none'} does not match live qwen4_fast PID {health_pid or 'none'} on port {port} (possible PID reuse); state unchanged.")
             return False
@@ -2087,9 +2133,7 @@ def main() -> None:
         sub = argv[0].lower()
         rest = argv[1:]
         if sub == "stop":
-            if not stop_daemon():
-                sys.exit(1)
-            return
+            argv = ["--stop", *rest]
         if sub == "status":
             sp = argparse.ArgumentParser(prog="qwen4 status", description="Show warm server daemon status & live telemetry.")
             sp.add_argument("--port", type=int, default=0, help="Override local server port")
@@ -2127,7 +2171,7 @@ def main() -> None:
             "  qwen4 doctor                  Inspect hardware, binary GEN_S caps, weights & server\n"
             "  qwen4 update [--check]        Check for or install latest prebuilt release binary\n"
             "  qwen4 status                  Show live server status, VRAM & decode tok/s telemetry\n"
-            "  qwen4 stop                    Stop warm server daemon and free GPU memory\n"
+            "  qwen4 stop [--port PORT]      Stop the daemon or a verified manual Linux server\n"
         ),
     )
     ap.add_argument("--models-dir", default=None, help="Path to models directory (auto-detects ~/.qwen4_fast/models or ./models)")
@@ -2135,7 +2179,7 @@ def main() -> None:
     ap.add_argument("--fp6", action="store_true")
     ap.add_argument("--fp4", action="store_true")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--port", type=int)
     ap.add_argument("--harness", choices=sorted(ALL_HARNESSES), default="auto")
     ap.add_argument("--project", default="", help="Project folder name or path")
     ap.add_argument("--phone", "--lan", dest="phone", action="store_true", help="Expose on Tailscale/LAN with Bearer token + QR code")
@@ -2143,17 +2187,19 @@ def main() -> None:
     ap.add_argument("--apply-choices", default="", help="Load choices from JSON written by --collect-choices")
     ap.add_argument("--install-shim", action="store_true", help="Install Day-2 `qwen4` CLI shim and exit")
     ap.add_argument("--status", action="store_true", help="Show warm server daemon status")
-    ap.add_argument("--stop", action="store_true", help="Stop warm server daemon and free GPU memory")
+    ap.add_argument("--stop", action="store_true", help="Stop the daemon or a verified manual Linux server")
     ap.add_argument("--dry-run", action="store_true", help="Scaffold files without booting the GPU server")
     args = ap.parse_args(argv)
 
     if args.stop:
-        if not stop_daemon():
+        if not stop_daemon(allow_manual=True, port_override=args.port):
             sys.exit(1)
         return
     if args.status:
-        show_daemon_status(port_override=args.port if any(a == "--port" or a.startswith("--port=") for a in argv) else None)
+        show_daemon_status(port_override=args.port)
         return
+    if args.port is None:
+        args.port = 8080
     if args.install_shim:
         p = install_qwen4_cli_shim(repo_root, sys.executable)
         if p:
