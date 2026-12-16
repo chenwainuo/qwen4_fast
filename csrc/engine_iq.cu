@@ -2690,7 +2690,10 @@ struct Qwen4IQEngine {
                 }
 
                 QsaStreamCtx* sc = kv_resident ? d_stream_ctx + qi : nullptr;
-                const bool stage_kv = sc && !is_verify && B > 8 && pos_ptr == nullptr;
+                // Short cache hits can fetch sparse pages instead of staging the entire prefix.
+                const bool resolve_cached_suffix = B <= 64 && pos_imm >= 32768 &&
+                    kv_resident_tokens >= 16384 && pf_last_reused == (uint64_t)pos_imm;
+                const bool stage_kv = sc && !is_verify && B > 8 && pos_ptr == nullptr && !resolve_cached_suffix;
                 k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 25), 256, 0, stream>>>(
                     d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
                     lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
