@@ -23,7 +23,7 @@ Cross-cutting gates (AGENTS.md)
 - [x] Gate A: deterministic nospec/dflash2/hybrid 0-diff on six tested prompts up to 8192 tokens
 - [ ] Gate B: quality evidence (bitwise logit identity prod-binary ↔ worktree-ram ↔ worktree-direct)
 - [ ] Gate C: cuobjdump STACK: 0 on changed kernels (sm_86; fatbin sm_80/86/89/90/120 builds like CI)
-- [ ] Windows build preservation (all new platform code `#ifdef __linux__`; direct mode explicitly unsupported elsewhere)
+- [x] Windows build preservation + direct mode implemented (`FILE_FLAG_NO_BUFFERING` PleDirect port, 2026-12-15; CPU row-check + replay + GPU row-check PASS on sm_120); remaining: Gate B bitwise prod↔direct logits on Windows
 - [x] Original binary retained; service restored and chat request verified
 - [x] Local implementation checkpoints recorded
 

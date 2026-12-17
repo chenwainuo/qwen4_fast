@@ -2191,7 +2191,7 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
 
 // ============================================================================
 // 9. QSA QKV Norm + Partial RoPE + KV Store + Group-4 Indexer Compress
-//    kv_mode: 0=BF16, 1=INT8 (block-32), 2=INT4 (block-32)
+//    kv_mode: 0=BF16, 1=INT8 (block-32), 2=INT4 (block-32), 3=K8V4 (K INT8 + V INT4)
 // ============================================================================
 __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     const __nv_bfloat16* __restrict__ q_raw,     // [B, 8192]
@@ -2279,7 +2279,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         size_t base_k = (size_t)store_pos * 2 + kh;
         if (kv_mode == 0) {
             reinterpret_cast<__nv_bfloat16*>(k_cache)[base_k * 256 + d] = __float2bfloat16(x);
-        } else if (kv_mode == 1) {
+        } else if (kv_mode == 1 || kv_mode == 3) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
@@ -2450,6 +2450,16 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
         } else if constexpr (KV_MODE == 1) {
             reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
             reinterpret_cast<int8_t*>(vc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(vc)[s_row * 256 + d];
+            if (d < 8) {
+                ks[d_row * 8 + d] = ks[s_row * 8 + d];
+                vs[d_row * 8 + d] = vs[s_row * 8 + d];
+            }
+        } else if constexpr (KV_MODE == 3) {
+            // K8V4: K rows stay INT8 (256 B), V rows are packed INT4 nibbles (128 B); scales share the 8-half layout.
+            reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
+            if (d < 128) {
+                reinterpret_cast<uint8_t*>(vc)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(vc)[s_row * 128 + d];
+            }
             if (d < 8) {
                 ks[d_row * 8 + d] = ks[s_row * 8 + d];
                 vs[d_row * 8 + d] = vs[s_row * 8 + d];

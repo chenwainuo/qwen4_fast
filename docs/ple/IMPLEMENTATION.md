@@ -33,7 +33,12 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
   concurrent preads). Smaller batches use the original 2–8 workers. The extra workers
   sleep on a separate condition variable between large reads. Both groups share the
   same block list, arena and row assembly.
-  The non-Linux stub reports that direct I/O requires Linux.
+  The Windows reader (`FILE_FLAG_NO_BUFFERING` overlapped block reads, sector-size alignment via
+  `GetDiskFreeSpaceW`, buffered-overlapped fallback with a stderr warning when the NO_BUFFERING
+  open fails) mirrors the same block/worker/cache design; other platforms get an explicit
+  unsupported error. Validated 2026-12-15 on Windows/sm_120: CPU row-check ALL PASS, GPU
+  `--ple-row-check` PASS (direct staged, GPU vs CPU bit-identical), 262144-token replay
+  block accounting exact.
 
 ### `csrc/kernels_iq_sm86.cuh`
 - `k_ple_iq4_nl_lookup` → **`k_ple_lookup_iq`**: one unified kernel. RAM mode passes the hash

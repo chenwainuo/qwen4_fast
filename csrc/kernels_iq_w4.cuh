@@ -2126,6 +2126,23 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                             hv[j] = __hmul2(__halves2half2(__int2half_rn((int)vp[2*j]), __int2half_rn((int)vp[2*j+1])), vsc2);
                         }
                     }
+                } else if constexpr (KV_MODE == 3) {
+                    // K8V4: K dequantizes from INT8 (uint2, 8 values), V from packed INT4 nibbles (uint32, 8 values).
+                    int blk32 = c >> 5;
+                    half2 ksc2 = __half2half2(K_scales[kv_base * 8 + blk32]);
+                    half2 vsc2 = __half2half2(V_scales[kv_base * 8 + blk32]);
+                    uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256 + c);
+                    uint32_t vw = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache) + kv_base * 128 + (c >> 1));
+                    const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        hk[j] = __hmul2(__halves2half2(__int2half_rn((int)kp[2*j]), __int2half_rn((int)kp[2*j+1])), ksc2);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
+                        hv[j] = __hmul2(__halves2half2(__int2half_rn((int)(vb & 0xF) - 8), __int2half_rn((int)(vb >> 4) - 8)), vsc2);
+                    }
                 } else {
                     int blk32 = c >> 5;
                     half2 ksc2 = __half2half2(K_scales[kv_base * 8 + blk32]);

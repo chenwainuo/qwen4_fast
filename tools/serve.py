@@ -3687,7 +3687,7 @@ def main() -> None:
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
-    ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
+    ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4", "k8v4"], default=None, help="KV cache precision")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")

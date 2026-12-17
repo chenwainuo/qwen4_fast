@@ -1,6 +1,6 @@
 // ple_table_iq.hpp — external PLE n-gram GGUF table: metadata parse/validation, CPU row
-// resolution (exact mirror of k_ple_lookup_iq's GPU hash), CPU dequant, and Linux O_DIRECT
-// reader with bounded staging. Pure C++ (no CUDA), shared by qwen4_fast_iq and CPU tests.
+// resolution (exact mirror of k_ple_lookup_iq's GPU hash), CPU dequant, and O_DIRECT /
+// FILE_FLAG_NO_BUFFERING readers with bounded staging. Pure C++ (no CUDA), shared by qwen4_fast_iq and CPU tests.
 //
 // The PLE table is the first GGUF tensor: per_layer_token_embd.weight [128, rows]
 // (ne0 = 128 fast axis => one row per n-gram head entry, row_bytes = 4 blocks):
@@ -22,6 +22,13 @@
 #include <unordered_map>
 
 #include "model_format_iq.hpp"
+
+#if defined(_WIN32) && !defined(ftello)
+#define ftello _ftelli64
+#endif
+#if defined(_WIN32) && !defined(fseeko)
+#define fseeko _fseeki64
+#endif
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -612,82 +619,358 @@ struct PleDirect {
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <malloc.h>
 
-// Windows unpinned NVMe-mmap reader for `--ple-io direct`:
-// Maps the PLE GGUF read-only via CreateFileMappingA / MapViewOfFile WITHOUT cudaHostRegister,
-// keeping pinned host RAM usage at 0 GiB (avoids WDDM GART / pinned-RAM OOM on 32 GiB Windows hosts
-// while leveraging the OS standby file cache for hot rows).
+// Windows direct-I/O reader for `--ple-io direct`: FILE_FLAG_NO_BUFFERING overlapped
+// block reads — the Win32 counterpart of the Linux O_DIRECT reader above (same block
+// arena, worker-pool handshake, row cache and stats; cf. Strata-3090 hy4_engram
+// PageFile). The page cache is bypassed and the table is NOT resident in RAM; reads
+// land in an alg-aligned arena and are assembled into the caller's staging buffer.
 struct PleDirect {
-    int            fd         = -1;
-    uint32_t       alg        = 4096;
-    uint64_t       rows_total = 0;
-    uint32_t       row_bytes  = 0;
-    HANDLE         h_file     = INVALID_HANDLE_VALUE;
-    HANDLE         h_map      = nullptr;
-    const uint8_t* map_base   = nullptr;
-    const uint8_t* tbl_base   = nullptr;
-    PleReadStats*  stats      = nullptr;
+    std::string path;
+    int      fd = -1;                        // unused on Windows (kept for field parity)
+    HANDLE   h_dir = INVALID_HANDLE_VALUE;   // NO_BUFFERING overlapped handle (buffered fallback)
+    HANDLE   h_buf = INVALID_HANDLE_VALUE;   // plain buffered handle for the file-tail partial block
+    bool     direct_ok = false;              // false when NO_BUFFERING fell back to buffered reads
+    uint64_t tensor_off = 0;
+    uint64_t rows_total = 0;
+    uint64_t file_size = 0;
+    uint32_t row_bytes = 0;
+    uint32_t alg = 4096;          // logical read block size and arena stride
+    uint32_t fmt = PLE_FMT_IQ4_NL;
 
-    ~PleDirect() { close(); }
+    // bounded read arena (n_blocks * alg) + staging happens in caller-owned pinned buffer
+    uint8_t* arena = nullptr;
+    size_t   arena_blocks = 0;
+
+    // A FIFO of complete rows. The reader is used by one caller at a time.
+    size_t cache_next = 0;
+    std::unordered_map<uint32_t, uint32_t> cache_map;
+    std::vector<uint32_t> cache_keys;
+    std::vector<uint8_t> cache_data;
+    PleReadStats* stats = nullptr;
+
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_bulk, cv_done;
+    size_t small_workers = 0;
+    bool bulk_batch = false;
+    const std::vector<uint32_t>* blocks = nullptr;  // set by main per batch, stable until done
+    uint64_t gen = 0;                               // batch generation (pool handshake)
+    std::atomic<size_t> next_idx{0}, done_cnt{0};
+    bool quit = false;
+    std::atomic<bool> io_failed{false};
+    std::string io_err;
+
+    static std::wstring widen(const std::string& s) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        std::wstring w((size_t)std::max(n, 1), L'\0');
+        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+        w.resize(n > 0 ? (size_t)n - 1 : 0);
+        return w;
+    }
+
+    // Reads up to `want` bytes at absolute offset `off` into dst (alg-aligned when h is a
+    // NO_BUFFERING handle). Returns bytes read (< want only at EOF), or -1 on hard error
+    // with *err_out set to the Win32 error code.
+    static long long win_read_full(HANDLE h, uint8_t* dst, size_t want, uint64_t off, HANDLE ev, DWORD* err_out) {
+        size_t done = 0;
+        while (done < want) {
+            OVERLAPPED ov{};
+            ov.Offset = (DWORD)((off + done) & 0xFFFFFFFFu);
+            ov.OffsetHigh = (DWORD)((off + done) >> 32);
+            ov.hEvent = ev;
+            if (ev) ResetEvent(ev);
+            DWORD got = 0;
+            BOOL ok = ReadFile(h, dst + done, (DWORD)(want - done), &got, &ov);
+            if (!ok) {
+                DWORD e = GetLastError();
+                if (e == ERROR_HANDLE_EOF) { *err_out = e; break; }  // at/past EOF: return partial
+                if (e != ERROR_IO_PENDING) { *err_out = e; return -1; }
+                if (!GetOverlappedResult(h, &ov, &got, TRUE)) { *err_out = GetLastError(); return -1; }
+            }
+            if (got == 0) { *err_out = ERROR_HANDLE_EOF; break; }
+            done += got;
+        }
+        return (long long)done;
+    }
 
     bool open(const std::string& p, const PleGgufInfo& info, std::string& err) {
         close();
-        h_file = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-        if (h_file == INVALID_HANDLE_VALUE) {
-            err = "CreateFileA failed for PLE file: " + p;
-            return false;
-        }
-        h_map = CreateFileMappingA(h_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!h_map) {
-            close();
-            err = "CreateFileMappingA failed for PLE file: " + p;
-            return false;
-        }
-        map_base = reinterpret_cast<const uint8_t*>(MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 0));
-        if (!map_base) {
-            close();
-            err = "MapViewOfFile failed for PLE file: " + p;
-            return false;
-        }
+        path = p;
+        tensor_off = info.data_off;
         rows_total = info.rows;
-        row_bytes  = info.row_bytes;
-        tbl_base   = map_base + info.data_off;
-        return true;
-    }
-
-    bool set_row_cache(size_t, std::string&) { return true; }
-    size_t row_cache_rows() const { return 0; }
-
-    void close() {
-        if (map_base) { UnmapViewOfFile(map_base); map_base = nullptr; tbl_base = nullptr; }
-        if (h_map)    { CloseHandle(h_map); h_map = nullptr; }
-        if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
-    }
-
-    bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool count_stats = true) {
-        if (!tbl_base) { err = "PLE mmap not open"; return false; }
-        for (size_t i = 0; i < n; ++i) {
-            const int64_t r = rows[i];
-            if (r < 0 || (uint64_t)r >= rows_total) {
-                err = "PLE row out of bounds";
+        file_size = info.file_size;
+        row_bytes = info.row_bytes;
+        fmt = ple_fmt_of_type(info.ggml_type);
+        // Alignment: volume logical sector size, floored at 4096 (mirrors the Linux
+        // statx guards; NO_BUFFERING needs offset/length/buffer multiples of it).
+        alg = 4096;
+        {
+            std::wstring wp = widen(p);
+            std::wstring root;
+            if (wp.rfind(L"\\\\", 0) == 0) {  // UNC \\server\share\...
+                size_t b1 = wp.find(L'\\', 2);
+                size_t b2 = (b1 == std::wstring::npos) ? std::wstring::npos : wp.find(L'\\', b1 + 1);
+                root = (b2 == std::wstring::npos) ? wp : wp.substr(0, b2 + 1);
+            } else {
+                size_t bs = wp.find(L'\\');
+                root = (bs == std::wstring::npos) ? std::wstring(L".") : wp.substr(0, bs + 1);
+            }
+            DWORD spc = 0, bps = 0, free_clusters = 0, total_clusters = 0;
+            if (GetDiskFreeSpaceW(root.c_str(), &spc, &bps, &free_clusters, &total_clusters) && bps >= 4096) {
+                alg = std::max<uint32_t>(4096, bps);
+            }
+        }
+        if (row_bytes == 0 || row_bytes > alg) {
+            err = "PLE row size does not fit direct-I/O block size " + std::to_string(alg);
+            return false;
+        }
+        if ((tensor_off + info.table_bytes - 1) / alg > UINT32_MAX) {
+            err = "PLE table exceeds direct-I/O block index range: " + p;
+            return false;
+        }
+        if (alg > 65536 || (alg & (alg - 1)) || alg % sizeof(void*)) {
+            err = "unsupported direct-I/O alignment (" + std::to_string(alg) + "): " + p;
+            return false;
+        }
+        h_dir = CreateFileW(widen(p).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        direct_ok = (h_dir != INVALID_HANDLE_VALUE);
+        if (!direct_ok) {
+            DWORD e = GetLastError();
+            h_dir = CreateFileW(widen(p).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+            if (h_dir == INVALID_HANDLE_VALUE) {
+                err = "CreateFileW failed for PLE file: " + p + " (error " + std::to_string(GetLastError()) + ")";
                 return false;
             }
-            memcpy(dst + i * row_bytes, tbl_base + (size_t)r * row_bytes, row_bytes);
+            fprintf(stderr, "[ple] FILE_FLAG_NO_BUFFERING open failed (error %lu) for %s; "
+                            "using buffered overlapped reads (page cache NOT bypassed)\n",
+                    (unsigned long)e, p.c_str());
         }
-        if (count_stats && stats) {
-            stats->rows += n;
-            stats->bytes += n * row_bytes;
+        h_buf = CreateFileW(widen(p).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h_buf == INVALID_HANDLE_VALUE) {
+            err = "cannot open buffered PLE tail reader for " + p + " (error " + std::to_string(GetLastError()) + ")";
+            close();
+            return false;
+        }
+        quit = false;
+        small_workers = std::min<size_t>(8, std::max<size_t>(2, std::thread::hardware_concurrency() / 2));
+        for (size_t i = 0; i < 4 * small_workers; ++i) {
+            workers.emplace_back([this, bulk_only = i >= small_workers]() { worker_loop(bulk_only); });
         }
         return true;
     }
+
+    void close() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            quit = true;
+        }
+        cv_work.notify_all();
+        cv_bulk.notify_all();
+        for (auto& t : workers) t.join();
+        workers.clear();
+        if (arena) { _aligned_free(arena); arena = nullptr; arena_blocks = 0; }
+        if (h_dir != INVALID_HANDLE_VALUE) { CloseHandle(h_dir); h_dir = INVALID_HANDLE_VALUE; }
+        if (h_buf != INVALID_HANDLE_VALUE) { CloseHandle(h_buf); h_buf = INVALID_HANDLE_VALUE; }
+        direct_ok = false;
+        fd = -1;
+    }
+
+    ~PleDirect() { close(); }
+
+    void worker_loop(bool bulk_only) {
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        auto& wake = bulk_only ? cv_bulk : cv_work;
+        uint64_t seen = 0;
+        for (;;) {
+            const std::vector<uint32_t>* my = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                wake.wait(lk, [&] { return quit || (gen != seen && (!bulk_only || bulk_batch)); });
+                if (quit) return;
+                seen = gen;
+                my = blocks;
+            }
+            for (;;) {
+                size_t i = next_idx.fetch_add(1);
+                if (i >= my->size()) break;
+                uint64_t off = (uint64_t)(*my)[i] * alg;  // absolute alg-aligned file offset
+                uint8_t* dst = arena + i * alg;
+                size_t want = (off >= file_size) ? 0 : std::min<size_t>(alg, (size_t)std::min<uint64_t>(alg, file_size - off));
+                HANDLE rh = (want < alg) ? h_buf : h_dir;  // partial tail block: buffered handle (NO_BUFFERING needs full blocks)
+                DWORD rerr = 0;
+                long long got = win_read_full(rh, dst, want, off, ev, &rerr);
+                if (got < 0) {
+                    if (!io_failed.exchange(true)) io_err = std::string("ReadFile failed at block ") +
+                        std::to_string((*my)[i]) + ": error " + std::to_string(rerr);
+                    next_idx.store(my->size());  // hard error: bail out of remaining reads
+                    break;
+                }
+                if (want < alg && (size_t)got < alg) memset(dst + (size_t)got, 0, alg - (size_t)got);  // tail block: zero-pad past EOF
+                if ((size_t)got < want) {
+                    if (!io_failed.exchange(true)) io_err = "ReadFile hit EOF (truncated PLE table)";
+                    next_idx.store(my->size());
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);  // predicate under mu: no lost wakeup
+                done_cnt.fetch_add(1);
+            }
+            cv_done.notify_all();
+        }
+        if (ev) CloseHandle(ev);
+    }
+
+    bool set_row_cache(size_t cap_rows, std::string& err) {
+        if (cap_rows > PLE_DIRECT_CACHE_MAX || (cap_rows && (h_dir == INVALID_HANDLE_VALUE || rows_total > UINT32_MAX))) {
+            err = "unsupported PLE row cache capacity or table";
+            return false;
+        }
+        cache_map.clear();
+        cache_next = 0;
+        try {
+            cache_keys.assign(cap_rows, UINT32_MAX);
+            cache_data.resize(cap_rows * row_bytes);
+            cache_map.reserve(cap_rows);
+        } catch (const std::bad_alloc&) {
+            cache_keys.clear();
+            cache_data.clear();
+            cache_map.clear();
+            err = "failed to allocate a " + std::to_string(cap_rows) + "-row PLE cache";
+            return false;
+        }
+        return true;
+    }
+
+    size_t row_cache_rows() const { return cache_keys.size(); }
+
+    // Reads `rows[n]` (validated table row indices) into dst[n * row_bytes] using NO_BUFFERING.
+    bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool use_cache = true) {
+        if (stats) return read_batch<true>(rows, n, dst, err, use_cache);
+        return read_batch<false>(rows, n, dst, err, use_cache);
+    }
+
+    template<bool measure>
+    bool read_batch(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool use_cache) {
+        if (n == 0) return true;
+        if constexpr (measure) stats->rows += n;
+        io_failed = false;
+        io_err.clear();
+        // Freeze hits before collecting both blocks of each crossing miss.
+        const bool cached = use_cache && !cache_keys.empty();
+        std::vector<uint32_t> row_slots;
+        if (cached) row_slots.resize(n, UINT32_MAX);
+        std::vector<uint32_t> blocks_v;
+        blocks_v.reserve(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            int64_t r = rows[i];
+            if (r < 0 || (uint64_t)r >= rows_total) { err = "row index out of range"; return false; }
+            if (cached) {
+                auto it = cache_map.find((uint32_t)r);
+                if (it != cache_map.end()) {
+                    row_slots[i] = it->second;
+                    if constexpr (measure) ++stats->hits;
+                    continue;
+                }
+            }
+            uint64_t off = tensor_off + (uint64_t)r * row_bytes;
+            blocks_v.push_back((uint32_t)(off / alg));
+            if (off % alg + row_bytes > alg) blocks_v.push_back((uint32_t)(off / alg + 1));
+        }
+        std::sort(blocks_v.begin(), blocks_v.end());
+        blocks_v.erase(std::unique(blocks_v.begin(), blocks_v.end()), blocks_v.end());
+        if (!blocks_v.empty()) {
+            // 2. ensure arena
+            if (arena_blocks < blocks_v.size()) {
+                if (arena) { _aligned_free(arena); arena = nullptr; }
+                arena_blocks = blocks_v.size();
+                arena = (uint8_t*)_aligned_malloc(arena_blocks * (size_t)alg, alg);
+                if (!arena) {
+                    arena_blocks = 0;
+                    err = "failed to allocate direct-I/O arena";
+                    return false;
+                }
+            }
+            // Keep the extra I/O workers asleep for small decode/verify batches.
+            using Clock = std::chrono::steady_clock;
+            Clock::time_point start;
+            if constexpr (measure) start = Clock::now();
+            const bool bulk = blocks_v.size() >= 256;
+            const size_t participants = bulk ? workers.size() : small_workers;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                next_idx.store(0);
+                done_cnt.store(0);
+                gen++;
+                bulk_batch = bulk;
+                blocks = &blocks_v;
+                cv_work.notify_all();
+                if (bulk) cv_bulk.notify_all();
+            }
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_done.wait(lk, [&] { return done_cnt.load() == participants; });
+            }
+            if (io_failed) { err = io_err; return false; }
+            if constexpr (measure) {
+                stats->io_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                stats->blocks += blocks_v.size();
+                // Successful reads fill every unique block except the buffered EOF tail.
+                uint64_t last = uint64_t(blocks_v.back()) * alg;
+                stats->bytes += (blocks_v.size() - 1) * uint64_t(alg) + std::min<uint64_t>(alg, file_size - last);
+            }
+        }
+        // 3. assemble rows into the caller's (pinned) staging buffer; cache hits come
+        //    from the row cache, misses from the arena.
+        for (size_t i = 0; i < n; ++i) {
+            int64_t r = rows[i];
+            uint8_t* d = dst + i * row_bytes;
+            if (cached && row_slots[i] != UINT32_MAX) {
+                memcpy(d, cache_data.data() + (size_t)row_slots[i] * row_bytes, row_bytes);
+                continue;
+            }
+            uint64_t off = tensor_off + (uint64_t)r * row_bytes;
+            uint64_t b0 = off / alg;
+            size_t   in  = (size_t)(off % alg);
+            size_t   slot = (size_t)(std::lower_bound(blocks_v.begin(), blocks_v.end(), (uint32_t)b0) - blocks_v.begin());
+            const uint8_t* src = arena + slot * alg + in;
+            if (in + row_bytes <= alg) {
+                memcpy(d, src, row_bytes);
+            } else {
+                size_t first = alg - in;
+                memcpy(d, src, first);
+                memcpy(d + first, arena + (slot + 1) * alg, row_bytes - first);
+            }
+        }
+        // 4. insert this batch's misses only after every row was assembled, so cache
+        //    eviction can never overwrite a hit slot still pending in step 3.
+        if (cached) {
+            for (size_t i = 0; i < n; ++i) {
+                if (row_slots[i] != UINT32_MAX) continue;
+                uint32_t row = (uint32_t)rows[i];
+                if (cache_map.find(row) != cache_map.end()) continue;
+                uint32_t old = cache_keys[cache_next];
+                if (old != UINT32_MAX) cache_map.erase(old);
+                memcpy(cache_data.data() + cache_next * row_bytes, dst + i * row_bytes, row_bytes);
+                cache_keys[cache_next] = row;
+                cache_map.emplace(row, (uint32_t)cache_next);
+                cache_next = (cache_next + 1) % cache_keys.size();
+            }
+        }
+        return true;
+    }
+
 };
 
 #else  // !__linux__ && !_WIN32
 
 struct PleDirect {
     bool open(const std::string&, const PleGgufInfo&, std::string& err) {
-        err = "PLE direct I/O requires Linux (O_DIRECT) or Windows (unpinned MapViewOfFile)";
+        err = "PLE direct I/O requires Linux (O_DIRECT) or Windows (FILE_FLAG_NO_BUFFERING)";
         return false;
     }
     bool set_row_cache(size_t, std::string&) { return false; }

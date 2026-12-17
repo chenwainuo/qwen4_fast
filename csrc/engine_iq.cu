@@ -125,6 +125,14 @@ struct WinMmapUVA {
 #include <unistd.h>
 #endif
 
+#ifdef _MSC_VER
+// MSVC does not expose POSIX fseeko/ftello/off_t; map them to the 64-bit
+// Windows CRT equivalents so the same source compiles on Windows.
+#   define fseeko _fseeki64
+#   define ftello _ftelli64
+#   define off_t __int64
+#endif
+
 #include "model_format_iq.hpp"
 #include "ple_table_iq.hpp"
 #include "kernels_iq_sm86.cuh"
@@ -415,7 +423,7 @@ struct Qwen4IQEngine {
     int max_seq = 65536;
     int max_groups = 16384;
     bool qsa_packed_i8_prefill = false;
-    int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
+    int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4, 3=K8V4 (K INT8 + V INT4)
     int pf_chunk = 256;
     int max_verify_T = 8;
     int idx_batch = 64;
@@ -934,7 +942,7 @@ struct Qwen4IQEngine {
         const std::string& cvec_path,
         const std::string& exp_prof_path,
         int req_max_seq,
-        int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4
+        int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4, 3=k8v4
         int vram_reserve_mb,
         int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
         float cvec_scale,
@@ -1319,7 +1327,7 @@ struct Qwen4IQEngine {
         }
 
         // 4. Load PLE table: --ple-io ram (full zero-copy UVA pinned RAM, default)
-        //    or direct (Linux O_DIRECT: fd + bounded per-batch staging, page cache bypassed)
+        //    or direct (O_DIRECT / FILE_FLAG_NO_BUFFERING: bounded per-batch staging, page cache bypassed)
         {
             double tp = now_sec();
             PleGgufInfo pinfo;
@@ -1376,10 +1384,13 @@ struct Qwen4IQEngine {
                 }
                 ple_prefetch = prefetch_ple;
 #if defined(_WIN32)
-                printf("PLE %s table (%.2f GiB on disk) via Windows unpinned mmap: "
-                       "staging %.1f MiB/batch, 0.00 GiB pinned RAM (%.2fs)\n",
-                       ple_fmt_name(ple_fmt), pinfo.table_bytes / 1073741824.0,
+                printf("PLE %s table (%.2f GiB on disk) via direct I/O (NO_BUFFERING, alg %u B): "
+                       "staging %.1f MiB/batch, page cache bypassed, table NOT resident in RAM (%.2fs)\n",
+                       ple_fmt_name(ple_fmt), pinfo.table_bytes / 1073741824.0, ple_direct.alg,
                        ple_stage_rows * ple_row_bytes / 1048576.0, now_sec() - tp);
+                printf("PLE direct: row cache %zu rows (%.2f MiB data), prefetch %s\n",
+                       ple_cache_rows, ple_cache_rows * ple_row_bytes / 1048576.0,
+                       ple_prefetch ? "on" : "off");
 #else
                 printf("PLE %s table (%.2f GiB on disk) via direct I/O (fd %d, alg %u B): "
                        "staging %.1f MiB/batch, page cache bypassed, table NOT resident in RAM (%.2fs)\n",
@@ -1408,7 +1419,7 @@ struct Qwen4IQEngine {
                     if (mem_avail_kb && ple_bytes + (2ULL << 30) > mem_avail_kb * 1024ULL) {
                         fprintf(stderr,
                                 "ERROR: --ple-io ram needs %.2f GiB (+2 GiB headroom) for the PLE table but only "
-                                "%.2f GiB is available. Use --ple-io direct (Linux) or free memory.\n",
+                                "%.2f GiB is available. Use --ple-io direct or free memory.\n",
                                 ple_bytes / 1073741824.0, mem_avail_kb * 1024.0 / 1073741824.0);
                         std::exit(1);
                     }
@@ -1716,7 +1727,7 @@ struct Qwen4IQEngine {
         }
 
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-        const char* kv_str = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : "INT4");
+        const char* kv_str = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : (kv_mode == 3 ? "K8V4" : "INT4"));
         printf("Experts resident: %d/%d (%.1f%% VRAM = %.2f GiB, %s RAM = %.2f GiB, profile=%s%s) loaded in %.2fs\n",
                vram_experts, total_experts, 100.0 * vram_experts / total_experts,
                vram_exp_bytes / 1073741824.0,
@@ -1809,6 +1820,15 @@ struct Qwen4IQEngine {
                 size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
                 CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
+                CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
+                CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
+            } else if (kv_mode == 3) {
+                // K8V4: K stays INT8 (256 B per row-head), V packs to INT4 nibbles (128 B); both keep the 8-half scale layout.
+                size_t kb = (size_t)max_seq * 2 * 256 * sizeof(int8_t);
+                size_t vb = (size_t)max_seq * 2 * 128 * sizeof(uint8_t);
+                size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
+                CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
+                CUDA_CHECK(cudaMalloc(&d_v_cache[q], vb));
                 CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
                 CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
             } else {
@@ -2613,6 +2633,10 @@ struct Qwen4IQEngine {
                         d_part_O, d_part_m, d_part_l, nullptr, pos_imm, 1);
                 } else if (kv_mode == 1) {
                     k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                } else if (kv_mode == 3) {
+                    k_qsa_gqa8_f16tc_iq<3><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
                 } else {
@@ -3526,6 +3550,9 @@ struct Qwen4IQEngine {
             } else if (kv_mode == 1) {
                 k_qsa_kv_compact_commit_iq<1><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
                     d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+            } else if (kv_mode == 3) {
+                k_qsa_kv_compact_commit_iq<3><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
             } else {
                 k_qsa_kv_compact_commit_iq<2><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
                     d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
@@ -4203,6 +4230,7 @@ int main(int argc, char** argv) {
             if      (km == "bf16") kv_mode = 0;
             else if (km == "int8") kv_mode = 1;
             else if (km == "int4") kv_mode = 2;
+            else if (km == "k8v4") kv_mode = 3;
             else                   kv_mode = -1;
         }
     }
