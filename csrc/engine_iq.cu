@@ -3422,8 +3422,16 @@ struct Qwen4IQEngine {
             if (has_dflash && p + B > df_win_start) {
                 // PR #8/#6: commit chunk tail in place via tap_row0 (overlapping D2D copy was unsafe);
                 // cap at DF_SLIDING_WIN so each chunk commits its own window tail only.
-                int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
-                dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
+                const int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
+                // Split only a window straddling the projection boundary.
+                // Tap rows are relative to the full batch, KV positions are absolute.
+                constexpr int split = 4096;
+                if (skip < split && split < B) {
+                    dflash2_commit_ctx(split - skip, nullptr, p + skip, nullptr, skip);
+                    dflash2_commit_ctx(B - split, nullptr, p + split, nullptr, split);
+                } else {
+                    dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
+                }
             }
             cur_pos = p + B;
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
