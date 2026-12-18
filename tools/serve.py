@@ -3321,9 +3321,11 @@ def make_handler(ctx: ServerContext):
             content_dec = IncrementalDecoder(ctx.tokenizer)
             tool_ids: List[int] = []
             tool_calls_out: List[Dict[str, Any]] = []
-            held_stop_tail = ""
-            hit_stop_string = False
             hit_eos_token = False
+            stop_filter = StopSequenceFilter(stop_strings)
+            has_stops = bool(stop_filter.stops)
+            consumed = 0
+            gen = None
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
             finish_reason = ""
 
@@ -3340,75 +3342,58 @@ def make_handler(ctx: ServerContext):
                 })
 
             def emit_content(piece: str, final: bool = False) -> None:
-                nonlocal held_stop_tail, hit_stop_string
-                if hit_stop_string:
+                nonlocal just_left_think
+                if stop_filter.matched is not None:
                     return
-                if stop_strings:
-                    piece = held_stop_tail + piece
-                    held_stop_tail = ""
-                    cut = min((pos for ss in stop_strings if (pos := piece.find(ss)) >= 0), default=None)
-                    if cut is not None:
-                        piece = piece[:cut]
-                        hit_stop_string = True
-                    elif not final:
-                        # Only a suffix matching a proper stop prefix can span batches.
-                        hold = 0
-                        for ss in stop_strings:
-                            for k in range(min(len(ss) - 1, len(piece)), hold, -1):
-                                if piece.endswith(ss[:k]):
-                                    hold = k
-                                    break
-                        if hold:
-                            held_stop_tail, piece = piece[-hold:], piece[:-hold]
+                if just_left_think and piece:
+                    piece = piece.lstrip("\n")
+                    if piece:
+                        just_left_think = False
+                if piece or final:
+                    piece = stop_filter.feed(piece, final=final)
                 if piece:
                     emit_delta({"content": piece})
 
             ctx.begin_request()
             try:
                 s_temp, s_top_p, s_top_k, s_seed = sampling
-                for ev_type, payload in ctx.stream_reply(
+                gen = ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                     **(extra_reply_kw or {}),
-                ):
+                )
+                for ev_type, payload in gen:
                     if ev_type == "done":
                         stats = payload
                         break
                     if not client_alive or self._peer_closed():
                         # Client is gone: stop decoding instead of burning the rest of max_tokens.
                         break
-                    if hit_stop_string:
-                        # Drain remaining engine tokens cleanly so pipe stays synced
-                        continue
                     batch_think: List[int] = []
                     batch_content: List[int] = []
 
                     def flush_batches() -> None:
-                        nonlocal just_left_think
                         if batch_think:
                             piece = think_dec.push_many(batch_think)
                             batch_think.clear()
                             if piece:
                                 emit_delta({"reasoning_content": piece})
-                        if batch_content and not hit_stop_string:
+                        if batch_content and stop_filter.matched is None:
                             piece = content_dec.push_many(batch_content)
                             batch_content.clear()
-                            if just_left_think and piece:
-                                piece = piece.lstrip("\n")
-                                if piece:
-                                    just_left_think = False
                             if piece:
                                 emit_content(piece)
 
                     for tid in payload:
                         if not client_alive:
                             break
-                        if hit_stop_string:
-                            continue
+                        consumed += 1
                         if tid in ctx.stop_ids:
                             flush_batches()
                             emit_content(content_dec.flush(), final=True)
                             hit_eos_token = True
+                            if stop_filter.matched is not None:
+                                break
                             continue
                         if in_tool:
                             if tid == ctx.id_tc_end:
@@ -3432,8 +3417,11 @@ def make_handler(ctx: ServerContext):
                             continue
 
                         if tid == ctx.id_think_start:
-                            flush_batches()
-                            emit_content(content_dec.flush(), final=True)
+                            if not in_think:
+                                flush_batches()
+                                emit_content(content_dec.flush(), final=True)
+                                if stop_filter.matched is not None:
+                                    break
                             in_think = True
                             continue
                         if tid == ctx.id_think_end and in_think:
@@ -3448,18 +3436,29 @@ def make_handler(ctx: ServerContext):
                         if tid == ctx.id_tc_start:
                             flush_batches()
                             emit_content(content_dec.flush(), final=True)
+                            if stop_filter.matched is not None:
+                                break
                             in_tool = True
                             tool_ids.clear()
                             continue
 
                         if in_think:
                             batch_think.append(tid)
+                        elif has_stops:
+                            emit_content(content_dec.push(tid))
+                            if stop_filter.matched is not None:
+                                break
                         else:
                             batch_content.append(tid)
                     flush_batches()
+                    if stop_filter.matched is not None:
+                        break
 
                 # Flush decoders & unclosed tool call if any
-                if in_think:
+                if stop_filter.matched is not None:
+                    _close_generator(gen)
+                    gen = None
+                elif in_think:
                     rem = think_dec.flush()
                     if rem:
                         emit_delta({"reasoning_content": rem})
@@ -3480,10 +3479,14 @@ def make_handler(ctx: ServerContext):
                 else:
                     emit_content(content_dec.flush(), final=True)
 
-                comp_tokens = stats.get("completion_tokens", 0)
+                if stop_filter.matched is not None:
+                    comp_tokens = consumed
+                    stats = {**stats, "completion_tokens": comp_tokens}
+                else:
+                    comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls_out:
                     finish_reason = "tool_calls"
-                elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+                elif hit_eos_token or stop_filter.matched is not None or comp_tokens < max_tokens:
                     finish_reason = "stop"
                 else:
                     finish_reason = "length"
@@ -3526,7 +3529,10 @@ def make_handler(ctx: ServerContext):
                 if client_alive:
                     self._send_sse({"error": {"message": str(e), "type": "server_error"}})
             finally:
-                ctx.end_request(prompt_tok_count, stats, finish_reason)
+                try:
+                    _close_generator(gen)
+                finally:
+                    ctx.end_request(prompt_tok_count, stats, finish_reason)
 
         def _handle_non_stream(
             self,
@@ -3552,17 +3558,33 @@ def make_handler(ctx: ServerContext):
             cur_tool: List[int] = []
             hit_eos_token = False
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
+            stop_filter = StopSequenceFilter(stop_strings)
+            has_stops = bool(stop_filter.stops)
+            content_parts: List[str] = []
+            just_left_think = False
+            consumed = 0
+            content_dec = IncrementalDecoder(ctx.tokenizer) if has_stops else None
+            gen = None
+
+            def flush_content() -> bool:
+                if not has_stops:
+                    return False
+                piece = stop_filter.feed(content_dec.flush(), final=True)
+                if piece:
+                    content_parts.append(piece)
+                return stop_filter.matched is not None
 
             ended = False
             ctx.begin_request()
             try:
                 try:
                     s_temp, s_top_p, s_top_k, s_seed = sampling
-                    for ev_type, payload in ctx.stream_reply(
+                    gen = ctx.stream_reply(
                         prompt_ids, max_tokens, think_budget,
                         mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
                         **(extra_reply_kw or {}),
-                    ):
+                    )
+                    for ev_type, payload in gen:
                         if ev_type == "done":
                             stats = payload
                             break
@@ -3570,8 +3592,11 @@ def make_handler(ctx: ServerContext):
                             # Client is gone: stop decoding instead of burning the rest of max_tokens.
                             break
                         for tid in payload:
+                            consumed += 1
                             if tid in ctx.stop_ids:
                                 hit_eos_token = True
+                                if flush_content():
+                                    break
                                 continue
                             if in_tool:
                                 if tid == ctx.id_tc_end:
@@ -3582,40 +3607,57 @@ def make_handler(ctx: ServerContext):
                                     cur_tool.append(tid)
                                 continue
                             if tid == ctx.id_think_start:
+                                if not in_think and flush_content():
+                                    break
                                 in_think = True
                                 continue
                             if tid == ctx.id_think_end and in_think:
                                 in_think = False
+                                just_left_think = True
                                 continue
                             if tid == ctx.id_tc_start:
+                                if flush_content():
+                                    break
                                 in_tool = True
                                 cur_tool.clear()
                                 continue
                             if in_think:
                                 think_ids.append(tid)
+                            elif has_stops:
+                                piece = content_dec.push(tid)
+                                if just_left_think:
+                                    piece = piece.lstrip("\n")
+                                    just_left_think = not piece
+                                piece = stop_filter.feed(piece)
+                                if piece:
+                                    content_parts.append(piece)
+                                if stop_filter.matched is not None:
+                                    break
                             else:
                                 content_ids.append(tid)
+                        if stop_filter.matched is not None:
+                            break
                 except ValueError as e:
                     self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                     return
                 except Exception as e:
                     self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
                     return
+                finally:
+                    _close_generator(gen)
 
-                if cur_tool:
-                    tool_blocks.append(cur_tool)
-
+                hit_stop_string = stop_filter.matched is not None
+                if not hit_stop_string:
+                    if cur_tool:
+                        tool_blocks.append(cur_tool)
+                    if not in_think and not in_tool:
+                        flush_content()
+                        hit_stop_string = stop_filter.matched is not None
                 reasoning_text = ctx.tokenizer.decode(think_ids, skip_special_tokens=False).strip() if think_ids else ""
-                content_text = ctx.tokenizer.decode(content_ids, skip_special_tokens=False) if content_ids else ""
+                content_text = "".join(content_parts) if has_stops else (
+                    ctx.tokenizer.decode(content_ids, skip_special_tokens=False) if content_ids else "")
                 if reasoning_text:
                     content_text = content_text.lstrip("\n")
-
-                hit_stop_string = False
-                for ss in stop_strings:
-                    idx = content_text.find(ss)
-                    if idx != -1:
-                        content_text = content_text[:idx]
-                        hit_stop_string = True
 
                 tool_calls = []
                 for blk in tool_blocks:
@@ -3623,7 +3665,11 @@ def make_handler(ctx: ServerContext):
                     if parsed:
                         tool_calls.append(parsed)
 
-                comp_tokens = stats.get("completion_tokens", 0)
+                if hit_stop_string:
+                    comp_tokens = consumed
+                    stats = {**stats, "completion_tokens": comp_tokens}
+                else:
+                    comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls:
                     finish_reason = "tool_calls"
                 elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
