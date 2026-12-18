@@ -54,9 +54,22 @@ Invariants:
 ## Multi-phase replies
 
 A reply that takes two engine generations (a thinking budget forced a close, or
-the fork's B4 think-resume) sums both phases: `cache_n`, `prompt_n`,
-`prompt_ms` and `predicted_ms` cover everything spent to produce that one HTTP
-response.
+the fork's B4 think-resume) does **not** add the phases up for the token counts.
+Phase 2 re-prefills the same prompt plus phase-1 output, so summing would count
+the prompt twice and could push `cache_n` above `usage.prompt_tokens` (measured:
+`cache_n=57344` against a 28925-token prompt).
+
+Instead:
+
+* `cache_n`, `prompt_n` and `prompt_ms` describe the HTTP request's prompt, i.e.
+  phase 1. `cache_n + prompt_n == usage.prompt_tokens` and
+  `cached_tokens <= prompt_tokens` hold again.
+* `predicted_ms` is the sum of decode time over all phases.
+* `reprefill_ms` is the prefill time phase 2 and later spent re-prefilling, so
+  nothing is hidden; `phases` says how many generations the reply took.
+
+An engine that emits only one generation reports no `reprefill_ms`/`phases`
+keys at all.
 
 ## Engine protocol
 

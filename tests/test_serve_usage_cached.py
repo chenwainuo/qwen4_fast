@@ -10,14 +10,16 @@ exits with a fake stream_reply and assert:
      anthropic: usage.cache_read_input_tokens)
   * an engine that does not report the keys gets the fields OMITTED, never a
     fabricated 0; an honest 0 (cache miss / --no-prefix-cache) is reported.
-  * a reply served by two generations (thinking budget / think-resume) sums them.
+  * a reply served by two generations (thinking budget / think-resume) reports the
+    request-prompt counts (cache_n/prompt_n/prompt_ms) from phase 1, sums only
+    decode time, and surfaces the extra prefill as reprefill_ms + phases.
 """
 import io
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from tools.serve import ServerContext, _cache_details, make_handler
+from tools.serve import ServerContext, _cache_details, _cached_tokens, make_handler
 
 FULL = {"completion_tokens": 3, "prefill_tps": 1000.0, "decode_tps": 50.0, "avg_accept": 1.0,
         "reused": 4096, "prefilled": 512, "prefill_ms": 512.0, "decode_ms": 40.0}
@@ -175,7 +177,7 @@ class ChatUsage(unittest.TestCase):
         self.assertEqual(chunk["timings"]["cache_n"], 4096)
         self.assertNotIn("usage", chunk)
 
-    def test_two_generations_sum(self):
+    def test_two_generations_report_phase1_counts(self):
         ctx = ServerContext.__new__(ServerContext)
         ctx.max_seq, ctx.stop_ids = 4096, []
         ctx.id_think_start, ctx.id_think_end, ctx.id_tc_start = 601, 602, 501
@@ -193,11 +195,55 @@ class ChatUsage(unittest.TestCase):
         events = list(ctx._stream_reply_budgeted(
             [1, 2, 3], 64, (5, 0.0), "hybrid", 0.0, 1.0, 0, None))
         done = [payload for kind, payload in events if kind == "done"][-1]
-        self.assertEqual(done["reused"], 4096 + 4608)
-        self.assertEqual(done["prefilled"], 512 + 0)
-        self.assertEqual(done["prefill_ms"], 522.0)
+        # phase 2 re-prefills the same prompt plus phase-1 output, so its counts
+        # must not be added on top of phase 1's.
+        self.assertEqual(done["reused"], 4096)
+        self.assertEqual(done["prefilled"], 512)
+        self.assertEqual(done["prefill_ms"], 512.0)
+        self.assertEqual(done["reprefill_ms"], 10.0)
+        self.assertEqual(done["phases"], 2)
         self.assertEqual(done["decode_ms"], 45.0)
-        self.assertEqual(_cache_details(done)["cache_n"], 8704)
+        self.assertEqual(_cache_details(done)["cache_n"], 4096)
+        self.assertEqual(_cache_details(done)["prompt_n"], 512)
+        self.assertEqual(_cache_details(done)["phases"], 2)
+
+    def test_multi_phase_cache_stays_within_prompt_tokens(self):
+        """Real-machine shape: 28925-token prompt, both phases reuse 28672."""
+        ctx = ServerContext.__new__(ServerContext)
+        ctx.max_seq, ctx.stop_ids = 4096, []
+        ctx.id_think_start, ctx.id_think_end, ctx.id_tc_start = 601, 602, 501
+        ctx.think_close_note_ids, ctx.thinking_loop_note_ids = [8], [9]
+        ctx.thinking_loop_guard, ctx.thinking_answer_reserve = False, 0
+        ctx._temp_explicit = True
+        prompt_tokens = 28925
+        phase1 = [("tokens", [601] + ids("think")), ("done", {**FULL, "reused": 28672, "prefilled": 253})]
+        phase2 = [("tokens", ids("ans") + [602]), ("done",
+                   {**FULL, "reused": 28672, "prefilled": 457, "prefill_ms": 300.0})]
+        ctx.worker = Mock()
+        ctx.worker.stream_tokens.side_effect = [(ev for ev in phase1), (ev for ev in phase2)]
+        events = list(ctx._stream_reply_budgeted(
+            [1, 2, 3], 384, (5, 0.0), "hybrid", 0.0, 1.0, 0, None))
+        done = [payload for kind, payload in events if kind == "done"][-1]
+        timings = _cache_details(done)
+        self.assertEqual(timings["cache_n"], 28672)
+        self.assertEqual(timings["prompt_n"], 253)
+        self.assertEqual(timings["cache_n"] + timings["prompt_n"], prompt_tokens)
+        self.assertLessEqual(timings["cache_n"], prompt_tokens)
+        self.assertEqual(_cached_tokens(done), 28672)
+        self.assertEqual(timings["reprefill_ms"], 300.0)
+
+    def test_two_phase_usage_cached_tokens_is_a_subset_of_prompt(self):
+        # chat_sync sends a 4608-token prompt; 4096 reused + 512 prefilled == 4608.
+        merged = {**FULL, "reprefill_ms": 300.0, "phases": 2}
+        ctx = make_ctx([merged])
+        resp = chat_sync(ctx)
+        cached = resp["usage"]["prompt_tokens_details"]["cached_tokens"]
+        self.assertEqual(cached, 4096)
+        self.assertLessEqual(cached, resp["usage"]["prompt_tokens"])
+        self.assertEqual(resp["timings"]["cache_n"], cached)
+        self.assertEqual(resp["timings"]["cache_n"] + resp["timings"]["prompt_n"],
+                         resp["usage"]["prompt_tokens"])
+        self.assertEqual(resp["timings"]["phases"], 2)
 
 
 class OtherApis(unittest.TestCase):

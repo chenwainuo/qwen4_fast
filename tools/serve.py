@@ -1361,7 +1361,11 @@ def _cache_details(stats: Dict[str, Any]) -> Dict[str, Any]:
     prompt_n : prompt tokens actually prefilled
     prompt_ms / predicted_ms : engine-side prefill / decode time for this
     request (queue wait in front of the single engine lock is NOT included).
-    Keys are only present when the engine reported them."""
+    reprefill_ms / phases : multi-phase replies (a thinking budget forced a
+    close) re-prefill the same prompt plus phase-1 output; cache_n, prompt_n and
+    prompt_ms stay phase 1 so they describe the request's prompt, and the extra
+    prefill time lands in reprefill_ms with phases telling how many generations
+    the reply took. Keys are only present when the engine reported them."""
     out: Dict[str, Any] = {}
     if "reused" in stats:
         out["cache_n"] = int(stats.get("reused") or 0)
@@ -1371,6 +1375,10 @@ def _cache_details(stats: Dict[str, Any]) -> Dict[str, Any]:
         out["prompt_ms"] = round(float(stats.get("prefill_ms") or 0.0), 2)
     if "decode_ms" in stats:
         out["predicted_ms"] = round(float(stats.get("decode_ms") or 0.0), 2)
+    if "reprefill_ms" in stats:
+        out["reprefill_ms"] = round(float(stats.get("reprefill_ms") or 0.0), 2)
+    if "phases" in stats:
+        out["phases"] = int(stats.get("phases") or 0)
     return out
 
 
@@ -1797,9 +1805,19 @@ class ServerContext:
             "decode_tps": (n_gen / dec_sec) if dec_sec > 0.0 else 0.0,
             "avg_accept": sum(n * float(st.get("avg_accept", 1.0)) for n, st in phases) / n_gen,
         }
-        for key in ("reused", "prefilled", "prefill_ms", "decode_ms"):
-            if all(key in st for _, st in phases):
-                done[key] = sum(float(st.get(key) or 0.0) for _, st in phases)
+        # The counts describe the HTTP request's prompt, which is phase 1: later
+        # phases re-prefill that same prompt plus phase-1 output, so summing would
+        # double-count against usage.prompt_tokens (cache_n could exceed it).
+        # Their prefill time is reported separately as reprefill_ms.
+        if all("reused" in st for _, st in phases):
+            done["reused"] = int(st_first.get("reused") or 0)
+            done["prefilled"] = int(st_first.get("prefilled") or 0)
+        if all("prefill_ms" in st for _, st in phases):
+            done["prefill_ms"] = float(st_first.get("prefill_ms") or 0.0)
+            done["reprefill_ms"] = sum(float(st.get("prefill_ms") or 0.0) for _, st in phases[1:])
+        if all("decode_ms" in st for _, st in phases):
+            done["decode_ms"] = sum(float(st.get("decode_ms") or 0.0) for _, st in phases)
+        done["phases"] = len(phases)
         yield ("done", done)
 
     def encode_chat(
