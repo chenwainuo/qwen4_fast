@@ -18,6 +18,7 @@ def wire(ctx, request: bytes) -> bytes:
     out = io.BytesIO()
     handler_cls = serve.make_handler(ctx)
     handler = handler_cls.__new__(handler_cls)
+    handler.server = SimpleNamespace(server_port=80)
     handler.client_address = ("127.0.0.1", 12345)
     handler.rfile = io.BytesIO(request)
     handler.wfile = out
@@ -38,7 +39,7 @@ def make_ctx():
 
 
 def post(path: str, headers: bytes, body: bytes = b"") -> bytes:
-    return f"POST {path} HTTP/1.1\r\nHost: test\r\n".encode() + headers + b"\r\n" + body
+    return f"POST {path} HTTP/1.1\r\nHost: localhost\r\n".encode() + headers + b"\r\n" + body
 
 
 class PostFramingTests(unittest.TestCase):
@@ -117,7 +118,7 @@ class PostFramingTests(unittest.TestCase):
         for method in (b"GET", b"OPTIONS"):
             for clen_hdr in (b"Content-Length: 0\r\nContent-Length: 5\r\n", b"Content-Length: 5, 6\r\n"):
                 with self.subTest(method=method, hdr=clen_hdr):
-                    req = method + b" /health HTTP/1.1\r\nHost: test\r\n" + clen_hdr + b"\r\n"
+                    req = method + b" /health HTTP/1.1\r\nHost: localhost\r\n" + clen_hdr + b"\r\n"
                     out = wire(make_ctx(), req)
                     self.assertEqual(statuses(out), [400])
                     self.assertIn(b"Connection: close", out)

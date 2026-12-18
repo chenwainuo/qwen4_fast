@@ -118,11 +118,30 @@ def _load_json(path: Path) -> Dict[str, Any]:
         return {}
 
 
-def _save_json(path: Path, data: Dict[str, Any]) -> None:
+def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _write_config(path: Path, text: str) -> None:
+    path = path.resolve()
+    data = text.encode("utf-8")
+    if path.exists():
+        old = path.read_bytes()
+        if old == data:
+            return
+        _atomic_write(path.with_name(path.name + ".bak"), old)
+    _atomic_write(path, data)
+
+
+def _save_json(path: Path, data: Dict[str, Any]) -> None:
+    _atomic_write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
 def _refresh_tool_path() -> None:
@@ -165,6 +184,8 @@ def _ensure_api_token() -> str:
     st = _load_json(STATE_FILE)
     tok = st.get("phone_api_key")
     if isinstance(tok, str) and len(tok) >= 16:
+        if os.name != "nt":
+            STATE_FILE.chmod(0o600)
         return tok
     tok = "sk-qwen4-" + secrets.token_hex(12)
     st["phone_api_key"] = tok
@@ -259,28 +280,34 @@ def resolve_project_dir(raw_name: str, repo_root: Path) -> Path:
     return target
 
 
-def _safe_load_json_with_backup(path: Path) -> Dict[str, Any]:
-    """Load JSON safely; if user's file is invalid JSON, back up to .bak before returning {}."""
+def _load_config(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception as e:
-        bak = path.with_name(path.name + ".bak")
-        shutil.copy2(path, bak)
-        print(f"  WARNING: {path} had invalid JSON ({e}); backed up to {bak} before updating.", flush=True)
-        return {}
+        if isinstance(data, dict):
+            return data
+    except (UnicodeError, json.JSONDecodeError):
+        pass
+    print(f"  WARNING: Invalid JSON object in {path}. Saving .bak before updating.", flush=True)
+    return {}
 
 
 def _upsert_toml_section(text: str, section_hdr: str, body_lines: List[str]) -> str:
     """Replace an existing [section] block or append cleanly without touching other TOML sections."""
     pattern = re.compile(
-        r"(?ms)^" + re.escape(section_hdr) + r"\s*\n.*?(?=^\[|\Z)"
+        r"(?ms)^[ \t]*" + re.escape(section_hdr) + r"[ \t]*(?:#[^\n]*)?$(.*?)(?=^[ \t]*\[|\Z)"
     )
     new_block = section_hdr + "\n" + "\n".join(body_lines) + "\n"
-    if pattern.search(text):
-        return pattern.sub(new_block + "\n", text, count=1)
+    match = pattern.search(text)
+    if match:
+        body = match[1]
+        for line in body_lines:
+            key = re.escape(line.split("=", 1)[0].strip())
+            body, count = re.subn(r"(?m)^[ \t]*" + key + r"[ \t]*=.*$", lambda _: line, body, count=1)
+            if not count:
+                body = body.rstrip() + "\n" + line + "\n"
+        return text[:match.start(1)] + body + text[match.end():]
     sep = "\n\n" if text.strip() else ""
     return text.rstrip() + sep + "# Managed by qwen4_fast\n" + new_block
 
@@ -294,7 +321,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
 
     if harness == "opencode":
         oc_path = project_dir / "opencode.json"
-        oc_cfg = _safe_load_json_with_backup(oc_path)
+        oc_cfg = _load_config(oc_path)
         oc_cfg.setdefault("$schema", "https://opencode.ai/config.json")
         oc_cfg["model"] = f"qwen4_fast/{MODEL_ID}"
         provs = oc_cfg.setdefault("provider", {})
@@ -320,14 +347,14 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
                 }
             },
         }
-        oc_path.write_text(json.dumps(oc_cfg, indent=2) + "\n", encoding="utf-8")
+        _write_config(oc_path, json.dumps(oc_cfg, indent=2) + "\n")
         created.append(str(oc_path))
 
     elif harness == "pi":
         pi_dir = Path.home() / ".pi" / "agent"
         pi_dir.mkdir(parents=True, exist_ok=True)
         models_path = pi_dir / "models.json"
-        existing = _safe_load_json_with_backup(models_path)
+        existing = _load_config(models_path)
         existing.setdefault("$schema", "https://pi.dev/schemas/models.schema.json")
         providers = existing.setdefault("providers", {})
         if not isinstance(providers, dict):
@@ -350,7 +377,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
                 }
             ],
         }
-        models_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+        _write_config(models_path, json.dumps(existing, indent=2) + "\n")
         created.append(str(models_path))
 
     elif harness in ("claude", "happy"):
@@ -358,7 +385,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         claude_dir = project_dir / ".claude"
         claude_dir.mkdir(parents=True, exist_ok=True)
         settings_p = claude_dir / "settings.local.json"
-        cfg = _safe_load_json_with_backup(settings_p)
+        cfg = _load_config(settings_p)
         env_blk = cfg.setdefault("env", {})
         if not isinstance(env_blk, dict):
             env_blk = {}
@@ -377,19 +404,19 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx_window),
             "API_TIMEOUT_MS": "600000",
         })
-        settings_p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        _write_config(settings_p, json.dumps(cfg, indent=2) + "\n")
         created.append(str(settings_p))
 
         # Seed hasCompletedOnboarding=true in ~/.claude.json only if missing (avoids cloud OAuth wall)
         user_claude = Path.home() / ".claude.json"
         if not user_claude.exists():
-            user_claude.write_text(json.dumps({"hasCompletedOnboarding": True}, indent=2) + "\n", encoding="utf-8")
+            _write_config(user_claude, json.dumps({"hasCompletedOnboarding": True}, indent=2) + "\n")
             created.append(str(user_claude))
         else:
-            uc = _safe_load_json_with_backup(user_claude)
+            uc = _load_config(user_claude)
             if not uc.get("hasCompletedOnboarding"):
                 uc["hasCompletedOnboarding"] = True
-                user_claude.write_text(json.dumps(uc, indent=2) + "\n", encoding="utf-8")
+                _write_config(user_claude, json.dumps(uc, indent=2) + "\n")
                 created.append(str(user_claude))
 
     elif harness == "codex":
@@ -409,15 +436,15 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             f'model = "{MODEL_ID}"',
             'model_provider = "qwen4_fast"',
         ])
-        cfg_path.write_text(txt, encoding="utf-8")
+        _write_config(cfg_path, txt)
         created.append(str(cfg_path))
 
         proj_codex = project_dir / ".codex"
         proj_codex.mkdir(parents=True, exist_ok=True)
         proj_cfg = proj_codex / "config.toml"
         proj_txt = proj_cfg.read_text(encoding="utf-8") if proj_cfg.exists() else ""
-        if "profile =" not in proj_txt:
-            proj_cfg.write_text('profile = "qwen4_fast"\n' + proj_txt, encoding="utf-8")
+        if not re.search(r'(?m)^[ \t]*profile\s*=', proj_txt):
+            _write_config(proj_cfg, 'profile = "qwen4_fast"\n' + proj_txt)
             created.append(str(proj_cfg))
 
     elif harness == "hermes":
@@ -425,20 +452,17 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         hermes_dir.mkdir(parents=True, exist_ok=True)
         cfg_path = hermes_dir / "config.yaml"
         if not cfg_path.exists():
-            cfg_path.write_text(
+            _write_config(cfg_path,
                 "# Generated by qwen4_fast\n"
                 "model:\n"
                 f"  default: {MODEL_ID}\n"
                 "  provider: custom\n"
                 f"  base_url: {base_url}\n"
                 "  api_key: local\n",
-                encoding="utf-8",
             )
             created.append(str(cfg_path))
         else:
             # Safe backup + update only the top-level `model:` block while preserving gateway/telegram keys!
-            bak = cfg_path.with_name("config.yaml.bak")
-            shutil.copy2(cfg_path, bak)
             raw = cfg_path.read_text(encoding="utf-8")
             model_block = (
                 "model:\n"
@@ -448,27 +472,26 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
                 "  api_key: local\n"
             )
             if re.search(r"(?m)^model:\s*$", raw):
-                updated = re.sub(r"(?ms)^model:\s*\n(?:[ \t]+.*\n)*", model_block, raw, count=1)
+                updated = re.sub(r"(?m)^model:[ \t]*\n(?:[ \t]+.*(?:\n|$))*", model_block, raw, count=1)
             else:
                 updated = raw.rstrip() + "\n\n" + model_block
-            cfg_path.write_text(updated, encoding="utf-8")
-            created.append(f"{cfg_path} (backup -> {bak.name})")
+            _write_config(cfg_path, updated)
+            created.append(str(cfg_path))
 
     elif harness == "openclaude":
         env_path = project_dir / ".env.qwen4_fast"
-        env_path.write_text(
+        _write_config(env_path,
             f"OPENAI_BASE_URL={base_url}\n"
             "OPENAI_API_KEY=local\n"
             f"OPENAI_MODEL={MODEL_ID}\n"
             f"ANTHROPIC_BASE_URL={root_url}\n"
             "ANTHROPIC_AUTH_TOKEN=local\n",
-            encoding="utf-8",
         )
         created.append(str(env_path))
 
     elif harness in ("cline", "api"):
         guide = project_dir / "CLIENT_SETUP.txt"
-        guide.write_text(
+        _write_config(guide,
             "=== qwen4_fast Local Endpoints ===\n"
             f"OpenAI / Cline / Cursor Base URL : {base_url}\n"
             f"Anthropic (/v1/messages) Base URL: {root_url}\n"
@@ -480,7 +503,6 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             f"  Base URL     -> {base_url}\n"
             "  API Key      -> local\n"
             f"  Model ID     -> {MODEL_ID}\n",
-            encoding="utf-8",
         )
         created.append(str(guide))
 
@@ -610,7 +632,9 @@ def probe_qwen4_health(host: str, port: int, timeout: float = 1.5) -> Tuple[str,
     Probe http://<host>:<port>/health.
     Returns ('qwen4_fast', data), ('other', {}), or ('free', {}).
     """
-    check_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    check_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    if ":" in check_host:
+        check_host = f"[{check_host}]"
     url = f"http://{check_host}:{port}/health"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
@@ -868,8 +892,6 @@ def start_or_reuse_daemon(
     ]
     if prec_flag in ("--fp4", "--fp6"):
         serve_cmd.append(prec_flag)
-    if api_key:
-        serve_cmd.extend(["--api-key", api_key])
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     log_f = open(SERVER_LOG, "w", encoding="utf-8")
@@ -878,6 +900,8 @@ def start_or_reuse_daemon(
         "stderr": subprocess.STDOUT,
         "stdin": subprocess.DEVNULL,
     }
+    if api_key:
+        popen_kw["env"] = dict(os.environ, QWEN4_API_KEY=api_key)
     if os.name == "nt":
         popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0)
     else:
@@ -919,7 +943,6 @@ def start_or_reuse_daemon(
                 "track": cur_data.get("track", track),
                 "max_seq": int(cur_data.get("max_seq") or 65536),
                 "models_dir": models_dir,
-                "api_key": api_key,
             })
             return port, cur_data, True
         time.sleep(0.4)
@@ -1726,7 +1749,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     if resolve_info.get("manifest_verified"):
         c_bytes = int(resolve_info.get("cached_bytes") or 0)
         sz_str = f"{c_bytes / (1024 ** 3):.2f} GiB" if c_bytes > 0 else "complete"
-        rows.append(("Weights Cache", f"✓ {w_track} verified ({sz_str})"))
+        rows.append(("Weights Cache", f"✓ {w_track} sizes match ({sz_str})"))
     elif resolve_info.get("cached"):
         rows.append(("Weights Cache", f"✓ {w_track} core files present (manifest unverified)"))
     else:

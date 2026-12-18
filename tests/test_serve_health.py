@@ -20,9 +20,10 @@ class HealthExposureTests(unittest.TestCase):
         wire = io.BytesIO()
         handler_cls = serve.make_handler(ctx)
         handler = handler_cls.__new__(handler_cls)
+        handler.server = SimpleNamespace(server_port=80)
         handler.client_address = (address, 12345)
         handler.rfile = io.BytesIO(
-            f"GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n".encode()
+            f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n".encode()
             + headers
             + b"\r\n"
         )

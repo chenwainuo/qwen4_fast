@@ -3311,7 +3311,13 @@
       };
     }
     async function streamChat(payload, signal, cb) {
-      const resp = await fetch('/v1/chat/completions', { method: 'POST', headers: authHeaders(true), signal, body: JSON.stringify(payload) });
+      const body = JSON.stringify(payload);
+      if (new Blob([body]).size > 64 * 1024 * 1024) {
+        const e = new Error('Message and encoded attachments exceed 64 MiB. Remove an attachment or shorten the conversation.');
+        e.noRetry = true;
+        throw e;
+      }
+      const resp = await fetch('/v1/chat/completions', { method: 'POST', headers: authHeaders(true), signal, body });
       if (resp.status === 401 || resp.status === 403) {
         let msg = 'Unauthorized — reopen the link printed by qwen4 --phone';
         try { const j = await resp.json(); if (resp.status === 403 && j && j.error && /origin/i.test(j.error.message || '')) msg = 'Blocked by server origin policy (open the UI from the server URL)'; } catch {}
