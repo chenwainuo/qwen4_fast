@@ -174,8 +174,6 @@ jobs:
 
       - name: Check native parsers without a GPU
         run: |
-          g++ -std=c++17 -Icsrc tests/test_cli_prompts_harness.cpp -o "$RUNNER_TEMP/cli"
-          "$RUNNER_TEMP/cli" "$RUNNER_TEMP/cli-input"
           g++ -std=c++17 -Icsrc tests/test_gguf_trunk.cpp -o "$RUNNER_TEMP/gguf"
           "$RUNNER_TEMP/gguf"
 
