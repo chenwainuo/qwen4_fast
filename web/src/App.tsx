@@ -190,8 +190,8 @@ export default function App() {
                   <h3>Why NVFP4 / UD-IQ4_XS / IQ3_XXS?</h3>
                   <p>
                     On 32 GB Blackwell, default <span className="mono">--fp6</span> keeps MXFP6 attention, MXFP8 shared
-                    weights, exact BF16 <span className="mono">lm_head</span>, and Wave 23.4 zero-loss{' '}
-                    <span className="mono">W4A8</span> prefill (GSM8K-200: 98.5% vs 99.0% BF16 ref; Chat KLD: 0.0319).
+                    weights, exact BF16 <span className="mono">lm_head</span>, and Wave 23.4{' '}
+                    <span className="mono">W4A8</span> prefill (GSM8K-200 191/200, 95.5% on --fp6).
                     On 24–48 GB GPUs, the installer defaults to 4-bit <span className="mono">Unsloth UD-IQ4_XS</span>{' '}
                     (95.1% HE-164, 100% experts in 24 GB VRAM).
                   </p>

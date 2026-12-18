@@ -15,6 +15,8 @@ __pycache__/
 .env
 *api_key*
 *secret*
+!tests/test_*secret*.py
+!tests/test_*api_key*.py
 reference/
 models/
 models_hf/

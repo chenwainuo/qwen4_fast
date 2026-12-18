@@ -20,16 +20,17 @@ jobs:
   lint-and-test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
       - name: Syntax-check shell installers (install.sh & deploy.sh)
         run: |
           set -euo pipefail
-          bash -n install.sh deploy.sh
+          bash -n install.sh
+          bash -n deploy.sh
           grep -qE '^main "\$@"$' install.sh
 
       - name: Syntax-check PowerShell installer (deploy.ps1)
@@ -171,10 +172,15 @@ jobs:
           python3 -m unittest discover -s tests -v
           python3 tools/test_thinking_budget.py
 
+      - name: Check native parsers without a GPU
+        run: |
+          g++ -std=c++17 -Icsrc tests/test_gguf_trunk.cpp -o "$RUNNER_TEMP/gguf"
+          "$RUNNER_TEMP/gguf"
+
   build-macos-metal:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build Apple Silicon Metal 3.1 engine (qwen4_fast_metal)
         run: |
@@ -183,3 +189,33 @@ jobs:
           file ./qwen4_fast_metal
           file ./qwen4_fast_metal | grep -q "arm64"
           ls -lh ./qwen4_fast_metal
+
+  build-cuda:
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Compile CUDA engines and inspect kernel stacks
+        shell: bash
+        run: |
+          nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_86 csrc/engine_iq.cu -lcublas -o iq
+          nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_120a -Xcompiler -fopenmp csrc/engine.cu -lcublasLt -o blackwell
+          nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_86 tests/test_moe_t1.cu -o check_moe
+          for binary in iq blackwell; do
+            cuobjdump --dump-resource-usage "$binary" > "$binary.resources"
+            awk '/Function /{name=$0} /STACK:[1-9]/{print name, $0}' "$binary.resources"
+          done
+          awk '/Function /{t1=/k_moe_gu_silu_q8_t1/}
+               t1 && /STACK:/{seen++; if (!/STACK:0 /) bad++}
+               END{exit (!seen || bad)}' iq.resources
+
+  build-web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - working-directory: web
+        run: npm ci && npx --no-install tsc --noEmit && npm run build
