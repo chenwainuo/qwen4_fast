@@ -3,7 +3,7 @@
 .SYNOPSIS
   One-line Windows setup & launcher for qwen4_fast (RTX 3060 / 3080 Ti / 3090 / 40xx / 50xx / A100 / H100).
   Run in PowerShell:
-    irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex
+    irm https://raw.githubusercontent.com/skygunner/qwen4_fast/main/deploy.ps1 | iex
 
 .DESCRIPTION
   Fast, resumable, zero-double-download Windows onboarding:
@@ -39,6 +39,7 @@ function Read-StateBinaryTag([string]$StatePath) {
         $raw = Get-Content -Path $StatePath -Raw -Encoding UTF8
         if (-not $raw -or -not $raw.Trim()) { return "" }
         $obj = $raw | ConvertFrom-Json
+        if ($obj.binary_release_repo -ne "$RepoOwner/$RepoName") { return "" }
         if ($obj -and $obj.PSObject.Properties["binary_release_tag"] -and $obj.binary_release_tag) {
             return ([string]$obj.binary_release_tag).Trim()
         }
@@ -62,6 +63,7 @@ function Write-StateBinaryTag([string]$StatePath, [string]$Tag) {
     if (-not $obj -or ($obj -isnot [PSCustomObject])) {
         $obj = [PSCustomObject]@{}
     }
+    $obj | Add-Member -NotePropertyName "binary_release_repo" -NotePropertyValue "$RepoOwner/$RepoName" -Force
     $obj | Add-Member -NotePropertyName "binary_release_tag" -NotePropertyValue $Tag -Force
     $json = ($obj | ConvertTo-Json -Depth 10) + "`n"
     $tmp = "$StatePath.tmp"
@@ -126,8 +128,7 @@ function Resolve-LatestRelease([string]$Owner, [string]$Name, [string]$PinnedTag
 function Verify-ReleaseSha256($ReleaseInfo, [string]$AssetName, [string]$LocalFile) {
     $tagLabel = if ($ReleaseInfo.Tag) { $ReleaseInfo.Tag } else { "latest" }
     if ($ReleaseInfo.HasSumsKnown -and (-not $ReleaseInfo.SumsUrl)) {
-        Write-Host "  WARNING: Release $tagLabel does not include SHA256SUMS.txt (older release); skipping SHA-256 verification." -ForegroundColor Yellow
-        return
+        throw "Missing SHA256SUMS.txt for $tagLabel."
     }
     $sumsUrl = $ReleaseInfo.SumsUrl
     $sumsText = $null
@@ -141,14 +142,6 @@ function Verify-ReleaseSha256($ReleaseInfo, [string]$AssetName, [string]$LocalFi
             $sumsText = [string]$resp.Content
         }
     } catch {
-        $statusCode = $null
-        if ($_.Exception -and $_.Exception.Response) {
-            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
-        }
-        if ($statusCode -eq 404) {
-            Write-Host "  WARNING: Release $tagLabel lacks SHA256SUMS.txt (older release); skipping SHA-256 verification." -ForegroundColor Yellow
-            return
-        }
         throw "SHA-256 verification failed: could not download SHA256SUMS.txt from $sumsUrl ($($_.Exception.Message))."
     } finally {
         $ProgressPreference = $savedProg
@@ -190,7 +183,7 @@ function Backup-AndSwapFile([string]$SrcFile, [string]$DestFile) {
     Move-Item -Path $SrcFile -Destination $DestFile -Force
 }
 
-$RepoOwner    = if ($env:QWEN4_REPO_OWNER) { $env:QWEN4_REPO_OWNER } else { "chenwainuo" }
+$RepoOwner    = if ($env:QWEN4_REPO_OWNER) { $env:QWEN4_REPO_OWNER } else { "skygunner" }
 $RepoName     = if ($env:QWEN4_REPO_NAME)  { $env:QWEN4_REPO_NAME }  else { "qwen4_fast" }
 $HfRepo       = if ($env:QWEN4_HF_REPO)    { $env:QWEN4_HF_REPO }    else { "chenwainuo/Qwen4-35B-A3B-qwen4_fast" }
 $InstallDir   = if ($env:QWEN4_DIR)        { $env:QWEN4_DIR }        else { Join-Path $HOME "qwen4_fast" }

@@ -11,6 +11,7 @@ def raw_request(ctx, request: bytes) -> bytes:
     wire = io.BytesIO()
     handler_cls = serve.make_handler(ctx)
     handler = handler_cls.__new__(handler_cls)
+    handler.server = SimpleNamespace(server_port=80)
     handler.client_address = ("127.0.0.1", 12345)
     handler.rfile = io.BytesIO(request)
     handler.wfile = wire
@@ -26,7 +27,7 @@ def make_ctx():
 
 class GenerationBodyLimitTests(unittest.TestCase):
     def post(self, path, clen, body=b""):
-        req = f"POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {clen}\r\n\r\n".encode() + body
+        req = f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {clen}\r\n\r\n".encode() + body
         wire = raw_request(make_ctx(), req)
         head, _, payload = wire.partition(b"\r\n\r\n")
         return int(head.split()[1]), head, payload
