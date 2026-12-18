@@ -22,20 +22,20 @@ One line installs a native build for your NVIDIA GPU or Mac, tuned to balance sp
 
 **Linux & macOS (Apple Silicon Metal 3.1):**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/skygunner/qwen4_fast/main/install.sh | bash
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex
+irm https://raw.githubusercontent.com/skygunner/qwen4_fast/main/deploy.ps1 | iex
 ```
 
 **Zero PyTorch, zero CUDA Toolkit needed:** auto-detects your GPU or Mac unified memory, fetches **SHA-256 verified** prebuilt native binaries (`12 MiB` Linux fatbin, `0.13 MiB` macOS arm64 binary, or self-contained Windows zip with CUDA DLLs), downloads Apache-2.0 weights via **`hf_xet` direct chunked transfer** with a live aggregate ETA bar into a **shared `~/.qwen4_fast/models` cache** (never downloads twice), and launches **OpenCode** or the built-in browser UI (`http://127.0.0.1:8080`).
 
 ### Why `qwen4_fast`?
 
-- **100% Bit-Exact `0`-Diff Speculation:** Native 5-layer `DFlash2` block-diffusion drafting + `SamLookup` Suffix Automaton burst editing (`14.07×` edit accept on Mac, up to `52.8×` on CUDA), plus mathematically exact speculative sampling (`temperature`, `top_p`, `top_k`, `seed`).
-- **One Repo, Every Consumer Tier (8 GB to 48 GB + Mac):** Blackwell `sm_120a` `NVFP4+MXFP6` with exact BF16 `lm_head` and Wave 23.4 `cuBLASLt` + `W4A8`/`W4A4` prefill (up to `31.3K–37.7K tok/s` even at `400 W`), **4-bit `Unsloth UD-IQ4_XS`** default on `24–48 GB` cards (`100%` experts in 24 GB VRAM), zero-spill calibrated `GSQ-RCO-IQ3_XXS` on `12–16 GB` and **`8 GB`** GPUs (Wave 12.5 hybrid CPU AVX2+PCIe cold-expert co-execution hitting `154.4–176.4 tok/s` on RTX 3070 8 GB), and Apple Silicon **Metal 3.1** with NVMe-streamed PLE + pre-warmed `1,536`-slot LRU (`16 GB+`).
+- **Speculative decoding** Native 5-layer `DFlash2` block-diffusion drafting + `SamLookup` Suffix Automaton burst editing, plus mathematically exact speculative sampling (`temperature`, `top_p`, `top_k`, `seed`).
+- **One Repo, Every Consumer Tier (8 GB to 48 GB + Mac):** Blackwell `sm_120a` `NVFP4+MXFP6` with exact BF16 `lm_head` and Wave 23.4 `cuBLASLt` + `W4A8`/`W4A4` prefill (up to `31.3K–37.7K tok/s` even at `400 W`), **4-bit `Unsloth UD-IQ4_XS`** default on `24–48 GB` cards (`100%` experts in 24 GB VRAM), `GSQ-RCO-IQ3_XXS` on `12–16 GB` and **`8 GB`** GPUs (Wave 12.5 hybrid CPU AVX2+PCIe cold-expert co-execution hitting `154.4–176.4 tok/s` on RTX 3070 8 GB), and Apple Silicon **Metal 3.1** with NVMe-streamed PLE + pre-warmed `1,536`-slot LRU (`16 GB+`).
 - **Up to `1M` Context on a Single Card:** Native **QSA Top-2048 Sparse Attention** keeps `30/40` Gated DeltaNet layers fixed-state in FP32 and compresses the `10` KV layers (`BF16` / `FP8` / `INT8` / `INT4`) with 100% 50%-depth Needle-in-a-Haystack retrieval.
 - **Built for Daily Local Coding:** `<1s` warm background daemon, localhost-only by default, persistent Bearer auth + Tailscale QR for mobile PWA, and non-destructive setup for OpenCode, Claude Code, Codex CLI, Pi, Hermes, and Cline.
 
@@ -70,7 +70,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 | **21.7K API Gateway Refactor + 4 Bug Fixes** (`21,698` ptok → `~10K` tok, 5 files) | **`24.47 s`** (`487.9 t/s`, TTFT `3.99 s`) | `33.42 s` (`346.0 t/s`, TTFT `4.50 s`) | **`1.37×` faster (`8.94 s` saved)** · `5/5` syntax, **`21/21`** model tests & **`5/5`** hidden bug-fix tests PASS on both | [`refactor_21k_1x.mp4`](assets/a2a_rtx3090_refactor_21k_1x.mp4) |
 | **12K-Token Multi-File DAG Workflow Engine** (`12,505` ptok → `12,288` tok, 5 modules) | **`28.17 s`** (`474.9 t/s`, TTFT `2.30 s`) | `37.96 s` (`347.6 t/s`, TTFT `2.61 s`) | **`1.35×` faster (`9.79 s` saved)** · `5/5` syntax & `4/5` hidden functional tests tied on both (both hit 12K cap mid-test-file) | [`repobuild_1x.mp4`](assets/a2a_rtx3090_repobuild_1x.mp4) |
 | **Full 164-Problem `HumanEval-164` Suite** (164 real Python tasks, pure inference wall) | **`55.00 s`** (`853.9 t/s`, **`151/164`**) | `102.05 s` (`452.9 t/s`, `151/164`) | **`1.86×` faster (`47.05 s` saved)** · exact **`151/164 (92.07%)`** pass@1 tie | [`humaneval164_1x.mp4`](assets/a2a_rtx3090_humaneval164_1x.mp4) |
-| **Combined 3-Task Total** | **`107.64 s` (1m 48s)** | `173.43 s` (2m 53s) | **`1.61×` faster (`65.79 s` saved)** · `4/4 128/128 (0-DIFF PASS)` · `sm_86 STACK: 0` | [`benchmarks/a2a_rtx3090_longtasks/`](benchmarks/a2a_rtx3090_longtasks/) |
+| **Combined 3-Task Total** | **`107.64 s` (1m 48s)** | `173.43 s` (2m 53s) | **`1.61×` faster (`65.79 s` saved)** · `4/4 128/128 (0-DIFF PASS)` · reported `sm_86 STACK: 0` for that benchmark build only | [`benchmarks/a2a_rtx3090_longtasks/`](benchmarks/a2a_rtx3090_longtasks/) |
 
 </details>
 
@@ -136,7 +136,7 @@ Directly measured on physical hardware (single-stream deterministic greedy `temp
 
 | Device | Memory | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | HE-164 `pass@1` |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388 | **1,480** | 1,714 | **28,051\*** *(35.1K W4A4)* | **6.5×** | **92.7%** *(W23)* |
+| **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388 | **1,480** | 1,714 | **28,051\*** *(35.1K W4A4)* | **6.5×** (speculative Avg Out / llama.cpp without MTP) | **92.7%** *(W23)* |
 | **RTX 5090** (`--fp6`) | 32 GB | `NVFP4+MXFP6` | 346 | **1,371** | 1,633 | **24,961\*** *(28.5K peak)* | **6.0×** | 90.9% |
 | **RTX PRO 4500** (`--fp4` / `--fp6`) | 32 GB | `NVFP4` / `MXFP6` | 247 / 217 | **906** / **838** | 1,051 / 1,000 | 9,022 / 8,239 | **5.8×** / **5.4×** | 90.2% / 90.9% |
 | **RTX 4090** | 24 GB | `IQ3_XXS` | 178 | **780** | 1,230 | 12,069 | **5.2×** | 90.2% |

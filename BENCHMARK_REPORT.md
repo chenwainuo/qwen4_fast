@@ -15,9 +15,9 @@ Over 7 autonomous RTX 5090 optimization & quality-gating iterations, `qwen4_fast
 | Headline Metric (`1× RTX 5090`, Single-Stream Greedy `temp=0`) | **Zero-Loss `FLAGSHIP`** *(Default: FP8 HC + BF16 Shared + 100% Exact BF16 `jmeans-MXFP6`)* | **Max-Speed `FAST4`** *(Opt-in: `--nvfp4-lmhead --shared-fp8`)* | **Unquantized `REF`** *(`--dense-bf16 --jmeans-lmhead`)* |
 |---|---:|---:|---:|
 | **HumanEval-164 `pass@1` (164 problems)** | **`152/164 (92.68%)`** (**`0.00%` Δ**) | `150/164 (91.46%)` (`-1.22%` Δ) | `152/164 (92.68%)` |
-| **HumanEval-164 End-to-End Speed (all 164)** | **`1,216.0 tok/s`** (`avg_acc=6.947`) | **`1,275.5 tok/s`** (`avg_acc=7.015`) | `1,197.0 tok/s` (`avg_acc=7.040`) |
+| **HumanEval-164 Engine-reported Decode Speed (all 164)** | **`1,216.0 tok/s`** (`avg_acc=6.947`) | **`1,275.5 tok/s`** (`avg_acc=7.015`) | `1,197.0 tok/s` (`avg_acc=7.040`) |
 | **GSM8K-200 Exact Match (200 problems)** | **`198/200 (99.00%)`** (**`0.00%` Δ**) | `196/200 (98.00%)` (`-1.00%` Δ) | `198/200 (99.00%)` |
-| **GSM8K-200 End-to-End Speed (all 200)** | **`1,008.8 tok/s`** (`avg_acc=5.572`) | **`1,043.5 tok/s`** (`avg_acc=5.565`) | `971.0 tok/s` (`avg_acc=5.518`) |
+| **GSM8K-200 Engine-reported Decode Speed (all 200)** | **`1,008.8 tok/s`** (`avg_acc=5.572`) | **`1,043.5 tok/s`** (`avg_acc=5.565`) | `971.0 tok/s` (`avg_acc=5.518`) |
 | **Greedy Spec Parity (`nospec == dflash2 == hybrid`)** | **`10/10` (`256/256`, `0`-token diff)** | **`10/10` (`256/256`, `0`-token diff)** | **`10/10` (`256/256`, `0`-token diff)** |
 | **Exact BF16 `lm_head` Argmax Parity** | **`100.000%` (`1/1` & `8/8` bit-exact)** | approx NVFP4 (`-1.22%` HE) | **`100.000%` (`1/1` & `8/8` bit-exact)** |
 | **`T=1` Target Full Graph (`nospec`)** | **`3.179 ms`** (`314.5 steps/s`) | **`3.007 ms`** (`332.5 steps/s`) | `3.311 ms` (`302.0 steps/s`) |
@@ -378,7 +378,7 @@ In Round 5 (`csrc/kernels_w22_qsa.cuh`, `csrc/engine.cu`), we activated Qwen4-35
 
 ## 8. Multi-Arch `qwen4_fast_iq` Verification (`RTX 3090 sm_86` 24 GB & `RTX 2000 Ada sm_89` 16 GB / 12 GB Cap)
 
-> **Engine**: `csrc/engine_iq.cu` + `csrc/kernels_iq_sm86.cuh` + `csrc/ggml_iq_common.cuh` (single 3-arch fatbin `sm_86 + sm_89 + sm_120`, **0 register spills** across all 13 GGML quant formats; `csrc/engine.cu` RTX 5090 untouched).
+> **Engine**: `csrc/engine_iq.cu` + `csrc/kernels_iq_sm86.cuh` + `csrc/ggml_iq_common.cuh` (single 3-arch fatbin `sm_86 + sm_89 + sm_120`, historical spill results apply only to the benchmark build. Recheck stack and spill usage for each toolchain; `csrc/engine.cu` RTX 5090 untouched).
 > **Weights**: `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF` (`GSQ-RCO-IQ3_XXS`, `14.008 GiB` GPU trunk) + `ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf` (`10.73 GiB` zero-copy UVA host RAM) + `RadixArk/Qwen4-35B-A3B-Dflash2` (`Q4_0`, `159.0 MiB` VRAM + 0-VRAM UVA codebooks) + optional `qwen4-35b-a3b-cvec-nht.gguf`.
 > **Date**: December 7, 2026.
 

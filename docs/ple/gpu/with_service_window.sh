@@ -4,12 +4,19 @@
 # completion is verified even when the GPU command fails or times out.
 #   usage: with_service_window.sh <name> <timeout_s> <cmd...>
 set -uo pipefail
-SVC=qwen4-pf8192-restored.service
-LAUNCH=/mnt/ssassd/Projects/qwen4_fast/run-iq3-xxs-gsq-rco-128k-pf8192.sh
+SVC="${QWEN4_SERVICE:?set QWEN4_SERVICE to the active user service name}"
+LAUNCH="${QWEN4_RESTORE_SCRIPT:-}"
 NAME="${1:?usage: with_service_window.sh <name> <timeout_s> <cmd...>}"
 TMO="${2:?}"
 shift 2
-LOG="/mnt/ssassd/build-cache/tmp/opencode/ple-window-${NAME}.log"
+[[ "$SVC" =~ ^[a-zA-Z0-9_.@-]+\.service$ && "$SVC" != -* && $# -gt 0 ]] || exit 2
+systemctl --user is-active --quiet "$SVC" || exit 2
+transient=$(systemctl --user show -p Transient --value "$SVC") || exit 2
+if [[ "$transient" != no && ( "$LAUNCH" != /* || ! -f "$LAUNCH" || ! -x "$LAUNCH" ) ]]; then
+    echo "Set QWEN4_RESTORE_SCRIPT to an executable absolute path before stopping a transient service" >&2
+    exit 2
+fi
+LOG=$(mktemp "${TMPDIR:-/tmp}/ple-window.XXXXXXXX") || exit 2
 
 chat_ok() {
     curl -fs --max-time 90 -H 'Content-Type: application/json' \
@@ -25,6 +32,7 @@ restore() {
     # A transient systemd-run unit is unloaded when stopped; recreate it with the
     # recorded name/command if `systemctl start` cannot find it.
     if ! systemctl --user start "$SVC" 2>/dev/null; then
+        [[ "$transient" == yes ]] || exit 91
         echo "[window] transient unit gone after stop — recreating from $LAUNCH"
         local -a launch_env=()
         if [ -n "${QWEN4_API_KEY:-}" ]; then launch_env+=(--setenv=QWEN4_API_KEY); fi
@@ -54,7 +62,7 @@ for _ in $(seq 1 45); do
     sleep 2
 done
 echo "[window] GPU now: $(nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader)"
-echo "[window] running: $*"
+echo "[window] running $NAME"
 timeout "$TMO" "$@" 2>&1 | tee "$LOG"
 rc=${PIPESTATUS[0]}
 echo "[window] command rc=$rc (log $LOG)"

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate publication-grade dark-mode benchmark charts for qwen4_fast README."""
+"""Render historical benchmark snapshots. Do not use as current release data."""
 import os
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from matplotlib.ticker import FuncFormatter
 
-OUT_DIR = "/home/ubuntu/qwen4_fast/assets"
+OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "historical")
 os.makedirs(OUT_DIR, exist_ok=True)
 
 # Clean GitHub-dark palette
