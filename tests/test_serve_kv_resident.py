@@ -1,11 +1,15 @@
 import contextlib
 import io
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from tools import serve
+
+REPO = Path(__file__).resolve().parent.parent
 
 
 class KvResidentTests(unittest.TestCase):
@@ -40,6 +44,20 @@ class KvResidentTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "--kv-resident"):
                 self.build(kv_resident=16384, **kwargs)
 
+    def test_explicit_zero_forwarded_for_iq(self):
+        for kv_mode in ("int8", "bf16"):
+            with self.subTest(kv_mode=kv_mode):
+                cmd, _ = self.build(kv_mode=kv_mode, kv_resident=0)
+                self.assertEqual(cmd[cmd.index("--kv-resident") + 1], "0")
+
+    def test_cli_preserves_omitted_and_zero(self):
+        for args, expected in (([], None), (["--kv-resident", "0"], 0)):
+            with self.subTest(args=args), patch.object(sys, "argv", ["serve.py", "--api-key", "test", "--tokenizer", str(self.repo), *args]), \
+                    patch.object(serve, "build_default_engine_cmd", side_effect=RuntimeError("stop")) as build:
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    serve.main()
+                self.assertEqual(build.call_args.kwargs["kv_resident"], expected)
+
     def test_zero_allowed_on_other_backends_and_precisions(self):
         for kwargs in ({"track": "nvfp4"}, {"track": "metal"}, {"kv_mode": "bf16"}):
             with self.subTest(kwargs=kwargs), patch.object(serve, "detect_apple_silicon", return_value=("M1", 16)):
@@ -48,6 +66,13 @@ class KvResidentTests(unittest.TestCase):
                     self.assertNotIn("--kv-resident", cmd)
                 else:
                     self.assertEqual(cmd[cmd.index("--kv-resident") + 1], "0")
+    def run_cli(self, *args, tok=False):
+        with tempfile.TemporaryDirectory() as td:
+            if tok:
+                (Path(td) / "tok").mkdir()
+            return subprocess.run([sys.executable, str(REPO / "tools/serve.py"),
+                "--models-dir", td, "--tokenizer", str(Path(td) / "tok"), "--api-key", "test", *args],
+                cwd=REPO, capture_output=True, text=True, timeout=60)
 
     def test_auto_iq_and_explicit_model(self):
         model = self.repo / "trunk.gguf"
@@ -76,6 +101,12 @@ class KvResidentTests(unittest.TestCase):
                 self.assertEqual(exc.exception.code, 2)
                 self.assertIn("--kv-resident cannot be combined with --engine-cmd", stderr.getvalue())
 
+    def test_help_suppresses_legacy_flags(self):
+        r = self.run_cli("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn("kv-stream", r.stdout)
+        self.assertIn("default 65536 for INT8 windows >=65536, otherwise 0", " ".join(r.stdout.split()))
+        self.assertIn("0 disables", r.stdout)
 
 if __name__ == "__main__":
     unittest.main()

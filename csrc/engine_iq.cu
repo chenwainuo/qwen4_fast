@@ -576,11 +576,11 @@ struct Qwen4IQEngine {
     float*  d_idx_k_sc[NUM_QSA_LAYERS]{};
     __nv_bfloat16* d_idx_tail[NUM_QSA_LAYERS]{};      // [3, 128]
     __nv_bfloat16* d_idx_raw_save[NUM_QSA_LAYERS]{};  // [8, 128]
-    // --kv-resident (INT8 only, opt-in, adapted from OrpheusFei #11 e80d1dc):
+    // --kv-resident (P0-D, INT8 only; ported/adapted from OrpheusFei #11 e80d1dc):
     // d_k_cache/d_v_cache/scales then point at pinned UVA host pools (authoritative, flat
     // layout unchanged) and a VRAM slot pool caches hot 4-token groups; see kernels_kv_stream.cuh.
     bool kv_resident = false;
-    int  kv_resident_tokens = 0;              // requested N (tokens); 0 = off (default)
+    int  kv_resident_tokens = 0;              // effective N (tokens); 0 = off
     int  kv_resident_slots = 0;               // tokens/4 (4-aligned by validation)
     int  kv_resident_miss_cap = 0;            // per-layer bounded miss list (= n_slots)
     QsaStreamCtx* d_stream_ctx = nullptr;     // [NUM_QSA_LAYERS] in VRAM
@@ -964,7 +964,7 @@ struct Qwen4IQEngine {
         int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
         float cvec_scale,
         const std::string& ple_io, size_t ple_cache_rows, bool prefetch_ple,
-        int req_kv_resident = 0   // --kv-resident N tokens (0 = off, default; INT8 only)
+        std::optional<int> req_kv_resident = std::nullopt // --kv-resident N tokens (0 = off; INT8 only)
     ) {
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
@@ -1493,11 +1493,13 @@ struct Qwen4IQEngine {
                 kv_mode = 2; // 6 GB GPU tier: INT4 KV preserves VRAM for hot experts!
             }
         }
-        if (req_kv_resident < 0 || req_kv_resident > max_seq || req_kv_resident % 4 != 0) {
+        constexpr int default_resident = 65536;
+        kv_resident_tokens = req_kv_resident.value_or(
+            kv_mode == 1 && max_seq >= default_resident ? default_resident : 0);
+        if (kv_resident_tokens < 0 || kv_resident_tokens > max_seq || kv_resident_tokens % 4 != 0) {
             fprintf(stderr, "ERROR: --kv-resident expects a multiple of 4 between 0 and --max-seq=%d\n", max_seq);
             std::exit(1);
         }
-        kv_resident_tokens = req_kv_resident;
         kv_resident = kv_resident_tokens > 0;
         kv_resident_slots = kv_resident ? kv_resident_tokens / 4 : 0;
         kv_resident_miss_cap = kv_resident_slots;  // one task per slot; overflow stays unresident
@@ -4293,7 +4295,7 @@ int main(int argc, char** argv) {
 #endif
     int prefix_cache_slots = 0;  // PR #8/#6 opt-in (default off)
     int pf_chunk_cli = 0;
-    unsigned int kv_resident = 0;  // --kv-resident N (tokens; 0 = off, default)
+    std::optional<unsigned int> kv_resident;  // explicit 0 disables the INT8 default
     bool unknown_kv_mode = false;
     float cvec_scale = 1.0f, df_conf = -1.0f;
     bool use_tree = true;
@@ -4411,7 +4413,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-resident") {
             const std::string value = next();
             const auto end = value.data() + value.size();
-            const auto parsed = std::from_chars(value.data(), end, kv_resident);
+            const auto parsed = std::from_chars(value.data(), end, kv_resident.emplace());
             if (parsed.ec != std::errc{} || parsed.ptr != end) {
                 fprintf(stderr, "ERROR: --kv-resident expects a nonnegative integer\n");
                 return 1;
@@ -4419,11 +4421,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (kv_resident > (unsigned int)max_seq || kv_resident % 4 != 0) {
+    if (kv_resident && (*kv_resident > (unsigned int)max_seq || *kv_resident % 4 != 0)) {
         fprintf(stderr, "ERROR: --kv-resident expects a multiple of 4 between 0 and --max-seq=%d\n", max_seq);
         return 1;
     }
-    if (kv_resident > 0 && (unknown_kv_mode || (kv_mode != 1 && kv_mode != -1))) {
+    if (kv_resident.value_or(0) > 0 && (unknown_kv_mode || (kv_mode != 1 && kv_mode != -1))) {
         fprintf(stderr, "ERROR: --kv-resident requires INT8 KV (pass --kv int8)\n");
         return 1;
     }
