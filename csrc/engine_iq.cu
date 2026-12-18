@@ -855,6 +855,8 @@ struct Qwen4IQEngine {
         // Wave 4.6 Prefill (B > 64, or unpacked > 8):
         //   - out_f32==false & s8tc & K<=4096 -> 114-TFLOPS FP16-TC (CUBLAS_COMPUTE_16F, 1.8x faster on RTX 3090!)
         //   - out_f32==true (hc_down_inj, router, gdn.ba) or K>4096 -> exact FP32-accum BF16-TC (CUBLAS_COMPUTE_32F)!
+        // Match PF4096 GEMM shapes while keeping the outer prefill batch intact.
+        constexpr int gemm_rows = 4096;
         if (!out_f32 && W.is_s8tc && W.K <= 4096 && d_pf_A_f16 != nullptr) {
             size_t n_a = (size_t)B * W.K;
             k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, stream>>>(X_bf16, d_pf_A_f16, n_a);
@@ -865,17 +867,20 @@ struct Qwen4IQEngine {
             DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8H);
             #undef CALL_DQ_S8H
             half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
-            CUBLAS_CHECK(cublasGemmEx(
-                cublas_h,
-                CUBLAS_OP_T, CUBLAS_OP_N,
-                W.N, B, W.K,
-                &al16,
-                W_h,        CUDA_R_16F, W.K,
-                d_pf_A_f16, CUDA_R_16F, W.K,
-                &be16,
-                Y,          CUDA_R_16F, W.N,
-                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            ));
+            for (int b0 = 0; b0 < B; b0 += gemm_rows) {
+                int rows = std::min(gemm_rows, B - b0);
+                CUBLAS_CHECK(cublasGemmEx(
+                    cublas_h,
+                    CUBLAS_OP_T, CUBLAS_OP_N,
+                    W.N, rows, W.K,
+                    &al16,
+                    W_h, CUDA_R_16F, W.K,
+                    d_pf_A_f16 + (size_t)b0 * W.K, CUDA_R_16F, W.K,
+                    &be16,
+                    static_cast<half*>(Y) + (size_t)b0 * W.N, CUDA_R_16F, W.N,
+                    CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                ));
+            }
             size_t n_y = (size_t)B * W.N;
             k_half_to_bf16_inplace<<<(n_y + 1023) / 1024, 256, 0, stream>>>(Y, n_y);
             return;
@@ -911,17 +916,22 @@ struct Qwen4IQEngine {
         }
 
         float alpha = 1.0f, beta = 0.0f;
-        CUBLAS_CHECK(cublasGemmEx(
-            cublas_h,
-            CUBLAS_OP_T, CUBLAS_OP_N,
-            N_eff, B, W.K,
-            &alpha,
-            W_bf,   CUDA_R_16BF, W.K,
-            X_bf16, CUDA_R_16BF, W.K,
-            &beta,
-            Y, out_f32 ? CUDA_R_32F : CUDA_R_16BF, N_eff,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-        ));
+        size_t y_row_bytes = (size_t)N_eff * (out_f32 ? sizeof(float) : sizeof(__nv_bfloat16));
+        for (int b0 = 0; b0 < B; b0 += gemm_rows) {
+            int rows = std::min(gemm_rows, B - b0);
+            CUBLAS_CHECK(cublasGemmEx(
+                cublas_h,
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                N_eff, rows, W.K,
+                &alpha,
+                W_bf, CUDA_R_16BF, W.K,
+                X_bf16 + (size_t)b0 * W.K, CUDA_R_16BF, W.K,
+                &beta,
+                static_cast<char*>(Y) + (size_t)b0 * y_row_bytes,
+                out_f32 ? CUDA_R_32F : CUDA_R_16BF, N_eff,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            ));
+        }
     }
 
     // ========================================================================
@@ -3356,9 +3366,16 @@ struct Qwen4IQEngine {
         // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
         int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
+        // Keep a 1..64 row tail on the small-batch path. PLE lookahead must
+        // predict exactly the same row count as the next forward pass.
+        const auto batch_size = [this, N](int p) {
+            const int remaining = N - p;
+            if (pf_chunk == 8192 && remaining > 4096 && remaining <= 4096 + 64) return 4096;
+            return std::min(pf_chunk, remaining);
+        };
         std::future<std::string> next_ple;
-        for (int p = start_pos; p < N; p += pf_chunk) {
-            int B = std::min(pf_chunk, N - p);
+        for (int p = start_pos; p < N;) {
+            int B = batch_size(p);
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
@@ -3389,7 +3406,7 @@ struct Qwen4IQEngine {
                 if (ple_debug) ple_sync_io_ms += ple_pf.io_ms - before;
             }
             // Launch the next chunk rows (overlapping with this chunk forward).
-            const int nb = std::min(pf_chunk, N - (p + B));
+            const int nb = (p + B < N) ? batch_size(p + B) : 0;
             if (ple_prefetch && nb > 64) {
                 ple_prefetch_stage.resize((size_t)nb * PLE_NUM_HEADS * ple_row_bytes);
                 std::array<int64_t, 2> prev{ids[p + B - 2], ids[p + B - 1]};
@@ -3411,10 +3428,19 @@ struct Qwen4IQEngine {
             if (has_dflash && p + B > df_win_start) {
                 // PR #8/#6: commit chunk tail in place via tap_row0 (overlapping D2D copy was unsafe);
                 // cap at DF_SLIDING_WIN so each chunk commits its own window tail only.
-                int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
-                dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
+                const int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
+                // Split only a window straddling the projection boundary.
+                // Tap rows are relative to the full batch, KV positions are absolute.
+                constexpr int split = 4096;
+                if (skip < split && split < B) {
+                    dflash2_commit_ctx(split - skip, nullptr, p + skip, nullptr, skip);
+                    dflash2_commit_ctx(B - split, nullptr, p + split, nullptr, split);
+                } else {
+                    dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
+                }
             }
-            cur_pos = p + B;
+            p += B;
+            cur_pos = p;
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
