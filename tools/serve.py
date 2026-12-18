@@ -3360,7 +3360,7 @@ def make_handler(ctx: ServerContext):
                 gen = ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
-                    img_lines=img_lines, **(extra_reply_kw or {}),
+                    **(extra_reply_kw or {}),
                 )
                 for ev_type, payload in gen:
                     if ev_type == "done":
@@ -3582,7 +3582,7 @@ def make_handler(ctx: ServerContext):
                     gen = ctx.stream_reply(
                         prompt_ids, max_tokens, think_budget,
                         mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
-                        img_lines=img_lines, **(extra_reply_kw or {}),
+                        **(extra_reply_kw or {}),
                     )
                     for ev_type, payload in gen:
                         if ev_type == "done":
