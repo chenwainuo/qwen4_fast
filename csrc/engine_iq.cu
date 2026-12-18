@@ -855,6 +855,8 @@ struct Qwen4IQEngine {
         // Wave 4.6 Prefill (B > 64, or unpacked > 8):
         //   - out_f32==false & s8tc & K<=4096 -> 114-TFLOPS FP16-TC (CUBLAS_COMPUTE_16F, 1.8x faster on RTX 3090!)
         //   - out_f32==true (hc_down_inj, router, gdn.ba) or K>4096 -> exact FP32-accum BF16-TC (CUBLAS_COMPUTE_32F)!
+        // Match PF4096 GEMM shapes while keeping the outer prefill batch intact.
+        constexpr int gemm_rows = 4096;
         if (!out_f32 && W.is_s8tc && W.K <= 4096 && d_pf_A_f16 != nullptr) {
             size_t n_a = (size_t)B * W.K;
             k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, stream>>>(X_bf16, d_pf_A_f16, n_a);
@@ -865,17 +867,21 @@ struct Qwen4IQEngine {
             DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8H);
             #undef CALL_DQ_S8H
             half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
-            CUBLAS_CHECK(cublasGemmEx(
-                cublas_h,
-                CUBLAS_OP_T, CUBLAS_OP_N,
-                W.N, B, W.K,
-                &al16,
-                W_h,        CUDA_R_16F, W.K,
-                d_pf_A_f16, CUDA_R_16F, W.K,
-                &be16,
-                Y,          CUDA_R_16F, W.N,
-                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            ));
+            for (int b0 = 0; b0 < B; b0 += gemm_rows) {
+                int rows = std::min(gemm_rows, B - b0);
+                CUBLAS_CHECK(cublasGemmEx(
+                    cublas_h,
+                    CUBLAS_OP_T, CUBLAS_OP_N,
+                    W.N, rows, W.K,
+                    &al16,
+                    W_h, CUDA_R_16F, W.K,
+                    d_pf_A_f16 + (size_t)b0 * W.K, CUDA_R_16F, W.K,
+                    &be16,
+                    static_cast<half*>(Y) + (size_t)b0 * W.N, CUDA_R_16F, W.N,
+                    CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                ));
+            }
+            if (kept_half) { *kept_half = true; return; }
             size_t n_y = (size_t)B * W.N;
             k_half_to_bf16_inplace<<<(n_y + 1023) / 1024, 256, 0, stream>>>(Y, n_y);
             return;
@@ -911,17 +917,22 @@ struct Qwen4IQEngine {
         }
 
         float alpha = 1.0f, beta = 0.0f;
-        CUBLAS_CHECK(cublasGemmEx(
-            cublas_h,
-            CUBLAS_OP_T, CUBLAS_OP_N,
-            N_eff, B, W.K,
-            &alpha,
-            W_bf,   CUDA_R_16BF, W.K,
-            X_bf16, CUDA_R_16BF, W.K,
-            &beta,
-            Y, out_f32 ? CUDA_R_32F : CUDA_R_16BF, N_eff,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-        ));
+        size_t y_row_bytes = (size_t)N_eff * (out_f32 ? sizeof(float) : sizeof(__nv_bfloat16));
+        for (int b0 = 0; b0 < B; b0 += gemm_rows) {
+            int rows = std::min(gemm_rows, B - b0);
+            CUBLAS_CHECK(cublasGemmEx(
+                cublas_h,
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                N_eff, rows, W.K,
+                &alpha,
+                W_bf, CUDA_R_16BF, W.K,
+                X_bf16 + (size_t)b0 * W.K, CUDA_R_16BF, W.K,
+                &beta,
+                static_cast<char*>(Y) + (size_t)b0 * y_row_bytes,
+                out_f32 ? CUDA_R_32F : CUDA_R_16BF, N_eff,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            ));
+        }
     }
 
     // ========================================================================
