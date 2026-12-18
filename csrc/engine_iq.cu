@@ -881,7 +881,6 @@ struct Qwen4IQEngine {
                     CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
                 ));
             }
-            if (kept_half) { *kept_half = true; return; }
             size_t n_y = (size_t)B * W.N;
             k_half_to_bf16_inplace<<<(n_y + 1023) / 1024, 256, 0, stream>>>(Y, n_y);
             return;
