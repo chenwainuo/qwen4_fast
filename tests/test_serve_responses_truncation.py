@@ -10,7 +10,7 @@ from contextlib import redirect_stderr
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from tools.serve import make_handler
+from tools.serve import _max_tokens, make_handler
 
 THINK_START, THINK_END, TC_START, TC_END, STOP_ID = 601, 602, 501, 502, 503
 
@@ -34,14 +34,18 @@ def make_ctx(token_ids, completion_tokens):
 
 
 def run_sync(token_ids, completion_tokens, max_output_tokens):
+    return run_body(token_ids, completion_tokens,
+                    {"input": "test", "max_output_tokens": max_output_tokens})
+
+
+def run_body(token_ids, completion_tokens, body):
     ctx = make_ctx(token_ids, completion_tokens)
     handler = Mock()
     handler._peer_closed.return_value = False
     sent = []
     handler._send_json = lambda code, obj: sent.append((code, obj))
     with redirect_stderr(io.StringIO()):
-        make_handler(ctx)._handle_openai_responses(
-            handler, {"input": "test", "max_output_tokens": max_output_tokens})
+        make_handler(ctx)._handle_openai_responses(handler, body)
     return ctx, sent[0][1]
 
 
@@ -117,6 +121,32 @@ class ResponsesTruncationTests(unittest.TestCase):
         self.assertEqual(final["status"], "completed")
         self.assertEqual([it["type"] for it in final["output"]], ["reasoning", "message"])
         self.assertEqual(final["output_text"], "1, 2, 3")
+
+
+class ResponsesMaxTokensAliasTests(unittest.TestCase):
+    """max_tokens is accepted as a compatibility alias for max_output_tokens on
+    /v1/responses; the spec name wins when both are present."""
+
+    def test_max_tokens_alias_sets_completion_cap(self):
+        ctx, _ = run_body(ANSWER_ONLY, 3, {"input": "test", "max_tokens": 16})
+        self.assertEqual(ctx.stream_reply.call_args.args[1], 16)
+
+    def test_max_tokens_alias_spec_name_wins(self):
+        ctx, _ = run_body(ANSWER_ONLY, 3,
+                          {"input": "test", "max_output_tokens": 9, "max_tokens": 64})
+        self.assertEqual(ctx.stream_reply.call_args.args[1], 9)
+
+    def test_max_tokens_alias_validated_like_spec_field(self):
+        # 0/negative/non-integer is rejected (400 in the shared _validate_body
+        # gate) instead of silently falling back to the default cap.
+        for bad in (0, -1, "x", 1.5, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    run_body(ANSWER_ONLY, 3, {"input": "test", "max_tokens": bad})
+
+    def test_max_tokens_alias_chat_order_unaffected(self):
+        self.assertEqual(
+            _max_tokens({"max_completion_tokens": 5, "max_tokens": 7}, "chat", 64), 5)
 
 
 if __name__ == "__main__":

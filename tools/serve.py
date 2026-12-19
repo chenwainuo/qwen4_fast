@@ -1254,7 +1254,10 @@ def _msgs_err(messages: Any, *, allow_empty: bool = False) -> Optional[str]:
 
 
 _LENS = {"chat": ("max_completion_tokens", "max_tokens"), "anthropic": ("max_tokens",),
-         "responses": ("max_output_tokens",)}
+         # max_output_tokens is the Responses API name; max_tokens is accepted as a
+         # compatibility alias (OpenAI chat clients pass it), with the spec name
+         # winning when both are present.
+         "responses": ("max_output_tokens", "max_tokens")}
 
 
 def _max_tokens(body: Dict[str, Any], kind: str, default: int) -> int:
