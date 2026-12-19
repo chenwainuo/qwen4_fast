@@ -11,6 +11,11 @@ def ids(text):
 
 TOOL = [501, *ids("<function=demo></function>"), 502]
 
+# The contract (docs/tool-call-contract.md): a captured block is structured into
+# tool_calls only when the request declared that function. Tool-call tests
+# therefore declare `demo`.
+TOOLS = [{"type": "function", "function": {"name": "demo", "parameters": {"type": "object", "properties": {}}}}]
+
 
 def make_ctx(token_ids):
     ctx = Mock(stop_ids=[], max_seq=4096, id_tc_start=501, id_tc_end=502,
@@ -31,7 +36,7 @@ def run_sync(token_ids):
     sent = []
     handler._send_json = lambda code, obj: sent.append((code, obj))
     make_handler(ctx)._handle_openai_responses(
-        handler, {"input": "test", "max_output_tokens": 128})
+        handler, {"input": "test", "max_output_tokens": 128, "tools": TOOLS})
     return sent[0][1]
 
 
@@ -42,7 +47,7 @@ def run_stream(token_ids):
     events = []
     handler._send_sse_event = lambda name, obj: events.append(obj) or True
     make_handler(ctx)._handle_openai_responses(
-        handler, {"input": "test", "stream": True, "max_output_tokens": 128})
+        handler, {"input": "test", "stream": True, "max_output_tokens": 128, "tools": TOOLS})
     return events
 
 

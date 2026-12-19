@@ -22,7 +22,7 @@ def run_stream(token_ids):
     events = []
     handler._send_sse_event = lambda key, obj: events.append(obj) or True
     make_handler(ctx)._handle_openai_responses(
-        handler, dict(input="test", stream=True, max_output_tokens=128))
+        handler, dict(input="test", stream=True, max_output_tokens=128, tools=TOOLS))
     return events
 
 
@@ -31,6 +31,11 @@ def ids(text):
 
 
 TOOL = [501, *ids("<function=demo></function>"), 502]
+
+# The contract (docs/tool-call-contract.md): a captured block is structured into
+# tool_calls only when the request declared that function. Tool-call tests
+# therefore declare `demo`.
+TOOLS = [{"type": "function", "function": {"name": "demo", "parameters": {"type": "object", "properties": {}}}}]
 
 
 def run_chat_stream(chunks, stop_strings):
@@ -49,7 +54,7 @@ def run_chat_stream(chunks, stop_strings):
     events = []
     handler._send_sse = lambda obj: events.append(obj) or True
     make_handler(ctx)._handle_stream(
-        handler, "id", 0, "model", [1], 1, 64, False, None, stop_strings, False)
+        handler, "id", 0, "model", [1], 1, 64, False, TOOLS, stop_strings, False)
     text = "".join(
         e["choices"][0]["delta"].get("content", "") for e in events
         if e.get("choices"))
@@ -99,7 +104,7 @@ class ChatStreamStopStringTests(unittest.TestCase):
         events = []
         handler._send_sse = lambda obj: events.append(obj) or True
         make_handler(ctx)._handle_stream(
-            handler, "id", 0, "model", [1], 1, 64, False, None, ["STOP"], False)
+            handler, "id", 0, "model", [1], 1, 64, False, TOOLS, ["STOP"], False)
         deltas = [e["choices"][0]["delta"] for e in events if e.get("choices")]
         content = "".join(d.get("content", "") for d in deltas)
         self.assertEqual(content, "okST")
@@ -120,7 +125,7 @@ class ChatStreamStopStringTests(unittest.TestCase):
         events = []
         handler._send_sse = lambda obj: events.append(obj) or True
         make_handler(ctx)._handle_stream(
-            handler, "id", 0, "model", [1], 1, 64, False, None, ["STOP"], False)
+            handler, "id", 0, "model", [1], 1, 64, False, TOOLS, ["STOP"], False)
         deltas = [e["choices"][0]["delta"] for e in events if e.get("choices")]
         self.assertEqual("".join(d.get("content", "") for d in deltas), "okST")
         self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "reason")
@@ -141,7 +146,7 @@ class ChatStreamStopStringTests(unittest.TestCase):
         events = []
         handler._send_sse = lambda obj: events.append(obj) or True
         make_handler(ctx)._handle_stream(
-            handler, "id", 0, "model", [1], 1, 64, False, None, ["STOP"], False)
+            handler, "id", 0, "model", [1], 1, 64, False, TOOLS, ["STOP"], False)
         deltas = [e["choices"][0]["delta"] for e in events if e.get("choices")]
         self.assertEqual("".join(d.get("content", "") for d in deltas), "ok")
         self.assertFalse(any("tool_calls" in d for d in deltas))
