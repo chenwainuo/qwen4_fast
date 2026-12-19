@@ -49,6 +49,8 @@ bash -n install.sh deploy.sh && python3 -m py_compile tools/*.py
 cd web && npm ci && npm run build
 ```
 
+**Build identity:** engines built by `tools/build_iq.sh` print `version: <owner>-<YYMMDD>-<short HEAD>-<branch>` as their first stdout line, with `-dirty` appended only when the compiled sources (`csrc/`) differ from HEAD. A plain `nvcc` build without `-DQWEN4_BUILD_VERSION` prints `version: unknown`, never a stale version. `QWEN4_FORK_OWNER` (default `local`) overrides the owner prefix.
+
 ---
 
 ## 3. Non-Negotiable Engineering & Verification Gates
