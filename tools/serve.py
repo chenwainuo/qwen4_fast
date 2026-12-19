@@ -1092,6 +1092,18 @@ class EngineWorker:
                             "decode_tps": float(parts[3]) if len(parts) > 3 else 0.0,
                             "avg_accept": float(parts[4]) if len(parts) > 4 else 1.0,
                         }
+                        # Newer engines append per-request truth as key=value tokens
+                        # (reused / prefilled / prefill_ms / decode_ms). Keys are only
+                        # added when the engine reports them: absence means "engine
+                        # does not report it", which is different from an honest 0.
+                        for tok in parts[5:]:
+                            key, sep, val = tok.partition("=")
+                            if not sep or not key:
+                                continue
+                            try:
+                                stats[key] = float(val) if any(c in val for c in ".eE") else int(val)
+                            except ValueError:
+                                continue
                         yield ("done", stats)
                         return
                     elif s.startswith("ERR "):
@@ -1340,6 +1352,51 @@ def _validate_body(body: Any, kind: str) -> Optional[str]:
                 elif c is not None and not isinstance(c, str):
                     return "content must be a string or list"
     return None
+
+
+def _cache_details(stats: Dict[str, Any]) -> Dict[str, Any]:
+    """llama.cpp-style timings extension from the engine's per-request truth.
+
+    cache_n  : prompt tokens served from the prefix cache (reused)
+    prompt_n : prompt tokens actually prefilled
+    prompt_ms / predicted_ms : engine-side prefill / decode time for this
+    request (queue wait in front of the single engine lock is NOT included).
+    Keys are only present when the engine reported them."""
+    out: Dict[str, Any] = {}
+    if "reused" in stats:
+        out["cache_n"] = int(stats.get("reused") or 0)
+    if "prefilled" in stats:
+        out["prompt_n"] = int(stats.get("prefilled") or 0)
+    if "prefill_ms" in stats:
+        out["prompt_ms"] = round(float(stats.get("prefill_ms") or 0.0), 2)
+    if "decode_ms" in stats:
+        out["predicted_ms"] = round(float(stats.get("decode_ms") or 0.0), 2)
+    return out
+
+
+def _cached_tokens(stats: Dict[str, Any]) -> Optional[int]:
+    """OpenAI prompt_tokens_details.cached_tokens: None when the engine does not
+    report cache reuse (field omitted), an honest integer (0 = miss) otherwise."""
+    return int(stats.get("reused") or 0) if "reused" in stats else None
+
+
+def _responses_usage(in_toks: int, out_toks: int, stats: Dict[str, Any]) -> Dict[str, Any]:
+    """OpenAI Responses API usage: cached reads go under input_tokens_details."""
+    usage: Dict[str, Any] = {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks}
+    cached = _cached_tokens(stats)
+    if cached is not None:
+        usage["input_tokens_details"] = {"cached_tokens": cached}
+    return usage
+
+
+def _anthropic_usage(in_toks: int, out_toks: int, stats: Dict[str, Any], with_input: bool = True) -> Dict[str, Any]:
+    usage: Dict[str, Any] = {"output_tokens": out_toks}
+    if with_input:
+        usage["input_tokens"] = in_toks
+    cached = _cached_tokens(stats)
+    if cached is not None:
+        usage["cache_read_input_tokens"] = cached
+    return usage
 
 
 class ServerContext:
@@ -1734,12 +1791,16 @@ class ServerContext:
             f"phase1={n_first} close={close_len} phase2={n_last} "
             f"phase2_prefill={float(st_last.get('prefill_tps', 0.0)):.0f} tok/s\n"
         )
-        yield ("done", {
+        done: Dict[str, Any] = {
             "completion_tokens": len(written),
             "prefill_tps": float(st_first.get("prefill_tps", 0.0)),
             "decode_tps": (n_gen / dec_sec) if dec_sec > 0.0 else 0.0,
             "avg_accept": sum(n * float(st.get("avg_accept", 1.0)) for n, st in phases) / n_gen,
-        })
+        }
+        for key in ("reused", "prefilled", "prefill_ms", "decode_ms"):
+            if all(key in st for _, st in phases):
+                done[key] = sum(float(st.get(key) or 0.0) for _, st in phases)
+        yield ("done", done)
 
     def encode_chat(
         self,
@@ -2777,7 +2838,7 @@ def make_handler(ctx: ServerContext):
                 self._send_json(200, {
                     "id": msg_id, "type": "message", "role": "assistant", "model": model_name,
                     "content": blocks, "stop_reason": stop_reason, "stop_sequence": stop_filter_sync.matched,
-                    "usage": {"input_tokens": in_toks, "output_tokens": out_toks},
+                    "usage": _anthropic_usage(in_toks, out_toks, stats),
                 })
                 sys.stderr.write(
                     f"[gen] anthropic-sync prompt={in_toks} comp={out_toks} "
@@ -2952,7 +3013,7 @@ def make_handler(ctx: ServerContext):
                 else:
                     stop_reason = "end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens"
                 if alive:
-                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": stop_filter.matched}, "usage": {"output_tokens": out_toks}})
+                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": stop_filter.matched}, "usage": _anthropic_usage(0, out_toks, stats, with_input=False)})
                     self._send_sse_event("message_stop", {"type": "message_stop"})
                 sys.stderr.write(
                     f"[gen] anthropic-stream prompt={in_toks} comp={out_toks} "
@@ -3128,7 +3189,8 @@ def make_handler(ctx: ServerContext):
                 self._send_json(200, {
                     "id": resp_id, "object": "response", "created_at": created, "status": "completed",
                     "model": model_name, "output": output_items, "output_text": out_text,
-                    "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
+                    "usage": _responses_usage(in_toks, out_toks, stats),
+                    "timings": _cache_details(stats),
                 })
                 sys.stderr.write(
                     f"[gen] responses-sync prompt={in_toks} comp={out_toks} "
@@ -3251,7 +3313,8 @@ def make_handler(ctx: ServerContext):
                         "response": {
                             "id": resp_id, "object": "response", "created_at": created, "status": "completed",
                             "model": model_name, "output": final_items, "output_text": acc_text,
-                            "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
+                            "usage": _responses_usage(in_toks, out_toks, stats),
+                            "timings": _cache_details(stats),
                         },
                     })
                 sys.stderr.write(
@@ -3501,6 +3564,7 @@ def make_handler(ctx: ServerContext):
                             "spec_avg_accept": round(float(stats.get("avg_accept", 1.0)), 2),
                             "prompt_tokens": prompt_tok_count,
                             "completion_tokens": comp_tokens,
+                            **_cache_details(stats),
                         },
                     }
                     if include_usage:
@@ -3509,6 +3573,9 @@ def make_handler(ctx: ServerContext):
                             "completion_tokens": comp_tokens,
                             "total_tokens": prompt_tok_count + comp_tokens,
                         }
+                        cached = _cached_tokens(stats)
+                        if cached is not None:
+                            final_chunk["usage"]["prompt_tokens_details"] = {"cached_tokens": cached}
                     self._send_sse(final_chunk)
                     try:
                         self.wfile.write(b"data: [DONE]\n\n")
@@ -3663,8 +3730,12 @@ def make_handler(ctx: ServerContext):
                     "spec_avg_accept": round(float(stats.get("avg_accept", 1.0)), 2),
                     "prompt_tokens": prompt_tok_count,
                     "completion_tokens": comp_tokens,
+                    **_cache_details(stats),
                 },
             }
+            cached = _cached_tokens(stats)
+            if cached is not None:
+                resp["usage"]["prompt_tokens_details"] = {"cached_tokens": cached}
             self._send_json(200, resp)
             sys.stderr.write(
                 f"[gen] sync prompt={prompt_tok_count} comp={comp_tokens} "
