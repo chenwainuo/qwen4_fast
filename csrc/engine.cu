@@ -60,6 +60,13 @@
 #include "sampling.cuh"
 #include "kernels_w24_jmeans_topk.cuh"
 
+// Build identity, stamped by tools/build_iq.sh --blackwell:
+//   <fork-owner>-<YYMMDD build date>-<short HEAD>-<branch>
+// Ad-hoc nvcc builds omit the macro and honestly report "unknown".
+#ifndef QWEN4_BUILD_VERSION
+#define QWEN4_BUILD_VERSION "unknown"
+#endif
+
 // ---------------------------------------------------------------------------------------
 // Generation cancellation: the Python server sends SIGUSR1 when the HTTP client disappears
 // mid-stream, so the decode loop can break at the next step instead of burning the remaining
@@ -5649,6 +5656,8 @@ void Qwen4Engine::dump_dflash_train(const std::vector<std::vector<int64_t>>& pro
 // CLI Entrypoint: takes comma-separated prompt token IDs, runs nospec or dflash2
 // ============================================================================
 int main(int argc, char** argv) {
+    printf("version: %s\n", QWEN4_BUILD_VERSION);
+    fflush(stdout);
     std::string target_q4b = "/root/models/qwen4_gpu.q4b";
     std::string dflash_q4b = "/root/models/dflash2.q4b";
     std::string raw_dir    = "/root/models/qwen4_nvfp4";
