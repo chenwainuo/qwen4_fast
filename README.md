@@ -220,6 +220,8 @@ qwen4 connect <tool> --write --check   # preview without --write; verify live en
 | **Hermes** | `/v1/chat/completions` | `~/.hermes/config.yaml` (`model:` block, `.bak` backup) |
 | **Cline / Cherry Studio / Open WebUI / Chatbox** | `/v1` or `/v1/messages` | Base URL `http://127.0.0.1:8080/v1`, key `local`, model `qwen4-35b-a3b` |
 
+The daemon mirrors all server and engine diagnostics to `./logs/serve-<port>-<timestamp>.log` by default — including `[engine-err]` lines drained from the engine child's stderr — so a direct launch is still diagnosable after the fact. Override the location with `--log-file PATH`, or pass `--no-log-file` to disable the mirror.
+
 <details>
 <summary><b>Auto-Generated <code>opencode.json</code> &amp; Mobile PWA Example</b></summary>
 
