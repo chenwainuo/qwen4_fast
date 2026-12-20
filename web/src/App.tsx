@@ -267,13 +267,11 @@ export default function App() {
           </div>
 
           <p className="footer-method">
-            <strong>Methodology.</strong> Every number is measured directly on real hardware (greedy temp=0, 0-diff
-            parity) against upstream <span className="mono">llama.cpp</span> (
-            <span className="mono">{data.llamacppBuild}</span>, <span className="mono">GSQ-RCO-IQ3_XXS</span>,{' '}
-            <span className="mono">-ngl 99</span> on ≥16 GB / <span className="mono">-ngl 30</span> on 12 GB). Speed
-            ratios reference Sonnet 4.5 API median (~80 tok/s); quality tier references Artificial Analysis v5
-            (Qwen4-35B-A3B = 25 vs Haiku 4.5 = 7–11, below Haiku 5.5 = 36–37) plus each card&apos;s measured
-            HumanEval-164 pass@1.
+            <strong>Methodology.</strong> The 32K GPQA Diamond result uses sampled decoding. Speculative parity
+            checks compare greedy decoding (<span className="mono">temp=0</span>) with speculation on and off.
+            HE-164 shows HumanEval pass@1 for each device and quantization where measured. The CUDA{' '}
+            <span className="mono">llama.cpp</span> baseline uses build <span className="mono">{data.llamacppBuild}</span>.
+            Sonnet 4.5 speed ratios use an approximate API median of 80 tok/s.
           </p>
 
           <div className="footer-bottom">

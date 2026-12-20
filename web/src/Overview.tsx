@@ -826,7 +826,7 @@ function Explorer() {
               <span className="tag mono">{fmtQuantShort(selected.quant)}</span>
               <span className="tag mono">{fmtMaxCtxShort(selected)}</span>
               <span className="tag mono">{fmtExperts(selected.expertsResident)}</span>
-              <span className="tag mono">{selected.benchSimilarTo}</span>
+              <span className="tag mono">HE-164 {selected.hePass1 ?? 'not measured'}</span>
             </div>
 
             {selected.notes && <p className="spotlight-note">{selected.notes}</p>}

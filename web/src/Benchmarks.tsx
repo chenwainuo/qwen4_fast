@@ -267,9 +267,8 @@ export default function Benchmarks({
         <p className="eyebrow-text mono">Receipts</p>
         <h1>Quality &amp; speed benchmarks</h1>
         <p>
-          Directly measured on real hardware (greedy <span className="mono">temp=0</span>, 100%{' '}
-          <span className="mono">0</span>-diff speculative parity). Non-saturated reasoning, unseen competitive
-          coding, and real tool-calling benchmarks alongside head-to-head hardware speed receipts.
+          The RTX 5090 <span className="mono">--fp6</span> results below use 32K sampled decoding for GPQA Diamond
+          and greedy decoding (<span className="mono">temp=0</span>) for LiveCodeBench and BFCL.
         </p>
       </header>
 
@@ -543,7 +542,7 @@ export default function Benchmarks({
             className="chip mono"
             title="Verified on 1× RTX 5090 (--fp6) using Qwen4 official sampling (temp=1.0, top_p=0.95, top_k=20, 32K cap)."
           >
-            32K Qwen4 sampled · verified · <time dateTime={VERIFY_ASOF}>{VERIFY_ASOF}</time>
+            GPQA · 32K sampled · <time dateTime={VERIFY_ASOF}>{VERIFY_ASOF}</time>
           </span>
         </p>
         <TableWrap label="Non-Saturated Quality Matrix">
@@ -600,7 +599,7 @@ export default function Benchmarks({
                 <td className="dev mono">NVFP4+MXFP6 (--fp6 · 32 GB)</td>
                 <td className="num mono hi">
                   <span className="v">84.3%*</span>
-                  <span className="u">32K · 411 t/s</span>
+                  <span className="u">32K sampled · 411 t/s</span>
                 </td>
                 <td className="num mono hi">
                   <span className="v">48.0%</span>
@@ -626,7 +625,7 @@ export default function Benchmarks({
                 <td className="dev mono">Unsloth UD-Q4_K_M (qwen4_fast_iq)</td>
                 <td className="num mono">
                   <span className="v">79.8%</span>
-                  <span className="u">345 t/s (8K cap)</span>
+                  <span className="u">8K greedy · 345 t/s</span>
                 </td>
                 <td className="num mono muted">
                   <NA />
@@ -788,11 +787,12 @@ export default function Benchmarks({
       <section className="block">
         <div className="block-head">
           <h2>Hardware decode &amp; prefill speeds</h2>
-          <span className="block-kicker mono">{uniqueGpuCount} real devices vs llama.cpp</span>
+          <span className="block-kicker mono">{uniqueGpuCount} devices</span>
         </div>
         <p className="block-sub">
-          Every number measured directly on physical hardware (single-stream greedy <span className="mono">temp=0</span>,
-          100% <span className="mono">0</span>-diff parity). Click any device&apos;s log link for raw receipts.
+          Speeds are in tokens per second. Average and peak speeds can come from different workloads.
+          HE-164 shows HumanEval pass@1 for the listed configuration. A dash means the result was not measured.
+          Follow each device&apos;s log link for the test settings.
         </p>
         <figure className="chart-figure">
           <a href="/charts/qwen4_fast_gpu_bars.png?v=w234" target="_blank" rel="noreferrer">
@@ -817,6 +817,7 @@ export default function Benchmarks({
                 <th className="num">Avg Out</th>
                 <th className="num">Peak</th>
                 <th className="num">Prefill</th>
+                <th className="num">HE-164 pass@1</th>
                 <th className="num">llama.cpp</th>
                 <th className="num">Speedup</th>
                 <th className="num">Logs</th>
@@ -835,9 +836,10 @@ export default function Benchmarks({
                   </td>
                   <td className="mono">{fmtQuantShort(g.quant)}</td>
                   <td className="num mono">{fmtTps(g.rawT1)}</td>
-                  <td className="num mono hi strong">{fmtTps(g.avgOut)}</td>
-                  <td className="num mono">{fmtTps(g.peakOut)}</td>
-                  <td className="num mono">{fmtTps(g.prefill)}</td>
+                  <td className="num mono hi strong" title={g.avgOutLabel}>{fmtTps(g.avgOut)}</td>
+                  <td className="num mono" title={g.peakOutLabel}>{fmtTps(g.peakOut)}</td>
+                  <td className="num mono" title={g.prefillLabel}>{fmtTps(g.prefill)}</td>
+                  <td className="num mono">{g.hePass1 ?? <NA />}</td>
                   <td className="num mono muted">{g.llamacpp?.tg256 ? fmtTps(g.llamacpp.tg256) : <NA />}</td>
                   <td className={`num mono${g.speedupAvg ? '' : ' muted'}`}>
                     {g.speedupAvg ? fmtMult(g.speedupAvg) : <NA />}
