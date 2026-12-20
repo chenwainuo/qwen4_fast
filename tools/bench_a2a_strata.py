@@ -363,7 +363,7 @@ def run_one_request(
     api_key: str,
     model_id: str,
     prompt_text: str,
-    max_tokens: int,
+    max_tokens: Optional[int],
     temperature: float,
     top_p: float,
     top_k: int,
@@ -371,11 +371,11 @@ def run_one_request(
     enable_thinking: bool,
     reasoning_effort: str,
     timeout_s: float = 300.0,
+    thinking_budget: Optional[int] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "model": model_id,
         "messages": [{"role": "user", "content": prompt_text}],
-        "max_tokens": max_tokens,
         "temperature": temperature,
         "top_p": top_p,
         "seed": seed,
@@ -386,6 +386,10 @@ def run_one_request(
             "preserve_thinking": True,
         },
     }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if thinking_budget is not None:
+        payload["thinking_budget"] = thinking_budget
     if enable_thinking and reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
         payload["chat_template_kwargs"]["reasoning_effort"] = reasoning_effort
@@ -534,7 +538,13 @@ def main() -> None:
     ap.add_argument("--categories", default="", help="Optional comma-separated category filter (prose,code,json,edit,long_8k,long_16k)")
     ap.add_argument("--warmup", type=int, default=1, help="Number of warmup calls before measuring")
     ap.add_argument("--cold-nonce", default="", help="Optional unique nonce prepended to every prompt so repeat runs cannot hit conversation prefix caches on any engine")
+    ap.add_argument("--server-max-tokens", action="store_true", help="Omit max_tokens on measured requests to use the server default")
+    ap.add_argument("--thinking-budget", type=int, help="Override server thinking budget (0 disables the limit)")
     args = ap.parse_args()
+    if args.server_max_tokens and args.max_tokens_override:
+        ap.error("--server-max-tokens conflicts with --max-tokens-override")
+    if args.thinking_budget is not None and (not args.thinking or args.thinking_budget < 0):
+        ap.error("--thinking-budget requires --thinking and a non-negative budget")
 
     model_id = args.model or get_first_model_id(args.url, args.api_key)
     prompts = build_16_prompts()
@@ -557,17 +567,21 @@ def main() -> None:
             "Reply with the single word READY.", 32,
             args.temperature, args.top_p, args.top_k, args.seed + w,
             args.thinking, args.reasoning_effort,
+            thinking_budget=args.thinking_budget,
         )
         print(f"  warmup {w+1}/{args.warmup} ok")
 
     rows: List[Dict[str, Any]] = []
     for idx, p in enumerate(prompts):
         mt = args.max_tokens_override if args.max_tokens_override > 0 else p["max_tokens"]
+        if args.server_max_tokens:
+            mt = None
         res = run_one_request(
             args.url, args.api_key, model_id,
             p["prompt"], mt,
             args.temperature, args.top_p, args.top_k, args.seed,
             args.thinking, args.reasoning_effort,
+            thinking_budget=args.thinking_budget,
         )
         row = {"id": p["id"], "category": p["category"], "max_tokens": mt, **res}
         rows.append(row)
@@ -596,6 +610,10 @@ def main() -> None:
         "summary": summary,
         "results": rows,
     }
+    if args.server_max_tokens:
+        out_obj["params"]["server_max_tokens"] = True
+    if args.thinking_budget is not None:
+        out_obj["params"]["thinking_budget"] = args.thinking_budget
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(out_obj, indent=2), encoding="utf-8")
 
