@@ -19,6 +19,7 @@
 #include <cstring>
 #include "model_format_iq.hpp"
 #include "ggml_iq_common.cuh"
+#include "kernels_kv_stream.cuh"  // --kv-resident: QsaStreamCtx (nullptr = feature off)
 
 namespace q4iq {
 
@@ -2217,7 +2218,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode,
     const TreeSpecIQ* __restrict__ tree_spec = nullptr,
     int8_t* __restrict__ idx_spec_k_s8 = nullptr,
-    float* __restrict__ idx_spec_k_sc = nullptr
+    float* __restrict__ idx_spec_k_sc = nullptr,
+    const QsaStreamCtx* __restrict__ sctx = nullptr  // --kv-resident (INT8 only); null = flat path
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2285,6 +2287,17 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(k_cache)[base_k * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) k_scales[base_k * 8 + (d >> 5)] = __float2half(sc);
+            if (sctx) {   // --kv-resident: write-through to the resident slot (host copy above is authoritative)
+                int blk = store_pos >> 2;
+                int slot = (blk >= 0 && blk < sctx->max_groups) ? sctx->page_table[blk] : -1;
+                if (slot >= 0 && slot < sctx->n_slots && sctx->slot_block[slot] == blk) {
+                    int t = store_pos & 3;
+                    uint8_t* pg = sctx->slot_pool + (size_t)slot * sctx->page_bytes;
+                    pg[kResKRegion() + (size_t)t * 512 + kh * 256 + d] = (uint8_t)(int8_t)q;
+                    if ((d & 31) == 0)
+                        *reinterpret_cast<half*>(pg + kResKscRegion() + (size_t)t * 32 + kh * 16 + (d >> 5) * 2) = __float2half(sc);
+                }
+            }
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2308,6 +2321,17 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(v_cache)[base_v * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) v_scales[base_v * 8 + (d >> 5)] = __float2half(sc);
+            if (sctx) {   // --kv-resident: write-through to the resident slot (host copy above is authoritative)
+                int blk = store_pos >> 2;
+                int slot = (blk >= 0 && blk < sctx->max_groups) ? sctx->page_table[blk] : -1;
+                if (slot >= 0 && slot < sctx->n_slots && sctx->slot_block[slot] == blk) {
+                    int t = store_pos & 3;
+                    uint8_t* pg = sctx->slot_pool + (size_t)slot * sctx->page_bytes;
+                    pg[kResVRegion() + (size_t)t * 512 + vh * 256 + d] = (uint8_t)(int8_t)q;
+                    if ((d & 31) == 0)
+                        *reinterpret_cast<half*>(pg + kResVscRegion() + (size_t)t * 32 + vh * 16 + (d >> 5) * 2) = __float2half(sc);
+                }
+            }
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2426,7 +2450,8 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
     half* const* __restrict__ k_scales,
     half* const* __restrict__ v_scales,
     const int* __restrict__ d_base_pos, int base_pos_imm,
-    const int8_t* __restrict__ commit_path, int commit_n
+    const int8_t* __restrict__ commit_path, int commit_n,
+    QsaStreamCtx* sctxs = nullptr   // [NUM_QSA_LAYERS] --kv-resident ctx array (nullptr = flat mode)
 ) {
     if (commit_path == nullptr || commit_n <= 1) return;
     int qi = blockIdx.x;
@@ -2438,6 +2463,7 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
     void* vc = v_caches[qi];
     half* ks = (KV_MODE != 0) ? k_scales[qi] : nullptr;
     half* vs = (KV_MODE != 0) ? v_scales[qi] : nullptr;
+    QsaStreamCtx* sc = sctxs ? &sctxs[qi] : nullptr;   // INT8 only (caller passes nullptr otherwise)
 
     for (int m = 1; m < commit_n; ++m) {
         int src_b = (int)commit_path[m];
@@ -2448,11 +2474,30 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
             reinterpret_cast<__nv_bfloat16*>(kc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(kc)[s_row * 256 + d];
             reinterpret_cast<__nv_bfloat16*>(vc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(vc)[s_row * 256 + d];
         } else if constexpr (KV_MODE == 1) {
-            reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
-            reinterpret_cast<int8_t*>(vc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(vc)[s_row * 256 + d];
+            int8_t kval = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
+            int8_t vval = reinterpret_cast<const int8_t*>(vc)[s_row * 256 + d];
+            reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = kval;
+            reinterpret_cast<int8_t*>(vc)[d_row * 256 + d] = vval;
             if (d < 8) {
-                ks[d_row * 8 + d] = ks[s_row * 8 + d];
-                vs[d_row * 8 + d] = vs[s_row * 8 + d];
+                half ksc = ks[s_row * 8 + d];
+                half vsc = vs[s_row * 8 + d];
+                ks[d_row * 8 + d] = ksc;
+                vs[d_row * 8 + d] = vsc;
+            }
+            if (sc) {   // --kv-resident: refresh the resident slot; host rows above are authoritative
+                int d_pos = base_pos + m;
+                int blk = d_pos >> 2;
+                int slot = (blk >= 0 && blk < sc->max_groups) ? sc->page_table[blk] : -1;
+                if (slot >= 0 && slot < sc->n_slots && sc->slot_block[slot] == blk) {
+                    int t = d_pos & 3;
+                    uint8_t* pg = sc->slot_pool + (size_t)slot * sc->page_bytes;
+                    pg[kResKRegion() + (size_t)t * 512 + kh * 256 + d] = (uint8_t)kval;
+                    pg[kResVRegion() + (size_t)t * 512 + kh * 256 + d] = (uint8_t)vval;
+                    if (d < 8) {
+                        *reinterpret_cast<half*>(pg + kResKscRegion() + (size_t)t * 32 + kh * 16 + d * 2) = ks[d_row * 8 + d];
+                        *reinterpret_cast<half*>(pg + kResVscRegion() + (size_t)t * 32 + kh * 16 + d * 2) = vs[d_row * 8 + d];
+                    }
+                }
             }
         } else {
             if (d < 128) {

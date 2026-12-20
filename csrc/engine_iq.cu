@@ -576,6 +576,31 @@ struct Qwen4IQEngine {
     float*  d_idx_k_sc[NUM_QSA_LAYERS]{};
     __nv_bfloat16* d_idx_tail[NUM_QSA_LAYERS]{};      // [3, 128]
     __nv_bfloat16* d_idx_raw_save[NUM_QSA_LAYERS]{};  // [8, 128]
+    // --kv-resident (P0-D, INT8 only; ported/adapted from OrpheusFei #11 e80d1dc):
+    // d_k_cache/d_v_cache/scales then point at pinned UVA host pools (authoritative, flat
+    // layout unchanged) and a VRAM slot pool caches hot 4-token groups; see kernels_kv_stream.cuh.
+    bool kv_resident = false;
+    int  kv_resident_tokens = 0;              // effective N (tokens); 0 = off
+    int  kv_resident_slots = 0;               // tokens/4 (4-aligned by validation)
+    int  kv_resident_miss_cap = 0;            // per-layer bounded miss list (= n_slots)
+    QsaStreamCtx* d_stream_ctx = nullptr;     // [NUM_QSA_LAYERS] in VRAM
+    void* h_stream_k[NUM_QSA_LAYERS]{};       // pinned host pointers for prefill DMA
+    void* h_stream_v[NUM_QSA_LAYERS]{};
+    void* h_stream_ks[NUM_QSA_LAYERS]{};
+    void* h_stream_vs[NUM_QSA_LAYERS]{};
+    uint8_t* d_stream_pf_k = nullptr;        // one flat KV layer shared by all prefill layers
+    uint8_t* d_stream_pf_v = nullptr;
+    half* d_stream_pf_ks = nullptr;
+    half* d_stream_pf_vs = nullptr;
+    uint64_t (*h_stream_stats)[2] = nullptr;  // opt-in snapshot: copied pages, overflow calls
+    void* d_slot_pool[NUM_QSA_LAYERS]{};
+    int*  d_page_table[NUM_QSA_LAYERS]{};
+    int*  d_slot_block[NUM_QSA_LAYERS]{};
+    int*  d_slot_stamp[NUM_QSA_LAYERS]{};
+    int*  d_slot_ref[NUM_QSA_LAYERS]{};
+    int*  d_stream_ctl[NUM_QSA_LAYERS]{};
+    int*  d_stream_miss[NUM_QSA_LAYERS]{};
+    int*  d_stream_task[NUM_QSA_LAYERS]{};
     // Wave 24D: All-10-layer QSA pointer arrays + speculative tree indexer buffer (<2 KB VRAM!)
     void** d_k_cache_ptrs = nullptr;
     void** d_v_cache_ptrs = nullptr;
@@ -938,7 +963,8 @@ struct Qwen4IQEngine {
         int vram_reserve_mb,
         int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
         float cvec_scale,
-        const std::string& ple_io, size_t ple_cache_rows, bool prefetch_ple
+        const std::string& ple_io, size_t ple_cache_rows, bool prefetch_ple,
+        std::optional<int> req_kv_resident = std::nullopt // --kv-resident N tokens (0 = off; INT8 only)
     ) {
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
@@ -1450,7 +1476,7 @@ struct Qwen4IQEngine {
 
         // 5. Auto-select highest-precision KV mode & allocate states + KV + scratch!
         max_seq = req_max_seq;
-        max_groups = (max_seq + 3) / 4;
+        max_groups = max_seq / 4 + (max_seq % 4 != 0);
         if (req_kv_mode >= 0) {
             kv_mode = req_kv_mode;
         } else {
@@ -1466,6 +1492,20 @@ struct Qwen4IQEngine {
             } else {
                 kv_mode = 2; // 6 GB GPU tier: INT4 KV preserves VRAM for hot experts!
             }
+        }
+        constexpr int default_resident = 65536;
+        kv_resident_tokens = req_kv_resident.value_or(
+            kv_mode == 1 && max_seq >= default_resident ? default_resident : 0);
+        if (kv_resident_tokens < 0 || kv_resident_tokens > max_seq || kv_resident_tokens % 4 != 0) {
+            fprintf(stderr, "ERROR: --kv-resident expects a multiple of 4 between 0 and --max-seq=%d\n", max_seq);
+            std::exit(1);
+        }
+        kv_resident = kv_resident_tokens > 0;
+        kv_resident_slots = kv_resident ? kv_resident_tokens / 4 : 0;
+        kv_resident_miss_cap = kv_resident_slots;  // one task per slot; overflow stays unresident
+        if (kv_resident && kv_mode != 1) {
+            fprintf(stderr, "ERROR: --kv-resident requires INT8 KV (got kv_mode=%d; pass --kv int8)\n", kv_mode);
+            std::exit(1);
         }
         allocate_states_and_scratch(!disable_wy && eff_total_b >= (5ULL << 30), eff_total_b < (20ULL << 30));
 
@@ -1798,9 +1838,92 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpy(d_gdn_dt_bias_ptrs,   h_dt_bias,       30 * sizeof(const float*),   cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_gdn_state_ptrs,     d_gdn_state,     30 * sizeof(float*),         cudaMemcpyHostToDevice));
 
+        // --kv-resident setup (INT8 only, opt-in): authoritative K/V/scale pools move to
+        // pinned device-mapped host memory (flat layout unchanged, so every existing
+        // kernel keeps working); a VRAM slot pool caches hot 4-token groups. Adapted from
+        // OrpheusFei #11 e80d1dc. Use the same mapped allocation as the other host
+        // buffers. Keep both the host pointer for prefill DMA and the device alias
+        // for kernel reads and writes.
+        if (kv_resident) {
+            const int page_bytes = kResPageBytes();
+            const size_t padded_tokens = (size_t)max_groups * 4;  // resident fills read whole pages
+            const size_t kb_r = padded_tokens * 2 * 256 * sizeof(int8_t);
+            const size_t sb_r = padded_tokens * 2 * 8 * sizeof(half);
+            CUDA_CHECK(cudaMalloc(&d_stream_pf_k, 2 * kb_r + 2 * sb_r));
+            d_stream_pf_v = d_stream_pf_k + kb_r;
+            d_stream_pf_ks = reinterpret_cast<half*>(d_stream_pf_v + kb_r);
+            d_stream_pf_vs = reinterpret_cast<half*>(d_stream_pf_v + kb_r + sb_r);
+            if (std::getenv("QWEN4_KV_RESIDENT_STATS") != nullptr) {
+                CUDA_CHECK(cudaMallocHost(&h_stream_stats, NUM_QSA_LAYERS * sizeof(*h_stream_stats)));
+            }
+            CUDA_CHECK(cudaMalloc(&d_stream_ctx, NUM_QSA_LAYERS * sizeof(QsaStreamCtx)));
+            QsaStreamCtx h_ctx[NUM_QSA_LAYERS];
+            double host_total = 0.0;
+            for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+                host_total += (double)(2 * kb_r + 2 * sb_r);
+                uint8_t* hk = nullptr; uint8_t* hv = nullptr; uint8_t* hks = nullptr; uint8_t* hvs = nullptr;
+                if (!alloc_numa_interleaved_mapped(&hk, kb_r) ||
+                    !alloc_numa_interleaved_mapped(&hv, kb_r) ||
+                    !alloc_numa_interleaved_mapped(&hks, sb_r) ||
+                    !alloc_numa_interleaved_mapped(&hvs, sb_r)) {
+                    fprintf(stderr, "ERROR: Failed to allocate --kv-resident host KV pools for layer %d\n", q);
+                    std::exit(1);
+                }
+                void* dk = nullptr; void* dv = nullptr; void* dks = nullptr; void* dvs = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer(&dk, hk, 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&dv, hv, 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&dks, hks, 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&dvs, hvs, 0));
+                h_stream_k[q] = hk; h_stream_v[q] = hv; h_stream_ks[q] = hks; h_stream_vs[q] = hvs;
+                d_k_cache[q] = dk;
+                d_v_cache[q] = dv;
+                d_k_scales[q] = reinterpret_cast<half*>(dks);
+                d_v_scales[q] = reinterpret_cast<half*>(dvs);
+                CUDA_CHECK(cudaMalloc(&d_slot_pool[q], (size_t)kv_resident_slots * page_bytes));
+                CUDA_CHECK(cudaMalloc(&d_page_table[q], (size_t)max_groups * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_page_table[q], 0xFF, (size_t)max_groups * sizeof(int)));  // -1 = unresident
+                CUDA_CHECK(cudaMalloc(&d_slot_block[q], (size_t)kv_resident_slots * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_slot_block[q], 0xFF, (size_t)kv_resident_slots * sizeof(int)));  // -1 = empty
+                CUDA_CHECK(cudaMalloc(&d_slot_stamp[q], (size_t)kv_resident_slots * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_slot_stamp[q], 0, (size_t)kv_resident_slots * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_slot_ref[q], (size_t)kv_resident_slots * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_slot_ref[q], 0, (size_t)kv_resident_slots * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_stream_ctl[q], 16 * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_stream_ctl[q], 0, 16 * sizeof(int)));
+                int epoch0 = 1;
+                CUDA_CHECK(cudaMemcpy(d_stream_ctl[q], &epoch0, sizeof(int), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMalloc(&d_stream_miss[q], (size_t)kv_resident_miss_cap * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_stream_task[q], (size_t)kv_resident_miss_cap * sizeof(int)));
+                h_ctx[q] = QsaStreamCtx{
+                    d_page_table[q], d_slot_block[q], d_slot_stamp[q], d_slot_ref[q], d_stream_ctl[q],
+                    d_stream_miss[q], d_stream_task[q], reinterpret_cast<uint8_t*>(d_slot_pool[q]),
+                    reinterpret_cast<const uint8_t*>(dk), reinterpret_cast<const uint8_t*>(dv),
+                    reinterpret_cast<const uint16_t*>(dks), reinterpret_cast<const uint16_t*>(dvs),
+                    kv_resident_slots, kv_resident_miss_cap, page_bytes, max_groups
+                };
+            }
+            CUDA_CHECK(cudaMemcpy(d_stream_ctx, h_ctx, NUM_QSA_LAYERS * sizeof(QsaStreamCtx), cudaMemcpyHostToDevice));
+            printf("--kv-resident ON: %d slots/layer (%d tokens/layer, %.1f MB/layer VRAM), host KV pools %.2f GiB pinned, page=%dB "
+                   "(adapted from OrpheusFei #11 e80d1dc, INT8 only)\n",
+                   kv_resident_slots, kv_resident_tokens,
+                   (double)((size_t)kv_resident_slots * page_bytes) / 1048576.0,
+                   host_total / 1073741824.0, page_bytes);
+            // Count the shared staging layer, page/slot tables, CLOCK state and copy tasks.
+            const int64_t metadata = sizeof(QsaStreamCtx) + sizeof(int) *
+                (max_groups + 3LL * kv_resident_slots + 16 + 2LL * kv_resident_miss_cap);
+            const int64_t saved_per_layer = (int64_t)(max_seq - kv_resident_tokens) * page_bytes / 4 - metadata;
+            const int64_t net = NUM_QSA_LAYERS * saved_per_layer - (int64_t)(2 * kb_r + 2 * sb_r);
+            printf("  Estimated KV VRAM savings vs native INT8 incl. staging and metadata: %+.2f MiB\n",
+                   net / 1048576.0);
+            if (net <= 0)
+                printf("  WARNING: no VRAM saved. Reduce --kv-resident or set it to 0 to disable streaming.\n");
+        }
+
         // KV Cache (10 QSA layers)
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            if (kv_mode == 0) {
+            if (kv_resident) {
+                // d_k_cache/d_v_cache/scales already point at the pinned host pools (set up above).
+            } else if (kv_mode == 0) {
                 size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
                 CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
@@ -2237,6 +2360,22 @@ struct Qwen4IQEngine {
         }
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
             CUDA_CHECK(cudaMemsetAsync(d_idx_tail[q], 0, 3 * 128 * sizeof(__nv_bfloat16), stream));
+            if (kv_resident) {
+                // Fresh conversation: every block becomes unresident (stale slots would be
+                // misread as new KV!). Stream-ordered before any subsequent reader runs.
+                CUDA_CHECK(cudaMemsetAsync(d_page_table[q], 0xFF, (size_t)max_groups * sizeof(int), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_slot_block[q], 0xFF, (size_t)kv_resident_slots * sizeof(int), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_slot_stamp[q], 0, (size_t)kv_resident_slots * sizeof(int), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_slot_ref[q], 0, (size_t)kv_resident_slots * sizeof(int), stream));
+                int ctl_reset[16] = {0};
+                ctl_reset[0] = 1;   // epoch restarts at 1; stamps are 0, so nothing looks "in use"
+                CUDA_CHECK(cudaMemcpyAsync(d_stream_ctl[q], ctl_reset, 16 * sizeof(int), cudaMemcpyHostToDevice, stream));
+                // Prefix-cache hit path: reset_state() is NOT called, so slots for blocks
+                // < start_pos stay resident and fresh — restored KV bytes already live in
+                // the host pools and the store kernels write-through to resident slots, so
+                // held slots are never stale. Blocks >= start_pos get overwritten by the
+                // prefill stores (write-through) before any read.
+            }
         }
         int z = 0;
         int64_t one = 1;
@@ -2552,6 +2691,11 @@ struct Qwen4IQEngine {
                     matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path);
                 }
 
+                QsaStreamCtx* sc = kv_resident ? d_stream_ctx + qi : nullptr;
+                // Short cache hits can fetch sparse pages instead of staging the entire prefix.
+                const bool resolve_cached_suffix = B <= 64 && pos_imm >= 32768 &&
+                    kv_resident_tokens >= 16384 && pf_last_reused == (uint64_t)pos_imm;
+                const bool stage_kv = sc && !is_verify && B > 8 && pos_ptr == nullptr && !resolve_cached_suffix;
                 k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 25), 256, 0, stream>>>(
                     d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
                     lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
@@ -2560,7 +2704,21 @@ struct Qwen4IQEngine {
                     d_idx_k_grp[qi], d_idx_k_sc[qi],
                     is_verify ? d_idx_raw_save[qi] : nullptr,
                     pos_ptr, pos_imm, kv_mode, ts,
-                    ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr);
+                    ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr,
+                    sc);
+                if (stage_kv) {
+                    // Stores keep host KV and resident slots fresh. Copy the valid prefix while the indexer runs.
+                    const size_t tokens = (size_t)pos_imm + B;
+                    const size_t code_bytes = tokens * 2 * 256 * sizeof(int8_t);
+                    const size_t scale_bytes = tokens * 2 * 8 * sizeof(half);
+                    CUDA_CHECK(cudaEventRecord(ev_stage_fork, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream_copy, ev_stage_fork, 0));
+                    CUDA_CHECK(cudaMemcpyAsync(d_stream_pf_k, h_stream_k[qi], code_bytes, cudaMemcpyHostToDevice, stream_copy));
+                    CUDA_CHECK(cudaMemcpyAsync(d_stream_pf_v, h_stream_v[qi], code_bytes, cudaMemcpyHostToDevice, stream_copy));
+                    CUDA_CHECK(cudaMemcpyAsync(d_stream_pf_ks, h_stream_ks[qi], scale_bytes, cudaMemcpyHostToDevice, stream_copy));
+                    CUDA_CHECK(cudaMemcpyAsync(d_stream_pf_vs, h_stream_vs[qi], scale_bytes, cudaMemcpyHostToDevice, stream_copy));
+                    CUDA_CHECK(cudaEventRecord(ev_stage_join, stream_copy));
+                }
                 if (!is_verify) {
                     k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
                         d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
@@ -2601,20 +2759,35 @@ struct Qwen4IQEngine {
                     topk_arg = d_qsa_topk;
                 }
 
+                if (stage_kv) {
+                    // The next layer's DMA also waits for its store, after this layer has consumed the scratch.
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, ev_stage_join, 0));
+                } else if (sc) {
+                    k_kv_resident_resolve_mark<<<B, 256, 0, stream>>>(sc, topk_arg, pos_ptr, pos_imm, B);
+                    k_kv_resident_copy<<<128, 256, 0, stream>>>(sc);
+                }
+
                 // Wave 5/24D: Universal GQA-8 FP16-TC QSA Attention (0-overhead 1-CTA-per-query Tree-QSA!)
                 int n_splits = (is_verify || B == 1) ? 16 : 1;
                 if (kv_mode == 0) {
                     k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
-                } else if (kv_mode == 1 && qsa_packed_i8_prefill && !exact_path && pos_ptr == nullptr) {
-                    k_qsa_gqa8_f16tc_iq<1, true><<<dim3(B, 2, 1), 128, 0, stream>>>(
-                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                        d_part_O, d_part_m, d_part_l, nullptr, pos_imm, 1);
                 } else if (kv_mode == 1) {
-                    k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                    const void* k = stage_kv ? d_stream_pf_k : d_k_cache[qi];
+                    const void* v = stage_kv ? d_stream_pf_v : d_v_cache[qi];
+                    const half* ks = stage_kv ? d_stream_pf_ks : d_k_scales[qi];
+                    const half* vs = stage_kv ? d_stream_pf_vs : d_v_scales[qi];
+                    const QsaStreamCtx* attn_ctx = stage_kv ? nullptr : sc;
+                    if (qsa_packed_i8_prefill && !exact_path && pos_ptr == nullptr) {
+                        k_qsa_gqa8_f16tc_iq<1, true><<<dim3(B, 2, 1), 128, 0, stream>>>(
+                            d_q_rot, k, v, ks, vs, topk_arg,
+                            d_part_O, d_part_m, d_part_l, nullptr, pos_imm, 1, nullptr, attn_ctx);
+                    } else {
+                        k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, k, v, ks, vs, topk_arg,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts, attn_ctx);
+                    }
                 } else {
                     k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -3440,6 +3613,26 @@ struct Qwen4IQEngine {
         return next_tok;
     }
 
+    // Opt-in (QWEN4_KV_RESIDENT_STATS): snapshot cumulative copied/overflow counters
+    // AFTER generate's decode loop, so decode claims are included. No-op when disabled.
+    void stream_stats_report(const char* phase) {
+        if (!h_stream_stats) return;
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            CUDA_CHECK(cudaMemcpyAsync(h_stream_stats[q], d_stream_ctl[q] + 6,
+                sizeof(h_stream_stats[q]), cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        uint64_t copied_pages = 0, overflow_calls = 0;
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            copied_pages += h_stream_stats[q][0];
+            overflow_calls += h_stream_stats[q][1];
+        }
+        fprintf(stderr, "[kv-resident] %s slots/layer=%d copied_pages=%llu overflow_calls=%llu\n",
+                phase, kv_resident_slots,
+                (unsigned long long)copied_pages, (unsigned long long)overflow_calls);
+        fflush(stderr);
+    }
+
     std::vector<int64_t> generate_nospec(
         const std::vector<int64_t>& prompt_ids, int max_new,
         const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
@@ -3459,7 +3652,7 @@ struct Qwen4IQEngine {
         auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
         out.push_back(tok);
         if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
-        if (is_stop(tok) || max_new <= 1) { dec_sec = 1e-9; return out; }
+        if (is_stop(tok) || max_new <= 1) { dec_sec = 1e-9; stream_stats_report("post-generate"); return out; }
 
         double td0 = now_sec();
         PoolGuard _pg(cpu_pool, hybrid_offload);
@@ -3495,6 +3688,7 @@ struct Qwen4IQEngine {
             if (is_stop(tok)) break;
         }
         dec_sec = now_sec() - td0;
+        stream_stats_report("post-generate");
         return out;
     }
 
@@ -3525,7 +3719,8 @@ struct Qwen4IQEngine {
                     d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
             } else if (kv_mode == 1) {
                 k_qsa_kv_compact_commit_iq<1><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc,
+                    kv_resident ? d_stream_ctx : nullptr);
             } else {
                 k_qsa_kv_compact_commit_iq<2><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
                     d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
@@ -3567,7 +3762,7 @@ struct Qwen4IQEngine {
         out.push_back(anchor);
         hist.push_back(anchor);
         if (stream_tokens) { printf("T %lld\n", (long long)anchor); fflush(stdout); }
-        if (is_stop(anchor) || max_new <= 1) { dec_sec = 1e-9; avg_accept = 1.0; return out; }
+        if (is_stop(anchor) || max_new <= 1) { dec_sec = 1e-9; avg_accept = 1.0; stream_stats_report("post-generate"); return out; }
 
         // Wave 4.5: 4-gram Multi-Slot Context Match + AIMD Adaptive Window (8 -> 16 -> 32 -> 64)!
         // Zero regression on Prose/Code/JSON (starts at T=8, no 3-gram false triggers); 1,100-1,600+ tok/s on Code Edits!
@@ -3921,6 +4116,7 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         dec_sec = now_sec() - td0;
         avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
+        stream_stats_report("post-generate");
         return out;
     }
 };
@@ -4099,6 +4295,8 @@ int main(int argc, char** argv) {
 #endif
     int prefix_cache_slots = 0;  // PR #8/#6 opt-in (default off)
     int pf_chunk_cli = 0;
+    std::optional<unsigned int> kv_resident;  // explicit 0 disables the INT8 default
+    bool unknown_kv_mode = false;
     float cvec_scale = 1.0f, df_conf = -1.0f;
     bool use_tree = true;
     float tree_temp = 1.25f, tree_temp_sample = 1.60f, tree_decay = 0.95f, tree_stop_p = -1.0f;
@@ -4204,9 +4402,33 @@ int main(int argc, char** argv) {
             else if (km == "int8") kv_mode = 1;
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
+            unknown_kv_mode = kv_mode == -1 && km != "auto";
+        }
+        else if (a == "--kv-stream" || a == "--kv-stream-slots" ||
+                 a.rfind("--kv-stream=", 0) == 0 || a.rfind("--kv-stream-slots=", 0) == 0 ||
+                 a.rfind("--kv-resident=", 0) == 0) {
+            fprintf(stderr, "ERROR: use --kv int8 --kv-resident N (tokens per layer, separate arguments)\n");
+            return 1;
+        }
+        else if (a == "--kv-resident") {
+            const std::string value = next();
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, kv_resident.emplace());
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                fprintf(stderr, "ERROR: --kv-resident expects a nonnegative integer\n");
+                return 1;
+            }
         }
     }
 
+    if (kv_resident && (*kv_resident > (unsigned int)max_seq || *kv_resident % 4 != 0)) {
+        fprintf(stderr, "ERROR: --kv-resident expects a multiple of 4 between 0 and --max-seq=%d\n", max_seq);
+        return 1;
+    }
+    if (kv_resident.value_or(0) > 0 && (unknown_kv_mode || (kv_mode != 1 && kv_mode != -1))) {
+        fprintf(stderr, "ERROR: --kv-resident requires INT8 KV (pass --kv int8)\n");
+        return 1;
+    }
     const bool direct = ple_io == "direct";
     const size_t ple_cache_rows = ple_cache_rows_cli.value_or(direct ? PLE_DIRECT_CACHE_DEFAULT : 0);
     const bool ple_prefetch = ple_prefetch_cli.value_or(direct);
@@ -4231,7 +4453,7 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
-    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch);
+    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch, kv_resident);
     if (ple_row_check_flag) {
         return eng.ple_row_check_gpu() ? 0 : 1;
     }
