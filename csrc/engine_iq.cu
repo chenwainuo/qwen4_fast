@@ -186,14 +186,23 @@ struct Q4IQFile {
         path = p;
         fp = fopen(p.c_str(), "rb");
         if (!fp) { fprintf(stderr, "Cannot open %s\n", p.c_str()); std::exit(1); }
-        if (fread(&hdr, sizeof(hdr), 1, fp) != 1 || hdr.magic != Q4IQ_MAGIC) {
+        if (fread(&hdr, sizeof(hdr), 1, fp) != 1 || hdr.magic != Q4IQ_MAGIC || hdr.version != Q4IQ_VERSION) {
             fprintf(stderr, "Invalid .q4iq header in %s\n", p.c_str()); std::exit(1);
         }
-        std::vector<Q4IQTensorEntry> ents(hdr.n_tensors);
-        if (fread(ents.data(), sizeof(Q4IQTensorEntry), hdr.n_tensors, fp) != hdr.n_tensors) {
-            fprintf(stderr, "Truncated .q4iq table in %s\n", p.c_str()); std::exit(1);
+        if (fseeko(fp, 0, SEEK_END) || ftello(fp) < 0 ||
+            (uint64_t)ftello(fp) != hdr.total_size || hdr.data_offset > hdr.total_size ||
+            !hdr.n_tensors || sizeof(hdr) + uint64_t(hdr.n_tensors) * sizeof(Q4IQTensorEntry) > hdr.data_offset ||
+            fseeko(fp, sizeof(hdr), SEEK_SET)) {
+            fprintf(stderr, "Invalid .q4iq table size in %s\n", p.c_str()); std::exit(1);
         }
-        for (const auto& e : ents) map[std::string(e.name)] = e;
+        for (uint32_t i = 0; i < hdr.n_tensors; ++i) {
+            Q4IQTensorEntry e;
+            if (fread(&e, sizeof(e), 1, fp) != 1 || !e.name[0] || !memchr(e.name, 0, sizeof(e.name)) ||
+                e.ndim > 4 || e.offset < hdr.data_offset || e.offset > hdr.total_size ||
+                e.nbytes > hdr.total_size - e.offset || !map.emplace(e.name, e).second) {
+                fprintf(stderr, "Invalid .q4iq tensor %u in %s\n", i, p.c_str()); std::exit(1);
+            }
+        }
     }
 
     const Q4IQTensorEntry& entry(const std::string& name) const {
@@ -208,7 +217,10 @@ struct Q4IQFile {
     bool has(const std::string& name) const { return map.find(name) != map.end(); }
 
     void read_slice(uint64_t file_off, void* dst, size_t nbytes) {
-        fseeko(fp, (int64_t)file_off, SEEK_SET);
+        if (file_off > hdr.total_size || nbytes > hdr.total_size - file_off ||
+            fseeko(fp, (int64_t)file_off, SEEK_SET)) {
+            fprintf(stderr, "Invalid .q4iq read in %s\n", path.c_str()); std::exit(1);
+        }
         size_t done = 0;
         uint8_t* p = reinterpret_cast<uint8_t*>(dst);
         while (done < nbytes) {
