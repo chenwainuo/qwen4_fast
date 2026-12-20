@@ -292,6 +292,17 @@ int main(int argc, char** argv) {
                 if (identical) printf("%s direct reads: %zu rows including %zu crossings and EOF tail, block=%u\n",
                                       fmts[fi], probe.size(), crossings, pd.alg);
             }
+            if (crossing_row >= 0) {
+                PleReadStats cross;
+                pd.stats = &cross;
+                int64_t repeated[] = {crossing_row, crossing_row};
+                const uint64_t start = info.data_off + crossing_row * info.row_bytes;
+                const uint64_t aligned = start - start % pd.alg;
+                check(pd.read_rows(repeated, 2, staged.data(), err) && cross.blocks == 2 &&
+                      cross.bytes == std::min<uint64_t>(info.file_size - aligned, 2ULL * pd.alg),
+                      std::string("repeated crossing row reads both blocks once ") + fmts[fi]);
+                pd.stats = nullptr;
+            }
             pd.close();
 
             // Bounded row cache: cold/warm byte identity, all-hit accounting, and
