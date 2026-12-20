@@ -280,6 +280,69 @@ class BudgetCase(unittest.TestCase):
         return budget + len(self.close_ids) + len(self.worker.answer_ids())
 
 
+class TestThinkingLoopGuard(unittest.TestCase):
+    def setUp(self) -> None:
+        class LoopWorker(FakeWorker):
+            def script(self, prompt_ids, max_new):
+                if prompt_ids[-1] == THINK_END:
+                    return self.answer_ids()
+                return [ord("x")] * max_new
+
+        self.worker = LoopWorker(burst=12)  # The guard first fires at token 96.
+        self.srv = Server(serve, self.worker, thinking_loop_guard=True, thinking_loop_note="")
+        self.addCleanup(self.srv.close)
+
+    def test_chat_at_guard_boundary(self) -> None:
+        for stream in (False, True):
+            for limit, count in ((95, 95), (96, 96), (97, 96), (98, 98)):
+                with self.subTest(stream=stream, limit=limit):
+                    body = chat_body(max_completion_tokens=limit, stream=stream, stream_options={"include_usage": True})
+                    reply = self.srv.post("/v1/chat/completions", body)
+                    if stream:
+                        reply = next(data for _, data in reply if "usage" in data)
+                    self.assertEqual(reply["choices"][0]["finish_reason"], "length")
+                    self.assertEqual(reply["usage"]["completion_tokens"], count)
+                    self.assertEqual(reply["timings"]["completion_tokens"], count)
+                    self.assertEqual(self.srv.ctx.last_completion_tokens, count)
+                    self.assertEqual(self.srv.ctx.active_requests, 0)
+                    self.assertEqual(len(self.worker.calls), 2 if limit == 98 else 1)
+
+    def test_interrupted_messages_and_responses(self) -> None:
+        for stream in (False, True):
+            for limit in (96, 97):
+                with self.subTest(stream=stream, limit=limit, api="messages"):
+                    reply = self.srv.post("/v1/messages", anthropic_body(max_tokens=limit, stream=stream))
+                    if stream:
+                        reply = next(data for name, data in reply if name == "message_delta")
+                    self.assertEqual((reply["delta"] if stream else reply)["stop_reason"], "max_tokens")
+                    self.assertEqual(reply["usage"]["output_tokens"], 96)
+                with self.subTest(stream=stream, limit=limit, api="responses"):
+                    reply = self.srv.post("/v1/responses", responses_body(max_output_tokens=limit, stream=stream))
+                    if stream:
+                        name, event = reply[-1]
+                        self.assertEqual(name, "response.incomplete")
+                        self.assertEqual(event["type"], name)
+                        reply = event["response"]
+                    self.assertEqual(reply["status"], "incomplete")
+                    self.assertEqual(reply["incomplete_details"], {"reason": "max_output_tokens"})
+                    self.assertEqual(reply["usage"]["output_tokens"], 96)
+
+    def test_guard_followed_by_answer(self) -> None:
+        reply = self.srv.post("/v1/chat/completions", chat_body(max_completion_tokens=128))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(reply["usage"]["completion_tokens"], 96 + 1 + len(self.worker.answer_ids()))
+        self.assertEqual(reply["timings"]["decode_tokens_per_second"], 100.0)
+        self.assertEqual(reply["timings"]["spec_avg_accept"], 2.0)
+
+    def test_reserve_with_guard_disabled(self) -> None:
+        self.srv.ctx.thinking_loop_guard = False
+        self.srv.ctx.thinking_answer_reserve = 512
+        reply = self.srv.post("/v1/chat/completions", chat_body(max_completion_tokens=128))
+        self.assertEqual([c["max_new"] for c in self.worker.calls], [64, 63])
+        self.assertEqual(reply["choices"][0]["message"]["content"], ANSWER)
+        self.assertEqual(reply["usage"]["completion_tokens"], 64 + 1 + len(self.worker.answer_ids()))
+
+
 class TestOverrunOnEveryPath(BudgetCase):
     """A model that would think for ever: every path must return closed reasoning, then the answer."""
 
