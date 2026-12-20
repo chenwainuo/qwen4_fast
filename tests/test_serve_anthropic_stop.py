@@ -128,6 +128,53 @@ class MalformedStopSequencesTests(unittest.TestCase):
             ctx.stream_reply.assert_called()
 
 
+class AnthropicContextLimitTests(unittest.TestCase):
+    def test_effective_limit_and_eos(self):
+        eos = 503
+        cases = [
+            (128, ids("abc"), 3, "max_tokens"),
+            (128, ids("ab") + [eos], 3, "end_turn"),
+            (128, ids("ab"), 3, "end_turn"),
+            (2, ids("ab"), 2, "max_tokens"),
+        ]
+        for stream in (False, True):
+            for requested, tokens, limit, reason in cases:
+                with self.subTest(stream=stream, requested=requested, tokens=tokens):
+                    ctx, _ = make_ctx([("tokens", tokens), ("done", {"completion_tokens": len(tokens)})])
+                    ctx.max_seq = 22  # Three prompt tokens and 16 reserved leave three positions.
+                    ctx.stop_ids = [eos]
+                    handler = Mock()
+                    handler._peer_closed.return_value = False
+                    handler._send_sse_event.return_value = True
+                    make_handler(ctx)._handle_anthropic_messages(handler, {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": requested, "stream": stream,
+                    })
+                    if stream:
+                        reply = message_delta([c.args for c in handler._send_sse_event.call_args_list])
+                    else:
+                        reply = handler._send_json.call_args.args[1]
+                    self.assertEqual((reply["delta"] if stream else reply)["stop_reason"], reason)
+                    self.assertEqual(reply["usage"]["output_tokens"], len(tokens))
+                    self.assertEqual(ctx.stream_reply.call_args.args[1], limit)
+                    self.assertEqual(ctx.end_request.call_args.args[2], reason)
+
+    def test_no_room_rejected_before_generation(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                ctx, _ = make_ctx([])
+                ctx.max_seq = 19
+                handler = Mock()
+                make_handler(ctx)._handle_anthropic_messages(handler, {
+                    "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "stream": stream,
+                })
+                code, error = handler._send_json.call_args.args
+                self.assertEqual(code, 400)
+                self.assertEqual(error["error"]["code"], "context_length_exceeded")
+                ctx.stream_reply.assert_not_called()
+                handler._send_sse_event.assert_not_called()
+
+
 class AnthropicSyncStopTests(unittest.TestCase):
     def test_stop_truncates_and_reports(self):
         body, _ = run_sync([("tokens", ids("okSTOPmore")), ("done", {})], ["STOP"])
