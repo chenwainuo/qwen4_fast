@@ -2614,7 +2614,6 @@ def make_handler(ctx: ServerContext):
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
             max_tokens = _max_tokens(body, "anthropic", ctx.default_max_tokens)
-            max_tokens = min(max_tokens, max(1, ctx.max_seq))  # bound runaway lengths; handlers also clamp by context below
 
             try:
                 prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
@@ -2624,7 +2623,8 @@ def make_handler(ctx: ServerContext):
 
             msg_id = f"msg_{uuid.uuid4().hex[:24]}"
             in_toks = len(prompt_ids)
-            if in_toks >= ctx.max_seq - 16:
+            room = ctx.max_seq - in_toks - CONTEXT_MARGIN_TOKENS
+            if room <= 0:
                 self._send_json(400, {
                     "type": "error",
                     "error": {
@@ -2634,6 +2634,7 @@ def make_handler(ctx: ServerContext):
                     },
                 })
                 return
+            max_tokens = min(max_tokens, room)
 
             s_temp, s_top_p, s_top_k, s_seed = ctx.extract_sampling(body, starts_in_think=starts_in_think)
             think_budget = ctx.extract_thinking_budget(body, starts_in_think)
