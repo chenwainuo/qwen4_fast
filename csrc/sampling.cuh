@@ -19,7 +19,7 @@ static constexpr int SAMPLE_PART_LEN   = SAMPLE_VOCAB_SIZE / SAMPLE_TOPK_PARTS; 
 struct SampleConfig {
     float    temp               = 0.0f;  // <= 0.0f means bit-exact greedy argmax
     float    top_p              = 1.0f;
-    int      top_k              = 0;     // 0 means all SAMPLE_TOPK (64) candidates; 1..64 exact top-k
+    int      top_k              = 0;     // 0 keeps all 64 raw candidates. The host caps larger requests at 64.
     uint64_t seed               = 42ULL;
     float    presence_penalty   = 0.0f;  // OpenAI / Qwen4 [-2, 2]: subtract from logit if token appeared in output
     float    frequency_penalty  = 0.0f;  // OpenAI [-2, 2]: subtract freq * count if token appeared in output
@@ -363,7 +363,7 @@ __global__ void __launch_bounds__(256) k_logits_topk64_stage2(
     }
 }
 
-// Host: Exact Qwen4/vLLM/HF penalties -> top_k -> temp -> softmax -> min_p -> top_p nucleus distribution.
+// Host penalties only rerank the GPU's raw top 64, even for greedy decoding (docs/sampling.md).
 // Bit-for-bit identical to the penalty-free path when presence/frequency=0, repetition=1, min_p=0.
 inline SampleDist build_sample_dist(
     const float* vals, const int* ids, const SampleConfig& cfg,
