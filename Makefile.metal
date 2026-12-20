@@ -23,5 +23,7 @@ $(TARGET): csrc/metal/engine_metal.mm csrc/metal/nvme_store.hpp csrc/model_forma
 	@echo "[CXX] $@"
 	$(CXX) $(CXXFLAGS) csrc/metal/engine_metal.mm $(LDFLAGS) -o $@
 
+$(TARGET): csrc/metal/sam_lookup.hpp
+
 clean:
 	rm -f $(TARGET) $(EMBED_H)
