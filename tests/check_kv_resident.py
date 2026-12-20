@@ -67,7 +67,7 @@ def parse_tokens(stdout, labels, max_new):
         label = labels[len(streams)] if len(streams) < len(labels) else "after final request"
         if re.fullmatch(r"T [0-9]+(?:,[0-9]+)*", line):
             tokens.extend(map(int, line[2:].split(",")))
-        elif re.fullmatch(r"DONE [0-9]+ \S+ \S+ \S+", line):
+        elif re.fullmatch(r"DONE [0-9]+ \S+ \S+ \S+(?: [A-Za-z_][A-Za-z0-9_]*=\S+)*", line):
             if int(line.split()[1]) != max_new or len(tokens) != max_new:
                 raise ValueError(f"{label}: expected {max_new} tokens, got {len(tokens)} and {line}")
             streams.append(tokens)
@@ -175,12 +175,15 @@ def self_check():
     check_resident(on + text, RESIDENT)
     check_resident(text, 0)
     assert parse_tokens(text, ["nospec/base"], 3)[1] == [[42, 43, 44]]
+    extended = text.replace("1.0\n", "1.0 reused=0 prefilled=1024 prefill_ms=391.4 decode_ms=112.9\n")
+    assert parse_tokens(extended, ["nospec/base"], 3)[1] == [[42, 43, 44]]
     work = [("nospec", repeat)]
     counts = "[prefix-cache] reused=32768 prefilled=64 reason=hit\n"
     check_counts(counts, work)
     for check, values in [
         (parse_tokens, (text.replace("T 43,44\n", ""), ["nospec/base"], 3)),
         (parse_tokens, (text + "ERR prompt_too_long\n", ["nospec/base"], 3)),
+        (parse_tokens, (extended.replace("reused=0", "malformed"), ["nospec/base"], 3)),
         (check_counts, (counts.replace("32768", "4096"), work)),
         (check_equal, ([42, 43, 44], [42, 43, 99], "self-check")),
         (check_resident, (text, RESIDENT)),
