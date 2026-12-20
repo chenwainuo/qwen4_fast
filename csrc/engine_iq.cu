@@ -725,7 +725,7 @@ struct Qwen4IQEngine {
         const block_q8_1* X_q8,
         void* Y,
         int B, bool out_f32, bool allow_s8tc_drafter = false, bool exact_verify = false,
-        cudaStream_t st_override = nullptr
+        cudaStream_t st_override = nullptr, bool fp32_accumulate = false
     ) {
         cudaStream_t st = (st_override != nullptr) ? st_override : stream;
         bool use_exact = exact_verify || (B <= 64);
@@ -867,18 +867,22 @@ struct Qwen4IQEngine {
             DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8H);
             #undef CALL_DQ_S8H
             half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
+            const float al32 = 1.0f, be32 = 0.0f;
+            const void* alpha = fp32_accumulate ? static_cast<const void*>(&al32) : &al16;
+            const void* beta = fp32_accumulate ? static_cast<const void*>(&be32) : &be16;
             for (int b0 = 0; b0 < B; b0 += gemm_rows) {
                 int rows = std::min(gemm_rows, B - b0);
                 CUBLAS_CHECK(cublasGemmEx(
                     cublas_h,
                     CUBLAS_OP_T, CUBLAS_OP_N,
                     W.N, rows, W.K,
-                    &al16,
+                    alpha,
                     W_h, CUDA_R_16F, W.K,
                     d_pf_A_f16 + (size_t)b0 * W.K, CUDA_R_16F, W.K,
-                    &be16,
+                    beta,
                     static_cast<half*>(Y) + (size_t)b0 * W.N, CUDA_R_16F, W.N,
-                    CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                    fp32_accumulate ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_16F,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP
                 ));
             }
             size_t n_y = (size_t)B * W.N;
@@ -3091,22 +3095,34 @@ struct Qwen4IQEngine {
     // DFlash2 Context Commit + Draft Block (165 MiB VRAM + 0-VRAM UVA codebooks!)
     // ========================================================================
     // tap_row0 (PR #8/#6): row of d_df_taps holding the first of the n_tok tokens; prefill commits a chunk tail in place.
+    // Keep prefill projections independent of window size. Decode keeps its original math.
     void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, cudaStream_t st_override = nullptr,
-                            int tap_row0 = 0) {
+                            int tap_row0 = 0, bool prefill_ctx = false) {
         if (!has_dflash || n_tok <= 0) return;
         cudaStream_t st = (st_override != nullptr) ? st_override : stream;
         const __nv_bfloat16* taps = d_df_taps + (size_t)tap_row0 * 10240;
         bool need_q8 = (n_tok <= 64);
+        const bool precise_prefill = prefill_ctx && !need_q8;
+        // Only the main thread enqueues cuBLAS work here. Restore its mode before decoding.
+        cublasMath_t old_math = CUBLAS_DEFAULT_MATH;
+        if (precise_prefill) {
+            CUBLAS_CHECK(cublasGetMathMode(cublas_h, &old_math));
+            CUBLAS_CHECK(cublasSetMathMode(cublas_h, static_cast<cublasMath_t>(
+                old_math | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)));
+        }
         if (need_q8) k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, st>>>(taps, d_df_q8_10240, 10240);
         matmul_iq(df_fc, taps, need_q8 ? d_df_q8_10240 : nullptr, d_df_ctx_h, n_tok, false, false, false, st);
         k_df_plain_rmsnorm_q8<<<n_tok, 256, 0, st>>>(d_df_ctx_h, df_hnorm, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr);
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             // Rows 2048..2560 of df_layers[l].qkv are K[256] + V[256] = 512 rows!
             GMat kv_m = df_layers[l].qkv.slice_rows(2048, 512);
-            matmul_iq(kv_m, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr, d_df_ctx_kv, n_tok, false, false, false, st);
+            // precise_prefill -> FP32 K-reduction on the packed FP16-TC path.
+            matmul_iq(kv_m, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr, d_df_ctx_kv,
+                      n_tok, false, false, false, st, precise_prefill);
             k_df_store_ctx_kv<<<dim3(n_tok, 2), 128, 0, st>>>(
                 d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache[l], d_df_v_cache[l], pos_ptr, base_pos_imm);
         }
+        if (precise_prefill) CUBLAS_CHECK(cublasSetMathMode(cublas_h, old_math));
         if (pos_ptr == nullptr) df_ctx_len = base_pos_imm + n_tok;
     }
 
@@ -3362,13 +3378,14 @@ struct Qwen4IQEngine {
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
-        // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
-        // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
-        int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
-        int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
-        // Keep a 1..64 row tail on the small-batch path. PLE lookahead must
-        // predict exactly the same row count as the next forward pass.
-        const auto batch_size = [this, N](int p) {
+        const int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
+        // Reproduce PF4096's draft window even when the final tail only partly overwrites it.
+        // The midpoint is a compute boundary, never an extra prefix-cache slot.
+        const int tail = N % 8192 - 4096;
+        const int draft_boundary = has_dflash && pf_chunk == 8192 &&
+            tail > 0 && tail < DF_SLIDING_WIN ? N - tail : 0;
+        const auto batch_size = [this, N, draft_boundary](int p) {
+            if (p < draft_boundary) return std::min(pf_chunk, draft_boundary - p);
             const int remaining = N - p;
             if (pf_chunk == 8192 && remaining > 4096 && remaining <= 4096 + 64) return 4096;
             return std::min(pf_chunk, remaining);
@@ -3425,18 +3442,20 @@ struct Qwen4IQEngine {
             if (B >= 2) { h_ple_prev_cpu[0] = ids[p + B - 2]; h_ple_prev_cpu[1] = ids[p + B - 1]; }
             else        { h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = ids[p]; }
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
+            const int df_target = p < ckpt_target ? ckpt_target : (p < draft_boundary ? draft_boundary : N);
+            const int df_win_start = std::max(0, df_target - DF_SLIDING_WIN);
             if (has_dflash && p + B > df_win_start) {
                 // PR #8/#6: commit chunk tail in place via tap_row0 (overlapping D2D copy was unsafe);
                 // cap at DF_SLIDING_WIN so each chunk commits its own window tail only.
-                const int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
+                const int skip = std::max(0, B - DF_SLIDING_WIN);
                 // Split only a window straddling the projection boundary.
                 // Tap rows are relative to the full batch, KV positions are absolute.
                 constexpr int split = 4096;
                 if (skip < split && split < B) {
-                    dflash2_commit_ctx(split - skip, nullptr, p + skip, nullptr, skip);
-                    dflash2_commit_ctx(B - split, nullptr, p + split, nullptr, split);
+                    dflash2_commit_ctx(split - skip, nullptr, p + skip, nullptr, skip, true);
+                    dflash2_commit_ctx(B - split, nullptr, p + split, nullptr, split, true);
                 } else {
-                    dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
+                    dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip, true);
                 }
             }
             p += B;
