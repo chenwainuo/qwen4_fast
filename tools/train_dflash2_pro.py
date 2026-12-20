@@ -14,6 +14,7 @@ import math
 import os
 import shutil
 import struct
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -255,11 +256,14 @@ class DFlash2DraftModel(nn.Module):
             sd[f"{lp}.mlp.up_proj.weight"] = dl.up_proj.weight.detach().to(torch.bfloat16).cpu().contiguous()
             sd[f"{lp}.mlp.down_proj.weight"] = dl.down_proj.weight.detach().to(torch.bfloat16).cpu().contiguous()
         assert len(sd) == 81, f"Expected 81 tensors, got {len(sd)}"
-        save_file(sd, str(out_p / "model.safetensors"))
-        for fname in ("config.json", "generation_config.json"):
-            src = Path(src_config_dir) / fname
-            if src.exists():
-                shutil.copy2(src, out_p / fname)
+        with tempfile.TemporaryDirectory(dir=out_p) as staging:
+            candidate = Path(staging) / "model.safetensors"
+            save_file(sd, str(candidate))
+            for fname in ("config.json", "generation_config.json"):
+                src = Path(src_config_dir) / fname
+                if src.exists() and not (out_p / fname).exists():
+                    shutil.copy2(src, out_p / fname)
+            os.replace(candidate, out_p / candidate.name)
 
     def forward_blocks(
         self,
@@ -513,7 +517,7 @@ def compute_seq_loss_and_metrics(
             real_sel_top1 = cand_ids.gather(-1, (cand_unary + real_pair).argmax(dim=-1, keepdim=True)).squeeze(-1)
             sel_top1_hits_t += ((real_sel_top1 == t_top1) & cm).float().sum()
 
-            # Simulate exact linear & Lattice-DDTree greedy acceptance ONLY in eval mode (zero train overhead!)
+            # Estimate acceptance for the recorded teacher path only in eval mode.
             if not train_mode:
                 real_cids_b = cand_ids.view(cb, 7, SEL_TOPK)
                 real_cu_b = cand_unary.view(cb, 7, SEL_TOPK)
@@ -539,7 +543,8 @@ def compute_seq_loss_and_metrics(
                             break
                     sim_lin_acc_sum += acc_lin
 
-                    # 2) Exact Wave 24 Lattice-DDTree (tree_temp=1.5, depth_decay=0.95, max_width=4)
+                    # 2) Wave 24 Lattice-DDTree topology (tree_temp=1.5, depth_decay=0.95, max_width=4).
+                    # Off-path branches reuse teacher-path states; real engine acceptance needs a separate run.
                     raw_tok = [int(anc_b[bi].item())]
                     raw_par = [-1]
                     raw_dep = [0]
@@ -644,7 +649,7 @@ def main() -> None:
     ap.add_argument("--train-prefix", required=True)
     ap.add_argument("--prompt-lens", default="")
     ap.add_argument("--meta-json", default="")
-    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--out-dir", required=True, help="New or empty checkpoint directory for training")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr-backbone", type=float, default=4e-5)
@@ -661,6 +666,9 @@ def main() -> None:
     ap.add_argument("--eval-only", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+    out = Path(args.out_dir)
+    if not args.eval_only and out.exists() and (not out.is_dir() or any(out.iterdir())):
+        ap.error("--out-dir must be a new or empty directory for training")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -764,7 +772,11 @@ def main() -> None:
             cat_lin.setdefault(c, []).append(m["sim_accept"])
             cat_tree.setdefault(c, []).append(m["sim_tree_accept"])
             cnt += 1
-        avg = {k: sums[k] / max(cnt, 1) for k in keys}
+        if not cnt:
+            raise ValueError("Validation produced no usable blocks")
+        avg = {k: sums[k] / cnt for k in keys}
+        if not all(math.isfinite(v) for v in avg.values()):
+            raise ValueError("Validation produced non-finite metrics")
         cat_str = " ".join(
             f"{c}={np.mean(cat_lin[c]):.2f}/{np.mean(cat_tree[c]):.2f}"
             for c in sorted(cat_lin.keys()) if c != "all"
@@ -780,8 +792,12 @@ def main() -> None:
         return avg
 
     base_val = eval_val("step=0 (RadixArk baseline)")
-    best_sim_acc = base_val["sim_accept"] + base_val["sim_tree_accept"]
-    best_loss = base_val["loss"]
+    def quality(v):
+        return v["sim_accept"] + v["sim_tree_accept"], -v["loss"]
+
+    best_quality = quality(base_val)
+    model.export_safetensors(args.out_dir, args.init_dir)
+    print(f"  >>> Saved baseline checkpoint -> {args.out_dir}", flush=True)
 
     rng = np.random.default_rng(args.seed)
     opt_step = 0
@@ -837,14 +853,12 @@ def main() -> None:
 
                 if opt_step % eval_every == 0:
                     v = eval_val(f"step={opt_step}")
-                    score = v["sim_accept"] + v["sim_tree_accept"]
-                    if score > best_sim_acc or (abs(score - best_sim_acc) < 0.01 and v["loss"] < best_loss):
-                        best_sim_acc = score
-                        best_loss = v["loss"]
+                    if quality(v) > best_quality:
                         model.export_safetensors(args.out_dir, args.init_dir)
+                        best_quality = quality(v)
                         print(
                             f"  >>> Saved new best checkpoint -> {args.out_dir} "
-                            f"(lin={v['sim_accept']:.3f}, tree={v['sim_tree_accept']:.3f}, loss={best_loss:.4f})",
+                            f"(lin={v['sim_accept']:.3f}, tree={v['sim_tree_accept']:.3f}, loss={v['loss']:.4f})",
                             flush=True,
                         )
 
@@ -855,8 +869,7 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
 
     final_v = eval_val("FINAL")
-    final_score = final_v["sim_accept"] + final_v["sim_tree_accept"]
-    if final_score >= best_sim_acc or not (Path(args.out_dir) / "model.safetensors").exists():
+    if quality(final_v) > best_quality:
         model.export_safetensors(args.out_dir, args.init_dir)
         print(f"  >>> Saved final checkpoint -> {args.out_dir} (lin={final_v['sim_accept']:.3f}, tree={final_v['sim_tree_accept']:.3f})", flush=True)
     print(
