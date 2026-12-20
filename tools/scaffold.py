@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -118,13 +119,24 @@ def _load_json(path: Path) -> Dict[str, Any]:
         return {}
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes, *, backup: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        os.replace(tmp, path)
+        if backup:
+            # Publish the complete backup only under a name we create exclusively.
+            index = 0
+            while True:
+                suffix = f".bak.{index}" if index else ".bak"
+                try:
+                    os.link(tmp, path.with_name(path.name + suffix))
+                    break
+                except FileExistsError:
+                    index += 1
+        else:
+            os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -136,7 +148,7 @@ def _write_config(path: Path, text: str) -> None:
         old = path.read_bytes()
         if old == data:
             return
-        _atomic_write(path.with_name(path.name + ".bak"), old)
+        _atomic_write(path, old, backup=True)
     _atomic_write(path, data)
 
 
@@ -280,17 +292,133 @@ def resolve_project_dir(raw_name: str, repo_root: Path) -> Path:
     return target
 
 
+class ConfigError(ValueError):
+    """A harness configuration cannot be safely merged."""
+
+
 def _load_config(path: Path) -> Dict[str, Any]:
-    if not path.exists():
-        return {}
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
+
+    def finite_number(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite number")
+        return number
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return data
-    except (UnicodeError, json.JSONDecodeError):
-        pass
-    print(f"  WARNING: Invalid JSON object in {path}. Saving .bak before updating.", flush=True)
-    return {}
+        data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object,
+                          parse_constant=finite_number, parse_float=finite_number)
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        raise ConfigError(f"Invalid JSON in {path}. Refusing to overwrite it.") from None
+    if not isinstance(data, dict):
+        raise ConfigError(f"Expected a JSON object in {path}. Refusing to overwrite it.")
+    return data
+
+
+def _merge_config(path: Path, current: Dict[str, Any], updates: Dict[str, Any]) -> None:
+    for key, value in updates.items():
+        if isinstance(value, dict):
+            child = current.setdefault(key, {})
+            if not isinstance(child, dict):
+                raise ConfigError(f"Expected an object for {key} in {path}.")
+            _merge_config(path, child, value)
+        elif key == "models" and isinstance(value, list):  # Pi stores models by ID in an array.
+            models = current.setdefault(key, [])
+            if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
+                raise ConfigError(f"Expected a model list in {path}.")
+            matches = [m for m in models if m.get("id") == MODEL_ID]
+            if len(matches) > 1:
+                raise ConfigError(f"Duplicate model ID {MODEL_ID} in {path}.")
+            if matches:
+                _merge_config(path, matches[0], value[0])
+            else:
+                models.extend(value)
+        else:
+            current[key] = value
+
+
+def _merge_hermes_model(path: Path, raw: str, base_url: str) -> str:
+    """Edit only plain block mappings and single-line model scalars, keeping other lines intact."""
+    fields = {"default": MODEL_ID, "provider": "custom", "base_url": base_url, "api_key": "local"}
+    lines = raw.splitlines()
+    error = ConfigError(f"Ambiguous or unsupported YAML in {path}. Please merge the model settings manually.")
+    header = root = indent = None
+    scalar = False
+    managed = True
+    end = len(lines)
+    seen = set()
+    for i, line in enumerate(lines):
+        text = line.lstrip(" ")
+        if not text or text.startswith("#"):
+            continue
+        depth = len(line) - len(text)
+        if text.startswith("\t"):
+            raise error
+        if text == "---" and not seen and depth == 0:
+            seen.add(text)
+            continue
+        if root is None:
+            root = depth
+        if depth < root:
+            raise error
+        if depth == root:
+            if header is not None:
+                end = min(end, i)
+        elif header is None or i >= end:
+            continue
+        else:
+            if indent is None:
+                indent = depth
+            if depth < indent or scalar:
+                raise error
+            if depth > indent:
+                if managed:
+                    raise error
+                continue
+        # YAML allows a sequence at the same indentation as its owning key.
+        if not managed and text.startswith("- "):
+            continue
+        entry = re.fullmatch(r'''(['"]?)([\w.-]+)\1 *:(?=\s|$)(.*)''', text)
+        if not entry:
+            raise error
+        key, tail = entry[2], entry[3]
+        identity = (depth, key)
+        if identity in seen:
+            raise error
+        seen.add(identity)
+        managed = key == "model" if depth == root else key in fields
+        if not managed:
+            continue
+        # A flow collection, alias or multiline value cannot be replaced as a scalar.
+        match = re.fullmatch(r'''(?:[ \t]+("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[\w./$+-][^\s]*))?([ \t]+#.*|[ \t]*)''', tail)
+        if not match:
+            raise error
+        prefix = line[:line.index(":") + 1]
+        if depth == root:
+            header = i
+            scalar = bool(match[1])
+            lines[i] = prefix + match[2]
+        else:
+            lines[i] = prefix + " " + fields.pop(key) + match[2]
+
+    root = root or 0
+    if header is None:
+        lines.append(" " * root + "model:")
+        end = len(lines)
+    else:
+        # Indented '#' lines may be literal content inside an unrelated block scalar.
+        while end > header + 1 and (not lines[end - 1].strip() or lines[end - 1].startswith(" " * root + "#")):
+            end -= 1
+    padding = " " * (indent or root + 2)
+    lines[end:end] = [f"{padding}{key}: {value}" for key, value in fields.items()]
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    return newline.join(lines) + newline
 
 
 def _upsert_toml_section(text: str, section_hdr: str, body_lines: List[str]) -> str:
@@ -324,11 +452,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         oc_cfg = _load_config(oc_path)
         oc_cfg.setdefault("$schema", "https://opencode.ai/config.json")
         oc_cfg["model"] = f"qwen4_fast/{MODEL_ID}"
-        provs = oc_cfg.setdefault("provider", {})
-        if not isinstance(provs, dict):
-            provs = {}
-            oc_cfg["provider"] = provs
-        provs["qwen4_fast"] = {
+        provider = {
             "npm": "@ai-sdk/openai-compatible",
             "name": "qwen4_fast (Local Qwen4-35B-A3B)",
             "options": {
@@ -347,6 +471,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
                 }
             },
         }
+        _merge_config(oc_path, oc_cfg, {"provider": {"qwen4_fast": provider}})
         _write_config(oc_path, json.dumps(oc_cfg, indent=2) + "\n")
         created.append(str(oc_path))
 
@@ -356,11 +481,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         models_path = pi_dir / "models.json"
         existing = _load_config(models_path)
         existing.setdefault("$schema", "https://pi.dev/schemas/models.schema.json")
-        providers = existing.setdefault("providers", {})
-        if not isinstance(providers, dict):
-            providers = {}
-            existing["providers"] = providers
-        providers["qwen4_fast"] = {
+        provider = {
             "name": "qwen4_fast (Local Qwen4-35B-A3B)",
             "api": "openai-completions",
             "baseUrl": base_url,
@@ -377,6 +498,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
                 }
             ],
         }
+        _merge_config(models_path, existing, {"providers": {"qwen4_fast": provider}})
         _write_config(models_path, json.dumps(existing, indent=2) + "\n")
         created.append(str(models_path))
 
@@ -386,11 +508,9 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         claude_dir.mkdir(parents=True, exist_ok=True)
         settings_p = claude_dir / "settings.local.json"
         cfg = _load_config(settings_p)
-        env_blk = cfg.setdefault("env", {})
-        if not isinstance(env_blk, dict):
-            env_blk = {}
-            cfg["env"] = env_blk
-        env_blk.update({
+        user_claude = Path.home() / ".claude.json"
+        uc = _load_config(user_claude)
+        _merge_config(settings_p, cfg, {"env": {
             "ANTHROPIC_BASE_URL": root_url,
             "ANTHROPIC_AUTH_TOKEN": "local",
             "ANTHROPIC_MODEL": MODEL_ID,
@@ -403,21 +523,15 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
             "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx_window),
             "API_TIMEOUT_MS": "600000",
-        })
+        }})
         _write_config(settings_p, json.dumps(cfg, indent=2) + "\n")
         created.append(str(settings_p))
 
         # Seed hasCompletedOnboarding=true in ~/.claude.json only if missing (avoids cloud OAuth wall)
-        user_claude = Path.home() / ".claude.json"
-        if not user_claude.exists():
-            _write_config(user_claude, json.dumps({"hasCompletedOnboarding": True}, indent=2) + "\n")
+        if "hasCompletedOnboarding" not in uc:
+            uc["hasCompletedOnboarding"] = True
+            _write_config(user_claude, json.dumps(uc, indent=2) + "\n")
             created.append(str(user_claude))
-        else:
-            uc = _load_config(user_claude)
-            if not uc.get("hasCompletedOnboarding"):
-                uc["hasCompletedOnboarding"] = True
-                _write_config(user_claude, json.dumps(uc, indent=2) + "\n")
-                created.append(str(user_claude))
 
     elif harness == "codex":
         # Non-clobbering: add [model_providers.qwen4_fast] + [profiles.qwen4_fast] in ~/.codex/config.toml
@@ -451,32 +565,9 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         hermes_dir = Path.home() / ".hermes"
         hermes_dir.mkdir(parents=True, exist_ok=True)
         cfg_path = hermes_dir / "config.yaml"
-        if not cfg_path.exists():
-            _write_config(cfg_path,
-                "# Generated by qwen4_fast\n"
-                "model:\n"
-                f"  default: {MODEL_ID}\n"
-                "  provider: custom\n"
-                f"  base_url: {base_url}\n"
-                "  api_key: local\n",
-            )
-            created.append(str(cfg_path))
-        else:
-            # Safe backup + update only the top-level `model:` block while preserving gateway/telegram keys!
-            raw = cfg_path.read_text(encoding="utf-8")
-            model_block = (
-                "model:\n"
-                f"  default: {MODEL_ID}\n"
-                "  provider: custom\n"
-                f"  base_url: {base_url}\n"
-                "  api_key: local\n"
-            )
-            if re.search(r"(?m)^model:\s*$", raw):
-                updated = re.sub(r"(?m)^model:[ \t]*\n(?:[ \t]+.*(?:\n|$))*", model_block, raw, count=1)
-            else:
-                updated = raw.rstrip() + "\n\n" + model_block
-            _write_config(cfg_path, updated)
-            created.append(str(cfg_path))
+        raw = cfg_path.read_bytes().decode("utf-8") if cfg_path.exists() else "# Generated by qwen4_fast\n"
+        _write_config(cfg_path, _merge_hermes_model(cfg_path, raw, base_url))
+        created.append(str(cfg_path))
 
     elif harness == "openclaude":
         env_path = project_dir / ".env.qwen4_fast"
@@ -2271,4 +2362,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ConfigError as exc:
+        sys.exit(f"ERROR: {exc}")
