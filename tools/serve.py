@@ -1268,6 +1268,11 @@ def _max_tokens(body: Dict[str, Any], kind: str, default: int) -> int:
     return default
 
 
+def _hit_output_limit(stats: Dict[str, Any], max_tokens: int) -> bool:
+    # A guard interruption can leave one token unused: closing and answering need two.
+    return stats.get("loop_interrupted", False) or stats.get("completion_tokens", 0) >= max_tokens
+
+
 def _validate_body(body: Any, kind: str) -> Optional[str]:
     """Single shared gate for all 3 generation APIs + count_tokens. kind in _LENS or 'count'."""
     if not isinstance(body, dict):
@@ -1722,12 +1727,17 @@ class ServerContext:
             elif loop_hit:
                 break
             max_new = max(1, room - len(written))
+        if loop_hit:
+            # The guard closed the generator before DONE and there was no room to resume.
+            yield ("done", {"completion_tokens": len(written), "loop_interrupted": True})
+            return
         if len(phases) == 1:
             yield ("done", phases[0][1])
             return
-        # One reply: the first generation's prefill rate, every output token counted once
-        dec_sec = sum(n / float(st.get("decode_tps") or 0.0) for n, st in phases if float(st.get("decode_tps") or 0.0) > 0.0)
-        n_gen = max(1, sum(n for n, _ in phases))
+        # Count every token in usage, but only phases with DONE contribute to rates.
+        measured = [(n, st) for n, st in phases if st]
+        dec_sec = sum(n / float(st["decode_tps"]) for n, st in measured if float(st.get("decode_tps") or 0.0) > 0.0)
+        n_gen = max(1, sum(n for n, _ in measured))
         (n_first, st_first), (n_last, st_last) = phases[0], phases[-1]
         sys.stderr.write(
             f"[gen] thinking-budget think_budget_hit={1 if close_len else 0} budget={budget} room={room} "
@@ -1738,7 +1748,7 @@ class ServerContext:
             "completion_tokens": len(written),
             "prefill_tps": float(st_first.get("prefill_tps", 0.0)),
             "decode_tps": (n_gen / dec_sec) if dec_sec > 0.0 else 0.0,
-            "avg_accept": sum(n * float(st.get("avg_accept", 1.0)) for n, st in phases) / n_gen,
+            "avg_accept": sum(n * float(st.get("avg_accept", 1.0)) for n, st in measured) / n_gen,
         })
 
     def encode_chat(
@@ -2137,7 +2147,7 @@ def make_handler(ctx: ServerContext):
                 kw["frequency_penalty"] = freq
                 kw["repetition_penalty"] = rep
                 kw["min_p"] = min_p
-            if ctx.thinking_loop_guard and starts_in_think:
+            if starts_in_think and (ctx.thinking_loop_guard or ctx.thinking_answer_reserve):
                 kw["starts_in_think"] = True
         return kw
 
@@ -2768,7 +2778,7 @@ def make_handler(ctx: ServerContext):
                     elif has_tools:
                         stop_reason = "tool_use"
                     else:
-                        stop_reason = "end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens"
+                        stop_reason = "end_turn" if hit_eos or not _hit_output_limit(stats, max_tokens) else "max_tokens"
                     ctx.end_request(in_toks, stats, stop_reason)
                     ended = True
                 finally:
@@ -2950,7 +2960,7 @@ def make_handler(ctx: ServerContext):
                 elif has_tools:
                     stop_reason = "tool_use"
                 else:
-                    stop_reason = "end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens"
+                    stop_reason = "end_turn" if hit_eos or not _hit_output_limit(stats, max_tokens) else "max_tokens"
                 if alive:
                     self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": stop_filter.matched}, "usage": {"output_tokens": out_toks}})
                     self._send_sse_event("message_stop", {"type": "message_stop"})
@@ -3050,6 +3060,11 @@ def make_handler(ctx: ServerContext):
             req_mode = ctx.extract_mode(body)
             extra_kw = _extra_reply_kw(body, starts_in_think)
 
+            def response_status(stats: Dict[str, Any]) -> Dict[str, Any]:
+                if stats.get("loop_interrupted"):
+                    return {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+                return {"status": "completed"}
+
             if not stream:
                 in_think = starts_in_think; in_tool = False
                 # Ordered segments so non-stream output preserves the same
@@ -3112,21 +3127,22 @@ def make_handler(ctx: ServerContext):
                     out_text = "".join(text_parts).lstrip("\n")
                     has_tools = bool(tool_items)
                     output_items = list(tool_items)
+                    outcome = response_status(stats)
                     if msg_index is not None or not tool_items:
                         msg_item = {
-                            "id": msg_item_id, "type": "message", "role": "assistant", "status": "completed",
+                            "id": msg_item_id, "type": "message", "role": "assistant", "status": outcome["status"],
                             "content": [{"type": "output_text", "text": out_text, "annotations": []}],
                         }
                         output_items.insert(msg_index if msg_index is not None else 0, msg_item)
                     out_toks = stats.get("completion_tokens", 0)
-                    finish_reason = "tool_calls" if has_tools else "completed"
+                    finish_reason = "tool_calls" if has_tools else outcome["status"]
                     ctx.end_request(in_toks, stats, finish_reason)
                     ended = True
                 finally:
                     if not ended:
                         ctx.end_request()
                 self._send_json(200, {
-                    "id": resp_id, "object": "response", "created_at": created, "status": "completed",
+                    "id": resp_id, "object": "response", "created_at": created, **outcome,
                     "model": model_name, "output": output_items, "output_text": out_text,
                     "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
                 })
@@ -3235,8 +3251,9 @@ def make_handler(ctx: ServerContext):
                 if rem and alive:
                     ensure_msg_started(); acc_text += rem
                     alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": rem})
+                outcome = response_status(stats)
                 if msg_started:
-                    msg_done = {"id": msg_item_id, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": acc_text, "annotations": []}]}
+                    msg_done = {"id": msg_item_id, "type": "message", "role": "assistant", "status": outcome["status"], "content": [{"type": "output_text", "text": acc_text, "annotations": []}]}
                     if alive:
                         alive = self._send_sse_event("response.output_text.done", {"type": "response.output_text.done", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "text": acc_text})
                         alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": msg_index, "item": msg_done})
@@ -3244,12 +3261,13 @@ def make_handler(ctx: ServerContext):
                 if msg_started:
                     final_items.insert(msg_index, msg_done)
                 out_toks = stats.get("completion_tokens", 0)
-                finish_reason = "tool_calls" if output_items else "completed"
+                finish_reason = "tool_calls" if output_items else outcome["status"]
                 if alive:
-                    self._send_sse_event("response.completed", {
-                        "type": "response.completed",
+                    event = "response." + outcome["status"]
+                    self._send_sse_event(event, {
+                        "type": event,
                         "response": {
-                            "id": resp_id, "object": "response", "created_at": created, "status": "completed",
+                            "id": resp_id, "object": "response", "created_at": created, **outcome,
                             "model": model_name, "output": final_items, "output_text": acc_text,
                             "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
                         },
@@ -3483,7 +3501,7 @@ def make_handler(ctx: ServerContext):
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls_out:
                     finish_reason = "tool_calls"
-                elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+                elif hit_eos_token or hit_stop_string or not _hit_output_limit(stats, max_tokens):
                     finish_reason = "stop"
                 else:
                     finish_reason = "length"
@@ -3626,7 +3644,7 @@ def make_handler(ctx: ServerContext):
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls:
                     finish_reason = "tool_calls"
-                elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+                elif hit_eos_token or hit_stop_string or not _hit_output_limit(stats, max_tokens):
                     finish_reason = "stop"
                 else:
                     finish_reason = "length"
