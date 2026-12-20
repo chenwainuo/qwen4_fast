@@ -1015,7 +1015,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_t1(
         float g = warp_reduce_sum(ag[0]);
         float u = warp_reduce_sum(au[0]);
         if (lane == 0) {
-            s_act[r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+            s_act[r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
         }
     }
     __syncthreads();
@@ -1024,7 +1024,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_t1(
         float v = s_act[lane];
         float amax = warp_reduce_max(fabsf(v));
         float d = amax * (1.0f / 127.0f);
-        int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
+        int q = (amax > 0.0f) ? __float2int_rn(v * __fdiv_rn(127.0f, amax)) : 0;
         q = max(-127, min(127, q));
         int sum_q = q;
         #pragma unroll
