@@ -510,7 +510,7 @@ private:
                     case 0: case 1: case 7: esz = 1; is_int = true; break;
                     case 2: case 3: esz = 2; is_int = true; break;
                     case 4: case 5: case 6: esz = 4; is_int = (et != 6); break;
-                    case 10: case 11: esz = 8; is_int = (et != 12); break;
+                    case 10: case 11: case 12: esz = 8; is_int = (et != 12); break;
                     case 8: esz = 0; is_int = false; break;
                     default: err = "unknown GGUF KV array element type"; return false;
                 }

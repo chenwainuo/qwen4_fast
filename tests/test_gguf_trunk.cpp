@@ -157,7 +157,7 @@ static bool write_gguf(const std::string& path, uint32_t version,
     w.raw((const uint8_t*)"GGUF", 4);
     w.u32(version);
     w.u64(tensors.size());
-    const int n_kv = 6;
+    const int n_kv = 7;
     w.u64(n_kv);
     w.str("general.alignment"); w.u32(4); w.u32(32);
     w.str("tokenizer.chat_template"); w.u32(8); w.str("{{template}}");  // skipped KV
@@ -168,6 +168,7 @@ static bool write_gguf(const std::string& path, uint32_t version,
     w.str("qwen4exp.ple.head_vocab_sizes"); w.u32(9); w.u32(11); w.u64(2);
     w.i64(5000); w.i64(2500);
     w.str("some.float_kv"); w.u32(6); w.raw((const uint8_t*)"\x00\x00\x80\x3f", 4);
+    w.str("some.double_array"); w.u32(9); w.u32(12); w.u64(1); w.u64(0);
     // tensor infos with relative offsets, 32-aligned
     std::vector<uint64_t> offs(tensors.size());
     uint64_t rel = 0;
