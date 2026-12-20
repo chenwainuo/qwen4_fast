@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -32,6 +33,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -1882,12 +1884,52 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> List[Path]:
     return extracted
 
 
+def _update_file_exists(path: Path) -> bool:
+    """Distinguish a missing destination from an unsafe or inaccessible one."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise OSError(f"Unsafe update destination {path}")
+    return True
+
+
+def _load_update_state() -> Dict[str, Any]:
+    # The permissive _load_json fallback would silently discard existing user settings.
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
+
+    def finite_number(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite number")
+        return number
+
+    if not _update_file_exists(STATE_FILE):
+        return {}
+    data = json.loads(STATE_FILE.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object,
+                      parse_constant=finite_number, parse_float=finite_number)
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return data
+
+
 def cmd_update(repo_root: Path, argv: List[str]) -> None:
     """Handle `qwen4 update [--check] [--force]` — check/download/verify/atomically swap release binaries."""
     ap = argparse.ArgumentParser(prog="qwen4 update", description="Check for or install latest prebuilt qwen4_fast engine binaries.")
     ap.add_argument("--check", action="store_true", help="Only check current vs latest GitHub Release version and exit")
     ap.add_argument("--force", action="store_true", help="Re-download and install even if recorded release tag matches")
     args = ap.parse_args(argv)
+
+    try:
+        st = _load_update_state()
+    except (OSError, ValueError):
+        print(f"ERROR: Invalid or unreadable {STATE_FILE}. Update aborted.", file=sys.stderr)
+        sys.exit(1)
 
     asset_name = _platform_release_asset_name()
     api_url = os.environ.get("QWEN4_RELEASE_API_URL") or f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
@@ -1909,7 +1951,6 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
     html_url = str(rel.get("html_url") or f"https://github.com/{RELEASE_REPO}/releases")
     assets = rel.get("assets") or []
 
-    st = _load_json(STATE_FILE)
     current_tag = str(st.get("binary_release_tag") or "").strip()
     up_to_date = bool(current_tag and latest_tag and current_tag == latest_tag)
 
@@ -2005,33 +2046,79 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
             print("ERROR: Archive did not contain any expected qwen4_fast engine binary.", file=sys.stderr)
             sys.exit(1)
 
-        # Cleanly stop active daemon before swapping binaries
-        srv_info = _load_json(SERVER_FILE)
-        srv_port = int(srv_info.get("port") or 8080)
-        was_running = probe_qwen4_health("127.0.0.1", srv_port, timeout=1.0)[0] == "qwen4_fast"
-        if was_running:
-            print("  Active qwen4_fast daemon detected — stopping cleanly before binary swap...", flush=True)
-            if not stop_daemon():
-                sys.exit("Update aborted because the server could not be stopped.")
+        names = {src.name.casefold() for src in extracted_files}
+        if len(names) != len(extracted_files) or any(name.endswith(".prev") for name in names):
+            print("ERROR: Archive contains duplicate or reserved update destinations.", file=sys.stderr)
+            sys.exit(1)
 
-        installed: List[Path] = []
-        backed_up: List[Tuple[Path, Path]] = []
-        for src_file in extracted_files:
-            dest = repo_root / src_file.name
-            if dest.exists():
-                prev_bak = dest.with_name(dest.name + ".prev")
-                shutil.copy2(dest, prev_bak)
-                backed_up.append((prev_bak, dest))
-            staged = repo_root / f".{src_file.name}.new.{os.getpid()}"
-            shutil.copy2(src_file, staged)
-            if os.name != "nt" and src_file.name in known_bins:
-                staged.chmod(0o755)
-            os.replace(staged, dest)
-            installed.append(dest)
+        installed = [repo_root / src.name for src in extracted_files]
+        swaps = list(zip(extracted_files, installed))
+        # Keep recovery files outside the download directory if a restore fails.
+        recovery = Path(tempfile.mkdtemp(prefix=".qwen4_rollback_", dir=repo_root))
+        snapshots: Dict[Path, Path] = {}
+        replaced: List[Path] = []
+        failures = []
+        staged_state = None
+        was_running = False
+        try:
+            backed_up = [(dest.with_name(dest.name + ".prev"), dest)
+                         for dest in installed if _update_file_exists(dest)]
+            swaps.extend((tmp_dir / prev.name, prev) for prev, _ in backed_up)
+            for src in extracted_files:
+                if os.name != "nt" and src.name in known_bins:
+                    src.chmod(0o755)
+            for _, dest in swaps:
+                if _update_file_exists(dest):
+                    snapshot = recovery / dest.name
+                    try:
+                        os.link(dest, snapshot)
+                    except OSError:
+                        shutil.copy2(dest, snapshot)
+                    snapshots[dest] = snapshot
+            for prev, dest in backed_up:
+                shutil.copy2(dest, tmp_dir / prev.name)
 
-    st["binary_release_tag"] = latest_tag
-    st["binary_updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    _save_json(STATE_FILE, st)
+            # Stage state on its own filesystem and publish it only after all swaps succeed.
+            st["binary_release_tag"] = latest_tag
+            st["binary_updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=STATE_FILE.parent, delete=False) as f:
+                staged_state = Path(f.name)
+                json.dump(st, f, indent=2)
+                f.write("\n")
+
+            srv_info = _load_json(SERVER_FILE)
+            srv_port = int(srv_info.get("port") or 8080)
+            was_running = probe_qwen4_health("127.0.0.1", srv_port, timeout=1.0)[0] == "qwen4_fast"
+            if was_running:
+                print("  Active qwen4_fast daemon detected — stopping cleanly before binary swap...", flush=True)
+                if not stop_daemon():
+                    sys.exit("Update aborted because the server could not be stopped.")
+
+            for src, dest in swaps:
+                os.replace(src, dest)
+                replaced.append(dest)
+            os.replace(staged_state, STATE_FILE)
+        except (Exception, KeyboardInterrupt) as exc:
+            for dest in reversed(replaced):
+                try:
+                    if dest in snapshots:
+                        os.replace(snapshots[dest], dest)
+                    else:
+                        dest.unlink(missing_ok=True)
+                except OSError as err:
+                    failures.append(f"{dest}: {err}")
+            if failures:
+                print(f"ERROR: Rollback incomplete. Recovery files in {recovery}: {failures}", file=sys.stderr)
+            elif was_running:
+                print("  Daemon was stopped. Restart with: qwen4", file=sys.stderr)
+            print(f"ERROR: Update failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        finally:
+            if staged_state is not None:
+                staged_state.unlink(missing_ok=True)
+            if not failures:
+                shutil.rmtree(recovery)
 
     print(f"  ✓ Updated to {latest_tag}:", flush=True)
     for p in installed:
