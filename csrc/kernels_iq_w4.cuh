@@ -1092,7 +1092,7 @@ __global__ void __launch_bounds__(256) k_df_lmhead_topk16_stage1_packed(
     if (lane < 7) { s_min[wid][lane] = -1e30f; s_min_pos[wid][lane] = 0; }
     __syncwarp();
 
-    auto process_tile = [&](int tile_idx, int row0) {
+    auto process_tile = [&](int tile_idx, int row0, int end) {
         const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
         float acc[1][4] = {{0,0,0,0}};
         for (int blk = 0; blk < n_blks; ++blk) {
@@ -1118,7 +1118,7 @@ __global__ void __launch_bounds__(256) k_df_lmhead_topk16_stage1_packed(
                 int mp = s_min_pos[wid][s];
                 for (int r = 0; r < 16; ++r) {
                     int gr = row0 + r;
-                    if (gr >= VOCAB_SIZE) break;
+                    if (gr >= end) break;
                     float val = s_tile[wid][s][r];
                     if (val > mn) {
                         s_v[wid][s][mp] = val;
@@ -1137,11 +1137,11 @@ __global__ void __launch_bounds__(256) k_df_lmhead_topk16_stage1_packed(
     };
 
     for (int tile_idx = gw; tile_idx < n_tiles; tile_idx += tw) {
-        process_tile(tile_idx, tile_idx * 16);
+        process_tile(tile_idx, tile_idx * 16, vocab_limit);
     }
     if (vocab_limit < 248096 && gw < 4) {
         int src_tile = compact_specials ? (n_tiles + gw) : ((248032 / 16) + gw);
-        process_tile(src_tile, 248032 + gw * 16);
+        process_tile(src_tile, 248032 + gw * 16, 248096);
     }
 
     __syncthreads();
