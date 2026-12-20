@@ -4,7 +4,7 @@ End-to-end verification & benchmark suite for qwen4_fast_iq (RTX 3090 24GB & RTX
   1. Coherence + 0-diff bit-exact parity (nospec == dflash2 == hybrid) on Prose, Code, JSON, Agentic Code Edit.
   2. Long-context scaling + 50%-depth Needle-in-a-Haystack (64K BF16, 256K INT8, 512K INT8, 1M INT4 on 3090;
      64K/128K INT8 + 256K INT4 on 12GB 4070).
-  3. Optional Gate B real accuracy audit (HumanEval-164 / GSM8K-200).
+For accuracy measurement and Gate B thresholds see tools/eval_accuracy.py.
 """
 import argparse
 import json
@@ -12,8 +12,13 @@ import os
 import re
 import subprocess
 import sys
-import time
+import tempfile
 from pathlib import Path
+
+if __package__:
+    from .eval_engine import MODE_ARMS, verify_engine_output
+else:
+    from eval_engine import MODE_ARMS, verify_engine_output
 
 try:
     from transformers import AutoTokenizer
@@ -92,26 +97,6 @@ def build_prompt_ids(tok, user_text: str, enable_thinking: bool = False):
     return tok.encode(s, add_special_tokens=False)
 
 
-def parse_engine_output(stdout: str):
-    cur = -1
-    by_idx = {}
-    for line in stdout.splitlines():
-        if line.startswith("=== PROMPT_IDX "):
-            cur = int(line.split()[2])
-            by_idx[cur] = {}
-        elif line.startswith("[NOSPEC]"):
-            by_idx.setdefault(max(0, cur), {})["nospec_line"] = line
-        elif line.startswith("[DFLASH2]") or line.startswith("[HYBRID]"):
-            by_idx.setdefault(max(0, cur), {})["spec_line"] = line
-        elif line.startswith("[PARITY]"):
-            by_idx.setdefault(max(0, cur), {})["parity_line"] = line
-        elif line.startswith("ALL_NOSPEC_IDS:"):
-            by_idx.setdefault(max(0, cur), {})["nospec_ids"] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-        elif line.startswith("ALL_DFLASH2_IDS:"):
-            by_idx.setdefault(max(0, cur), {})["spec_ids"] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-    return by_idx
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="/root/qwen4_engine/qwen4_fast_iq")
@@ -127,11 +112,15 @@ def main():
     ap.add_argument("--max-seq", type=int, default=65536)
     ap.add_argument("--kv", default="auto")
     ap.add_argument("--max-new", type=int, default=256)
-    ap.add_argument("--mode", default="both")
+    ap.add_argument("--mode", default="both", choices=MODE_ARMS,
+                    help="Use both and hybrid-both for IQ/Metal, all for engines supporting three arms")
     ap.add_argument("--force-vram-mb", type=int, default=0)
     ap.add_argument("--needle-len", type=int, default=0, help="If >0, run 50%%-depth needle test at this context length")
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
+    if args.max_new < 1 or args.needle_len < 0:
+        ap.error("--max-new must be positive and --needle-len nonnegative")
+    arm = MODE_ARMS[args.mode][-1]
 
     tok = _load_tok(args.tokenizer)
     eos_ids = []
@@ -182,19 +171,18 @@ def main():
                "\nQuestion: Based on the benchmark log entry above, what is the exact 7-digit verification reference number for Project Atlas? Reply with the number and a brief confirmation."
         ids = build_prompt_ids(tok, text, enable_thinking=False)
         print(f"Running 50%-depth Needle test: actual_prompt_tokens={len(ids)} (target={args.needle_len})", flush=True)
-        ids_path = f"/tmp/needle_{args.needle_len}_ids.txt"
-        with open(ids_path, "w") as f:
-            f.write(",".join(str(x) for x in ids) + "\n")
-        cmd = base_cmd + ["--ids-file", ids_path]
-        rc, out_txt = _run_stream(cmd)
+        with tempfile.TemporaryDirectory() as temp:
+            ids_path = Path(temp) / "needle_ids.txt"
+            ids_path.write_text(",".join(map(str, ids)) + "\n")
+            rc, out_txt = _run_stream(base_cmd + ["--ids-file", str(ids_path)])
         if rc != 0:
             sys.exit(rc)
-        by_idx = parse_engine_output(out_txt)
-        rec = by_idx.get(0, {})
-        out_ids = rec.get("spec_ids") or rec.get("nospec_ids") or []
-        decoded = tok.decode(out_ids)
-        passed = passkey in decoded
+        outputs, _ = verify_engine_output(out_txt, args.mode, 1)
+        decoded = tok.decode(outputs[0][arm])
+        passed = re.search(rf"(?<!\d){passkey}(?!\d)", decoded) is not None
         print(f"NEEDLE_RESULT: {'PASS' if passed else 'FAIL'} | decoded={decoded[:200]!r}", flush=True)
+        if not passed:
+            sys.exit(1)
         return
 
     # Standard 4-workload board (prose, code, json, code-edit)
@@ -205,19 +193,18 @@ def main():
     if rc != 0:
         sys.exit(rc)
 
-    by_idx = parse_engine_output(out_txt)
+    outputs, lines = verify_engine_output(out_txt, args.mode, len(encoded))
     results = []
     for idx, (name, txt, ids) in enumerate(encoded):
-        rec = by_idx.get(idx, {})
-        out_ids = rec.get("spec_ids") or rec.get("nospec_ids") or []
-        decoded = tok.decode(out_ids)
+        rec = lines[idx]
+        decoded = tok.decode(outputs[idx][arm])
         print(f"\n--- [{name}] preview ---\n{decoded[:240]!r}\n", flush=True)
         results.append({
             "name": name,
             "prompt_tokens": len(ids),
-            "nospec_line": rec.get("nospec_line", ""),
-            "spec_line": rec.get("spec_line", ""),
-            "parity_line": rec.get("parity_line", ""),
+            "nospec_line": rec.get("nospec", ""),
+            "spec_line": rec.get(arm, "") if arm != "nospec" else "",
+            "parity_line": rec.get("parity", ""),
             "preview": decoded[:400],
         })
     if args.out_json:

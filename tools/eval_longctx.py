@@ -13,6 +13,11 @@ import sys
 import tempfile
 import time
 
+if __package__:
+    from .eval_engine import MODE_ARMS, verify_engine_output
+else:
+    from eval_engine import MODE_ARMS, verify_engine_output
+
 HAYSTACK_PARAGRAPHS = [
     "In distributed storage engines, write-ahead logging ensures crash consistency by persisting sequential mutation records before updating in-place B-tree pages. Group commit amortizes fsync latency across concurrent transactions while maintaining strict serializability.",
     "Modern GPU memory hierarchies balance high-bandwidth GDDR7 or HBM channels against multi-megabyte on-chip L2 caches and per-SM shared memory. Achieving peak roofline utilization requires coalesced 128-byte transactions and hiding global memory latency behind tensor core MMA pipelines.",
@@ -104,16 +109,17 @@ def main():
     ap.add_argument("--max-seq", type=int, default=262144)
     ap.add_argument("--kv", default="auto", choices=["auto", "bf16", "fp8", "int8", "int4"],
                     help="int8 for IQ/Metal engines; fp8 for Blackwell")
-    ap.add_argument("--mode", default="both",
-                    choices=["nospec", "dflash2", "hybrid", "both", "hybrid-both", "all"])
+    ap.add_argument("--mode", default="both", choices=MODE_ARMS)
     ap.add_argument("--task", default="code", choices=["code", "prose"])
     ap.add_argument("--depth", type=float, default=0.5)
     ap.add_argument("--bin", default="/root/qwen4_engine/qwen4_fast")
     ap.add_argument("--model-dir", default="/root/models/qwen4_nvfp4")
     args, extra = ap.parse_known_args()
 
-    tok = load_tokenizer(args.model_dir)
     lengths = [int(x) for x in args.lengths.split(",") if x.strip()]
+    if not lengths or min(lengths) < 1 or args.max_new < 1:
+        ap.error("expected positive prompt lengths and --max-new")
+    tok = load_tokenizer(args.model_dir)
     passkeys = [f"{7319402 + i * 114271}" for i in range(len(lengths))]
 
     print(f"Building {len(lengths)} Needle-in-a-Haystack prompts (depth={args.depth:.0%}, task={args.task})...", flush=True)
@@ -142,22 +148,29 @@ def main():
     t0 = time.time()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 
-    cur_idx = 0
-    results = {i: {} for i in range(len(prompts))}
-    ids_out = {i: {} for i in range(len(prompts))}
+    records = []
     vram_line = ""
+    with proc.stdout:
+        for raw in proc.stdout:
+            records.append(raw)
+            if raw.startswith("Engine initialized"):
+                vram_line = raw.rstrip()
+            if not raw.startswith("ALL_"):
+                print(raw, end="", flush=True)
+    ret = proc.wait()
+    os.unlink(pfile)
+    if ret != 0:
+        sys.exit(ret)
 
-    for raw in proc.stdout:
-        line = raw.rstrip("\n")
-        if line.startswith("Engine initialized"):
-            vram_line = line
-            print(line, flush=True)
-        elif line.startswith("=== PROMPT_IDX "):
-            cur_idx = int(line.split()[2])
-            L, pk, ids = prompts[cur_idx]
-            print(f"\n--- [{cur_idx+1}/{len(prompts)}] Context = {len(ids):,} tokens (needle={pk}) ---", flush=True)
-        elif line.startswith("[NOSPEC]") or line.startswith("[DFLASH2]") or line.startswith("[HYBRID]"):
-            tag = line.split("]")[0].lstrip("[").strip().lower()
+    try:
+        ids_out, lines = verify_engine_output("".join(records), args.mode, len(prompts))
+    except SystemExit as exc:
+        print(f"[PARITY FAIL] {exc}\nRESULT: FAIL")
+        sys.exit(1)
+
+    results = {i: {} for i in range(len(prompts))}
+    for cur_idx, stats in lines.items():
+        for tag, line in stats.items():
             m_dec = re.search(r"\|\s+([\d.]+)\s+tok/s", line)
             m_acc = re.search(r"avg_accept=([\d.]+)", line)
             m_pf  = re.search(r"prefill=([\d.]+)\s+tok/s\s+\(ttft=([\d.]+)s\)", line)
@@ -167,38 +180,18 @@ def main():
                 "pf_tps":  float(m_pf.group(1)) if m_pf else 0.0,
                 "ttft_s":  float(m_pf.group(2)) if m_pf else 0.0,
             }
-            print(" ", line, flush=True)
-        elif line.startswith("ALL_NOSPEC_IDS:"):
-            ids_out[cur_idx]["nospec"] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-        elif line.startswith("ALL_DFLASH2_IDS:"):
-            # IQ/Metal print [HYBRID] but still ALL_DFLASH2_IDS:; Blackwell
-            # hybrid prints ALL_HYBRID_IDS:. Map by the stat tag seen above.
-            key = "hybrid" if "hybrid" in results[cur_idx] else "dflash2"
-            ids_out[cur_idx][key] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-        elif line.startswith("ALL_HYBRID_IDS:"):
-            ids_out[cur_idx]["hybrid"] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-        else:
-            print(line, flush=True)
 
-    ret = proc.wait()
-    os.unlink(pfile)
-    if ret != 0:
-        sys.exit(ret)
-
-    # Spec arms that must 0-diff match nospec. `all` (Blackwell) runs both
-    # dflash2 and hybrid; either missing/differing fails. Single modes: N/A.
-    spec_keys = {"nospec": [], "dflash2": ["dflash2"], "hybrid": ["hybrid"],
-                 "both": ["dflash2"], "hybrid-both": ["hybrid"],
-                 "all": ["dflash2", "hybrid"]}[args.mode]
-    check_parity = bool(spec_keys) and args.mode not in ("dflash2", "hybrid")
-    spec_key = spec_keys[-1] if spec_keys else "dflash2"  # displayed spec arm
+    arms = MODE_ARMS[args.mode]
+    check_parity = len(arms) > 1
+    spec_key = "hybrid" if "hybrid" in arms else "dflash2"
     spec_label = "Hybrid" if spec_key == "hybrid" else "DFlash2"
     print("\n" + "=" * 108)
     print(f"LONG-CONTEXT SUMMARY ({vram_line})")
     print("=" * 108)
     print(f"{'Ctx':>9} | {'Prefill':>12} | {'TTFT':>7} | {'NoSpec Dec':>11} | {spec_label + ' Dec':>12} | {'Accept':>6} | {'Parity':>8} | {'Needle':>6}")
     print("-" * 108)
-    parity_ok = needle_ok_count = 0
+    parity = "PASS" if check_parity else "N/A"
+    needle_ok_count = 0
     for idx, (L, pk, ids) in enumerate(prompts):
         r = results[idx]
         o = ids_out[idx]
@@ -209,31 +202,19 @@ def main():
         ns_tps = ns.get("dec_tps", 0.0)
         df_tps = df.get("dec_tps", 0.0)
         acc    = df.get("avg_acc", 0.0)
-        if check_parity:
-            a = o.get("nospec")
-            bad = [k for k in spec_keys if not o.get(k) or o[k] != a]
-            ok = bool(a) and not bad
-            parity_ok += ok
-            parity = "PASS" if ok else "FAIL"
-        else:
-            ok, parity = True, "N/A"
-        ref_ids = o.get(spec_key) or o.get("nospec") or []
-        text = tok.decode(ref_ids)
-        hit = pk in text[:120]
+        text = tok.decode(o[arms[-1]])
+        match = re.search(rf"(?<!\d){pk}(?!\d)", text)
+        hit = match is not None and match.end() <= 120
         needle_ok_count += hit
         print(f"{len(ids):>9,} | {pf_tps:>8.1f} t/s | {ttft_s:>6.3f}s | {ns_tps:>7.1f} t/s | {df_tps:>8.1f} t/s | {acc:>6.2f} | {parity:>8} | {'PASS' if hit else 'FAIL':>6}")
-        if check_parity and not ok:
-            lens = {k: (None if k not in o else len(o[k])) for k in ["nospec"] + spec_keys}
-            print(f"    [PARITY FAIL] token counts {lens} (every arm non-empty and == nospec)")
         if not hit:
             print(f"    [NEEDLE MISS] expected {pk}, got head: {text[:160]!r}")
     print("=" * 108)
     print(f"Total benchmark wall time: {time.time() - t0:.1f}s")
     n_prompts = len(prompts)
-    print(f"Parity: {parity_ok}/{n_prompts}" if check_parity else "Parity: N/A (single mode)")
+    print(f"Parity: {n_prompts}/{n_prompts}" if check_parity else "Parity: N/A (single mode)")
     print(f"Needle: {needle_ok_count}/{n_prompts}")
-    failed = needle_ok_count != n_prompts or (check_parity and parity_ok != n_prompts)
-    if failed:
+    if needle_ok_count != n_prompts:
         print("RESULT: FAIL")
         sys.exit(1)
     print("RESULT: PASS")

@@ -3,7 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -54,7 +54,7 @@ if mode == "all":
 '''
 
 
-def run_longctx(mode, nospec=None, dflash2=None, hybrid=None, kv=None):
+def run_longctx(mode, nospec=None, dflash2=None, hybrid=None, kv=None, engine_source=FAKE_ENGINE):
     """Run eval_longctx.main against the fake engine; return (exit_code, output)."""
     env = {}
     for key, val in (("FAKE_NOSPEC", nospec), ("FAKE_DFLASH2", dflash2), ("FAKE_HYBRID", hybrid)):
@@ -62,7 +62,7 @@ def run_longctx(mode, nospec=None, dflash2=None, hybrid=None, kv=None):
             env[key] = ",".join(map(str, val))
     with tempfile.TemporaryDirectory() as td:
         engine = Path(td) / "fake_engine.py"
-        engine.write_text(FAKE_ENGINE)
+        engine.write_text(engine_source)
         engine.chmod(0o755)
         argv = ["eval_longctx.py", "--lengths", "64", "--mode", mode,
                 "--bin", str(engine), "--model-dir", "unused", "--model", "model.q4iq"]
@@ -87,6 +87,27 @@ class LongctxParityTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("Needle: 1/1", out)
         self.assertIn("DFlash2 Dec", out)
+
+    def test_passkey_inside_larger_number_fails(self):
+        for text in ('1' + PASSKEY + '2', ' ' * (120 - len(PASSKEY)) + PASSKEY + '0'):
+            wrong = list(map(ord, text))
+            code, out = run_longctx('both', wrong, wrong)
+            self.assertNotEqual(code, 0)
+            self.assertIn('NEEDLE MISS', out)
+
+    def test_duplicate_or_truncated_records_fail_with_equal_ids(self):
+        for source in (FAKE_ENGINE + 'print("ALL_DFLASH2_IDS:" + os.environ["FAKE_DFLASH2"])',
+                       FAKE_ENGINE + 'print("[PARITY] DIFF")',
+                       FAKE_ENGINE.replace('if ids else 0', '+ 1 if ids else 0')):
+            code, out = run_longctx('both', GOOD, GOOD, engine_source=source)
+            self.assertEqual(code, 1, out)
+            self.assertIn('PARITY FAIL', out)
+
+    def test_empty_lengths_do_not_pass(self):
+        with patch.object(sys, 'argv', ['eval_longctx.py', '--lengths', ',']), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            eval_longctx.main()
+        self.assertNotEqual(exc.exception.code, 0)
 
     def test_both_token_mismatch_fails(self):
         bad = GOOD[:-1] + [999]
