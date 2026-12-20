@@ -475,6 +475,7 @@ struct Qwen4Engine {
     int  pf_max_c            = PF_MAX_C;
     double last_prefill_tps  = 0.0;
     double last_ttft_s       = 0.0;
+    double last_dec_s        = 0.0;   // decode-loop seconds of the last generate_* (DONE decode_ms)
 
     Q4BGpuBundle target_bundle;
     Q4BGpuBundle dflash_bundle;
@@ -4278,6 +4279,7 @@ struct Qwen4Engine {
         }
         auto t1 = std::chrono::high_resolution_clock::now();
         double dt = std::chrono::duration<double>(t1 - t0).count();
+        last_dec_s = dt;
         out_tps = (gen.size() > 1) ? ((gen.size() - 1) / dt) : 0.0;
         return gen;
     }
@@ -4657,6 +4659,7 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto t1 = std::chrono::high_resolution_clock::now();
         double dt = std::chrono::duration<double>(t1 - t0).count();
+        last_dec_s = dt;
         out_tps = (gen.size() > 1) ? ((gen.size() - 1) / dt) : 0.0;
         out_avg_accept = (verify_steps > 0) ? ((double)total_accepted / verify_steps) : 0.0;
         if (out_suffix_hits) *out_suffix_hits = suffix_hits;
@@ -6077,7 +6080,12 @@ int main(int argc, char** argv) {
                         (unsigned long long)eng.pf_last_reused, (unsigned long long)eng.pf_last_prefilled);
                 fflush(stderr);
             }
-            printf("DONE %zu %.1f %.1f %.3f\n", out.size(), eng.last_prefill_tps, tps, al);
+            // Trailing key=value tokens mirror the IQ engine (cache_n / cached_tokens /
+            // prompt_ms for the server); older servers ignore them.
+            printf("DONE %zu %.1f %.1f %.3f reused=%llu prefilled=%llu prefill_ms=%.1f decode_ms=%.1f\n",
+                   out.size(), eng.last_prefill_tps, tps, al,
+                   (unsigned long long)eng.pf_last_reused, (unsigned long long)eng.pf_last_prefilled,
+                   eng.last_ttft_s * 1000.0, eng.last_dec_s * 1000.0);
             fflush(stdout);
         }
         return 0;
