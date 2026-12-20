@@ -58,13 +58,27 @@ class ResponsesSyncOrderTests(unittest.TestCase):
         stream_events = run_stream(token_ids)
         final = stream_events[-1]["response"]["output"]
         self.assertEqual([x["type"] for x in final], expected_types)
+        added = [e for e in stream_events if e["type"] == "response.output_item.added"]
+        done = [e for e in stream_events if e["type"] == "response.output_item.done"]
+        for events in (added, done):
+            self.assertEqual([e["output_index"] for e in events], list(range(len(final))))
+            self.assertEqual([e["item"]["id"] for e in events], [it["id"] for it in final])
+        self.assertEqual([e["item"] for e in done], final)
+        self.assertEqual([it["content"] for it in sync["output"] if it["type"] == "message"],
+                         [it["content"] for it in final if it["type"] == "message"])
         if expected_text is not None:
+            for items in (sync["output"], final):
+                self.assertEqual("".join(it["content"][0]["text"] for it in items if it["type"] == "message"), expected_text)
             self.assertEqual(sync["output_text"], expected_text)
             self.assertEqual(stream_events[-1]["response"]["output_text"], expected_text)
 
     def test_text_tool_text_interleavings(self):
         self.check(ids("a") + TOOL + ids("b") + TOOL + ids("c"),
-                   ["message", "function_call", "function_call"], "abc")
+                   ["message", "function_call", "message", "function_call", "message"], "abc")
+
+    def test_text_after_thinking_and_tool(self):
+        self.check([601, *ids("reason"), 602, *ids("\nanswer")] + TOOL + ids("\ntail"),
+                   ["message", "function_call", "message"], "answer\ntail")
 
     def test_tool_text_tool(self):
         self.check(TOOL + ids("mid") + TOOL,

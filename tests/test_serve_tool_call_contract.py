@@ -61,7 +61,7 @@ def base_ctx(events):
 
 # ---------------------------------------------------------------- chat
 
-def run_chat(tokens, tools, stream):
+def run_chat(tokens, tools, stream, stop_strings=()):
     events = [("tokens", tokens), ("done", {"completion_tokens": 20})]
     ctx = base_ctx(events)
     handler = Mock()
@@ -72,7 +72,7 @@ def run_chat(tokens, tools, stream):
             handler.wfile = io.BytesIO()
             handler._send_sse = lambda obj: out.append(obj) or True
             make_handler(ctx)._handle_stream(
-                handler, "id", 0, "model", [1], 1, 128, False, tools, [], True)
+                handler, "id", 0, "model", [1], 1, 128, False, tools, list(stop_strings), True)
             deltas = [e["choices"][0]["delta"] for e in out if e.get("choices")]
             content = "".join(d.get("content", "") for d in deltas)
             tcs = [tc for d in deltas for tc in d.get("tool_calls", [])]
@@ -81,7 +81,7 @@ def run_chat(tokens, tools, stream):
             sent = []
             handler._send_json = lambda code, obj: sent.append((code, obj))
             make_handler(ctx)._handle_non_stream(
-                handler, "id", 0, "model", [1], 1, 128, False, tools, [])
+                handler, "id", 0, "model", [1], 1, 128, False, tools, list(stop_strings))
             choice = sent[0][1]["choices"][0]
             content = choice["message"]["content"]
             tcs = choice["message"].get("tool_calls", [])
@@ -121,6 +121,44 @@ class ChatContractTests(unittest.TestCase):
 
     def test_declared_function_structures(self):
         self.check(ids("hi ") + TOOL, [DEMO], "hi ", tools_n=1, calls=1)
+
+    def test_rejected_tool_blocks_keep_text_order(self):
+        for tokens, raw in [(MALFORMED, RAW_MALFORMED), ([501, 502], TC_START + TC_END),
+                            ([501, *ids("<function=demo><parameter=x>1"), 502],
+                             TC_START + "<function=demo><parameter=x>1" + TC_END)]:
+            with self.subTest(raw=raw):
+                self.check(ids("before") + tokens + ids("after"), [DEMO], "before" + raw + "after",
+                           "tool_parse_failed", "tool_call_parse_failed")
+        self.check(ids("before") + TOOL + ids("after"), [OTHER], "before" + RAW_TOOL + "after",
+                   "tc_undeclared_fn", "tool_call_undeclared_fn")
+
+    def test_unclosed_tool_blocks_keep_raw_text(self):
+        for tokens, raw in [([501], TC_START), (TOOL[:-1], RAW_TOOL[:-len(TC_END)])]:
+            with self.subTest(raw=raw):
+                self.check(ids("before") + tokens, [DEMO], "before" + raw,
+                           "tool_parse_failed", "tool_call_parse_failed")
+
+    def test_stop_keeps_earlier_calls_and_skips_later_calls(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                text, calls, finish, _ = run_chat(TOOL + ids("okSTOP") + TOOL, [DEMO], stream, ["STOP"])
+                self.assertEqual((text, len(calls), finish), ("ok", 1, "tool_calls"))
+
+    def test_stop_strings_across_rejected_tool_text(self):
+        cases = [
+            (ids("okpre") + MALFORMED + TOOL, "pre" + TC_START[:3], "ok"),
+            (ids("ok") + MALFORMED + TOOL, "iva", "ok" + TC_START + "pr"),
+            (ids("ok") + MALFORMED + ids("tail") + TOOL, TC_END[-3:] + "tai", "ok" + TC_START + "private" + TC_END[:-3]),
+            (ids("okpre") + [501], "pre" + TC_START[:3], "ok"),
+            (ids("ok") + MALFORMED, TC_END + "tail", "ok" + RAW_MALFORMED),
+        ]
+        for stream in (False, True):
+            for tokens, stop, expected in cases:
+                with self.subTest(stream=stream, stop=stop):
+                    text, calls, finish, _ = run_chat(tokens, [DEMO], stream, [stop])
+                    self.assertEqual(text, expected)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(finish, "stop")
 
 
 # ---------------------------------------------------------------- /v1/responses
@@ -181,10 +219,23 @@ class ResponsesContractTests(unittest.TestCase):
     def test_declared_function_structures(self):
         self.check(ids("hi ") + TOOL, [DEMO], "hi ", ["message", "function_call"], calls=1)
 
+    def test_rejected_blocks_preserve_text_and_prior_call(self):
+        for block in (MALFORMED, [501, 502], [501, *ids("<function=demo><parameter=x>1"), 502]):
+            with self.subTest(block=block):
+                self.check(ids("a") + TOOL + ids("b") + block + ids("c"), [DEMO],
+                           "ab" + fake_decode(block) + "c", ["message", "function_call", "message"],
+                           "tool_parse_failed", "tool_call_parse_failed", calls=1)
+
+    def test_unclosed_tool_is_literal_even_with_parseable_body(self):
+        for fragment in ([501], TOOL[:-1], [501, *ids("<function=demo><parameter=x>partial")]):
+            with self.subTest(fragment=fragment):
+                self.check(TOOL + fragment, [DEMO], fake_decode(fragment), ["function_call", "message"],
+                           "tool_parse_failed", "tool_call_parse_failed", calls=1)
+
 
 # ---------------------------------------------------------------- /v1/messages (Anthropic)
 
-def run_anthropic(tokens, tools, stream):
+def run_anthropic(tokens, tools, stream, stop_sequences=()):
     events = [("tokens", tokens), ("done", {"completion_tokens": 9})]
     ctx = base_ctx(events)
     ctx.encode_chat.return_value = ([1, 2, 3], False)
@@ -193,7 +244,8 @@ def run_anthropic(tokens, tools, stream):
     ctx.extract_mode.return_value = None
     handler = Mock()
     handler._peer_closed.return_value = False
-    body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128}
+    body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128,
+            "stop_sequences": list(stop_sequences)}
     if tools is not None:
         body["tools"] = tools
     with redirect_stderr(io.StringIO()) as log:
@@ -217,12 +269,12 @@ def run_anthropic(tokens, tools, stream):
 
 
 class AnthropicContractTests(unittest.TestCase):
-    def check(self, tokens, tools, expected_text, expected_kinds, expected_stop, counter=None, warn=None, calls=0, kinds_stream=None):
+    def check(self, tokens, tools, expected_text, expected_kinds, expected_stop, counter=None, warn=None, calls=0):
         for stream in (False, True):
             with self.subTest(stream=stream):
                 text, kinds, stop, log = run_anthropic(tokens, tools, stream)
                 self.assertEqual(text, expected_text)
-                self.assertEqual(kinds, kinds_stream if stream and kinds_stream is not None else expected_kinds)
+                self.assertEqual(kinds, expected_kinds)
                 self.assertEqual(stop, expected_stop)
                 self.assertIn(f"tool_calls={calls} ", log)
                 if counter:
@@ -237,18 +289,52 @@ class AnthropicContractTests(unittest.TestCase):
                    "tc_text_no_tools", "tool_call_text_without_tools")
 
     def test_undeclared_function_is_text(self):
-        # Sync merges all text into one block; streaming closes the text block when the
-        # tool block opens, so the re-injected raw text lands in a second text block
-        # (protocol-valid; the client concatenates blocks).
         self.check(ids("hi ") + TOOL, [ANTH_OTHER], "hi " + RAW_TOOL, ["text"], "end_turn",
-                   "tc_undeclared_fn", "tool_call_undeclared_fn", kinds_stream=["text", "text"])
+                   "tc_undeclared_fn", "tool_call_undeclared_fn")
 
     def test_declared_but_unparseable_is_text(self):
         self.check(ids("hi ") + MALFORMED, [ANTH_DEMO], "hi " + RAW_MALFORMED, ["text"], "end_turn",
-                   "tool_parse_failed", "tool_call_parse_failed", kinds_stream=["text", "text"])
+                   "tool_parse_failed", "tool_call_parse_failed")
 
     def test_declared_function_structures(self):
         self.check(ids("hi ") + TOOL, [ANTH_DEMO], "hi ", ["text", "tool_use"], "tool_use", calls=1)
+
+    def test_rejected_tool_blocks_keep_text_order(self):
+        for tokens, raw in [(MALFORMED, RAW_MALFORMED), ([501, 502], TC_START + TC_END),
+                            ([501, *ids("<function=demo><parameter=x>1"), 502],
+                             TC_START + "<function=demo><parameter=x>1" + TC_END)]:
+            with self.subTest(raw=raw):
+                self.check(ids("before") + tokens + ids("after"), [ANTH_DEMO], "before" + raw + "after",
+                           ["text"], "end_turn", "tool_parse_failed", "tool_call_parse_failed")
+        self.check(ids("before") + TOOL + ids("after"), [ANTH_OTHER], "before" + RAW_TOOL + "after",
+                   ["text"], "end_turn", "tc_undeclared_fn", "tool_call_undeclared_fn")
+
+    def test_unclosed_tool_blocks_keep_raw_text(self):
+        for tokens, raw in [([501], TC_START), (TOOL[:-1], RAW_TOOL[:-len(TC_END)])]:
+            with self.subTest(raw=raw):
+                self.check(ids("before") + tokens, [ANTH_DEMO], "before" + raw,
+                           ["text"], "end_turn", "tool_parse_failed", "tool_call_parse_failed")
+
+    def test_rejected_tool_between_text_and_valid_call(self):
+        self.check(ids("before") + TOOL + ids("mid") + MALFORMED + ids("after"), [ANTH_DEMO],
+                   "beforemid" + RAW_MALFORMED + "after", ["text", "tool_use", "text"],
+                   "tool_use", "tool_parse_failed", "tool_call_parse_failed", calls=1)
+
+    def test_stop_sequences_across_rejected_tool_text(self):
+        cases = [
+            (ids("okpre") + MALFORMED + TOOL, "pre" + TC_START[:3], "ok", "stop_sequence"),
+            (ids("ok") + MALFORMED + TOOL, "iva", "ok" + TC_START + "pr", "stop_sequence"),
+            (ids("ok") + MALFORMED + ids("tail") + TOOL, TC_END[-3:] + "tai", "ok" + TC_START + "private" + TC_END[:-3], "stop_sequence"),
+            (ids("okpre") + [501], "pre" + TC_START[:3], "ok", "stop_sequence"),
+            (ids("ok") + MALFORMED, TC_END + "tail", "ok" + RAW_MALFORMED, "end_turn"),
+        ]
+        for stream in (False, True):
+            for tokens, stop, expected, reason in cases:
+                with self.subTest(stream=stream, stop=stop):
+                    text, kinds, finish, _ = run_anthropic(tokens, [ANTH_DEMO], stream, [stop])
+                    self.assertEqual(text, expected)
+                    self.assertNotIn("tool_use", kinds)
+                    self.assertEqual(finish, reason)
 
 
 # ---------------------------------------------------------------- ToolCallGate unit
@@ -279,6 +365,36 @@ class ToolCallGateTests(unittest.TestCase):
         self.assertEqual(parsed["function"]["name"], "demo")
         self.assertEqual(json.loads(parsed["function"]["arguments"]), {"x": 1})
         self.assertEqual(raw, "")
+
+    def test_complete_tolerated_templates(self):
+        cases = [
+            ("<function=demo></function>", {}),
+            ("<function=demo>", {}),
+            ("<function=demo>\n<parameter=x>\n1\n</parameter>\n", {"x": 1}),
+            ('{"name":"demo","arguments":{"x":1}}', {"x": 1}),
+            (json.dumps({"name": "demo", "arguments": '{"x":1}'}), {"x": 1}),
+        ]
+        for body, args in cases:
+            with self.subTest(body=body):
+                gate = ToolCallGate([DEMO])
+                parsed, raw = gate.parse(body)
+                self.assertEqual(json.loads(parsed["function"]["arguments"]), args)
+                self.assertEqual(raw, "")
+
+    def test_only_complete_parameters_and_body_parse(self):
+        for body in ("", "<function=demo><parameter=x>1</function>",
+                     "<function=demo><parameter=x>1</parameter><parameter=y>",
+                     "<function=demo><parameter=x>1</parameter>garbage</function>",
+                     "prefix<function=demo></function>", "<function=demo></function>suffix",
+                     json.dumps({"name": "demo", "arguments": '{"x":'}),
+                     json.dumps({"name": "demo", "arguments": []})):
+            with self.subTest(body=body):
+                gate = ToolCallGate([DEMO])
+                self.assertEqual(gate.parse(body), (None, TC_START + body + TC_END))
+                self.assertEqual(gate.counts["tool_parse_failed"], 1)
+        gate = ToolCallGate([DEMO])
+        self.assertEqual(gate.parse("<function=demo></function>", closed=False),
+                         (None, TC_START + "<function=demo></function>"))
 
     def test_warn_line_format(self):
         gate = ToolCallGate(None)

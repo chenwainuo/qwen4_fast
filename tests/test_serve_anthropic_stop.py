@@ -193,6 +193,30 @@ class AnthropicSyncStopTests(unittest.TestCase):
         self.assertEqual(body["content"][1]["text"], "hi")
 
 
+class AnthropicLengthTests(unittest.TestCase):
+    def test_effective_context_limit_and_eos(self):
+        eos_id = 503
+        for stream in (False, True):
+            for eos in (False, True):
+                with self.subTest(stream=stream, eos=eos):
+                    tokens = ids("ab") + ([eos_id] if eos else ids("c"))
+                    ctx, _ = make_ctx([("tokens", tokens), ("done", {"completion_tokens": 3})])
+                    ctx.max_seq = 22  # three prompt tokens, 16 reserved, three generation tokens
+                    ctx.stop_ids = [eos_id]
+                    handler = Mock()
+                    handler._peer_closed.return_value = False
+                    sent = []
+                    handler._send_json = lambda code, obj: sent.append(obj)
+                    handler._send_sse_event = lambda name, obj: sent.append(obj) or True
+                    make_handler(ctx)._handle_anthropic_messages(
+                        handler, {"messages": [{"role": "user", "content": "hi"}],
+                                  "max_tokens": 128, "stream": stream})
+                    reason = (next(obj["delta"]["stop_reason"] for obj in sent if obj["type"] == "message_delta")
+                              if stream else sent[0]["stop_reason"])
+                    self.assertEqual(reason, "end_turn" if eos else "max_tokens")
+                    self.assertEqual(ctx.stream_reply.call_args.args[1], 3)
+
+
 class AnthropicStreamStopTests(unittest.TestCase):
     def test_stop_split_across_bursts(self):
         evts, _ = run_stream([ids("okST"), ids("OPtail")], ["STOP"])
@@ -222,6 +246,14 @@ class AnthropicStreamStopTests(unittest.TestCase):
         self.assertEqual(thinking, "STOP")
         self.assertEqual(text_of_stream(evts), "hi")
         self.assertEqual(message_delta(evts)["delta"]["stop_reason"], "end_turn")
+
+    def test_partial_stop_prefix_before_tool_stays_in_one_text_block(self):
+        evts, _ = run_stream([ids("okST"), TOOL], ["STOP"])
+        starts = [event[1]["content_block"]["type"] for event in evts if event[0] == "content_block_start"]
+        self.assertEqual(starts, ["text", "tool_use"])
+        self.assertEqual(text_of_stream(evts), "okST")
+        body, _ = run_sync([("tokens", ids("okST") + TOOL), ("done", {})], ["STOP"])
+        self.assertEqual(body["content"][0], {"type": "text", "text": "okST"})
 
     def test_stop_in_tool_args_stream_not_matched(self):
         tool = [501, *ids("<function=demo><parameter=x>STOP</parameter></function>"), 502]

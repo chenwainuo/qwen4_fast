@@ -6,9 +6,9 @@ paths (chat / responses / anthropic × sync / stream).
 ## Contract
 
 **A captured tool-call block is structured into `tool_calls` / `function_call` / `tool_use`
-only when the request declared that exact function name** (strict equality — no prefixes, no
-fuzzy matching). Everything else is the model's *text* and is passed through verbatim in the
-reply's content:
+only when the outer block is closed, the whole body parses and the request declared that exact
+function name**. Rejected blocks return to the text stream in their original position. Chat
+`stop` and Anthropic `stop_sequences` apply to that text, including across tag boundaries.
 
 | Case | Behaviour | Counter (`[gen]` line) | Dedicated `[warn]` line |
 |---|---|---|---|
@@ -17,8 +17,8 @@ reply's content:
 | Declared but the block does not parse | Raw block re-injected into content | `tool_parse_failed=` | `tool_call_parse_failed` |
 | Declared and parses | Structured into a call | `tool_calls=` | none |
 
-- **`finish_reason` stays `stop` / `end_turn` / `completed`** — text is never reported as
-  `tool_calls`.
+- Text alone cannot trigger a tool finish reason. An already accepted call survives a later
+  stop. A stop suppresses all later calls. Valid tool arguments bypass text stop matching.
 - Re-injected text uses the exact tokenizer surface forms of the tool-call special tokens
   (`TAG_TC_START` / `TAG_TC_END` in `tools/serve.py`); a block truncated before its end tag is
   re-injected without one.
@@ -55,7 +55,9 @@ either the budget cap or the loop guard — not by itself a sign the model overs
   multi-phase denominators). Tests: `tests/test_serve_tool_call_contract.py` (18 cases over all
   six paths) plus the converted tool-call suites.
 
-Maintenance notes: the special-token literals must not be retyped by hand — import
-`TAG_TC_START` / `TAG_TC_END`. In the streaming paths the re-injected text lands in its own
-text block (the tool capture point closes the previous one); sync paths merge it into the
-single content string. Both are protocol-valid shapes any conforming client concatenates.
+- 2026-12-20. Empty blocks, partial parameters and unclosed calls retain their literal text.
+  Anthropic keeps pending text in the same block until a call is accepted. Responses emits a
+  separate message for each text span around accepted calls. Chat retains its single content
+  field and separate tool list.
+
+Use `TAG_TC_START` and `TAG_TC_END` for the tokenizer's special-token literals.
