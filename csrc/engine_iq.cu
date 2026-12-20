@@ -3463,8 +3463,16 @@ struct Qwen4IQEngine {
 
         double td0 = now_sec();
         PoolGuard _pg(cpu_pool, hybrid_offload);
+        decode_nospec(out, max_new, stop_ids, stream_tokens, rng, use_sampling ? &tracker : nullptr);
+        dec_sec = now_sec() - td0;
+        return out;
+    }
+
+    void decode_nospec(std::vector<int64_t>& out, int max_new, const std::vector<int64_t>& stop_ids,
+                       bool stream_tokens, std::mt19937_64& rng, q4_sample::TokenTracker* tracker) {
+        int64_t tok = out.back();
         int ns_steps = 0;
-        while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+        while ((int)out.size() < max_new && max_seq - cur_pos > 1) {
 #if defined(SIGUSR1)
             if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
 #endif
@@ -3475,12 +3483,12 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaGraphLaunch(g, stream));
             ple_stage_done();
             h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = tok;
-            if (use_sampling) {
+            if (tracker) {
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
-                tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, &tracker), rng);
-                tracker.on_emit(tok);
+                tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, tracker), rng);
+                tracker->on_emit(tok);
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(&tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -3492,10 +3500,8 @@ struct Qwen4IQEngine {
             cur_pos += 1;
             out.push_back(tok);
             if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
-            if (is_stop(tok)) break;
+            if (std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end()) break;
         }
-        dec_sec = now_sec() - td0;
-        return out;
     }
 
     // Commit exactly n_acc (1..128) verified tokens (linear OR Wave 24D DFS tree commit_path!)
@@ -3616,7 +3622,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(d_tree_temp, &eff_tt, sizeof(float), cudaMemcpyHostToDevice, stream));
         }
 
-        while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
+        while ((int)out.size() < max_new && max_seq - cur_pos > 8) {
 #if defined(SIGUSR1)
             if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
 #endif
@@ -3656,10 +3662,10 @@ struct Qwen4IQEngine {
                         // High-confidence verbatim block match (>=8 consecutive tokens matching source file) -> fast ramp!
                         if (best_ctx >= 8 && avail >= 32) pl_win = std::max(pl_win, std::min(32, max_verify_T));
                         int cap_win = std::min(pl_win, max_verify_T);
-                        if      (cap_win >= 128 && avail >= 64 && rem_new >= 64 && cur_pos + 128 < max_seq) T = 128;
-                        else if (cap_win >= 64  && avail >= 32 && rem_new >= 32 && cur_pos + 64  < max_seq) T = 64;
-                        else if (cap_win >= 32  && avail >= 16 && rem_new >= 16 && cur_pos + 32  < max_seq) T = 32;
-                        else if (cap_win >= 16  && avail >= 8  && rem_new >= 8  && cur_pos + 16  < max_seq) T = 16;
+                        if      (cap_win >= 128 && avail >= 64 && rem_new >= 64 && max_seq - cur_pos > 128) T = 128;
+                        else if (cap_win >= 64  && avail >= 32 && rem_new >= 32 && max_seq - cur_pos > 64) T = 64;
+                        else if (cap_win >= 32  && avail >= 16 && rem_new >= 16 && max_seq - cur_pos > 32) T = 32;
+                        else if (cap_win >= 16  && avail >= 8  && rem_new >= 8  && max_seq - cur_pos > 16) T = 16;
                         else T = 8;
                         draft_blk[0] = anchor;
                         for (int k = 1; k < T; ++k) {
@@ -3919,6 +3925,10 @@ struct Qwen4IQEngine {
             adapt_dma_pending = false;
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        // The minimum draft no longer fits. Resume from the committed state and RNG.
+        if ((int)out.size() < max_new && max_seq - cur_pos <= 8 && !is_stop(out.back())) {
+            decode_nospec(out, max_new, stop_ids, stream_tokens, rng, use_sampling ? &tracker : nullptr);
+        }
         dec_sec = now_sec() - td0;
         avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
         return out;
