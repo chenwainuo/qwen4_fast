@@ -18,7 +18,7 @@ with real pytest / Python unit tests:
                               per-problem wall-clock timeline & sandboxed unit-test grading
                               (~45-95s on RTX 3090).
 
-Zero heavy runtime dependencies (Python stdlib only).
+Executing generated Python requires Linux bubblewrap and system Python 3.
 """
 from __future__ import annotations
 
@@ -26,9 +26,7 @@ import argparse
 import gzip
 import hashlib
 import json
-import multiprocessing
 import os
-import py_compile
 import re
 import shutil
 import subprocess
@@ -36,8 +34,13 @@ import sys
 import tempfile
 import time
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
+
+if __package__:
+    from .eval_sandbox import check_humaneval_solution, run_python
+else:
+    from eval_sandbox import check_humaneval_solution, run_python
 
 
 DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.home() / ".cache" / "qwen4_eval")
@@ -693,12 +696,16 @@ def extract_and_verify_project(
     extra_regression_code: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extract `=== FILE: path ===` python blocks, compile-check them, and execute all `test_*` functions."""
+    if sys.platform != "linux":
+        raise RuntimeError("Generated-project grading requires Linux bubblewrap")
     files: Dict[str, str] = {}
     for m in FILE_BLOCK_RE.finditer(full_text):
-        rel = (m.group(1) or m.group(2) or "").strip().lstrip("/")
-        if not rel or ".." in Path(rel).parts:
+        rel = (m.group(1) or m.group(2) or "").strip()
+        path = Path(rel)
+        if (not path.parts or path.is_absolute() or PureWindowsPath(rel).drive
+                or ".." in path.parts or "\\" in rel or "\x00" in rel):
             continue
-        files[rel] = m.group(3)
+        files[path.as_posix()] = m.group(3)
 
     if not files:
         return {
@@ -715,8 +722,7 @@ def extract_and_verify_project(
 
     with tempfile.TemporaryDirectory(prefix=f"q4_verify_{task_id}_") as td:
         root = Path(td)
-        syntax_ok = 0
-        syntax_errors: List[str] = []
+        python_files = [rel for rel in files if rel.endswith('.py')]
         for rel, src in files.items():
             p = root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -726,18 +732,29 @@ def extract_and_verify_project(
                 init_p = root / Path(rel).parts[0] / "__init__.py"
                 if not init_p.exists():
                     init_p.write_text("", encoding="utf-8")
-            if rel.endswith(".py"):
-                try:
-                    py_compile.compile(str(p), doraise=True)
-                    syntax_ok += 1
-                except Exception as exc:
-                    syntax_errors.append(f"{rel}: {exc}")
+
+        # Parse candidate source under the same limits as the tests, without writing bytecode.
+        syntax_check = '''
+import json, sys
+from pathlib import Path
+errors = []
+for name in json.load(sys.stdin):
+    try:
+        compile((Path('/inputs') / name).read_bytes(), name, 'exec')
+    except Exception as exc:
+        errors.append(f'{name}: {exc}')
+print(json.dumps(errors))
+'''
+        rc, output = run_python(syntax_check, stdin=json.dumps(python_files), files=root)
+        if rc:
+            raise RuntimeError(f"Isolated syntax check failed with status {rc}")
+        syntax_errors = json.loads(output)
 
         def run_test_file(tf_path: Path, timeout_s: float = 30.0) -> Tuple[int, int, List[str]]:
             runner_code = f'''
 import importlib.util, inspect, sys, traceback
-sys.path.insert(0, {str(root)!r})
-spec = importlib.util.spec_from_file_location("mod_under_test", {str(tf_path)!r})
+sys.path.insert(0, '/inputs')
+spec = importlib.util.spec_from_file_location("mod_under_test", {str(Path('/inputs') / tf_path.relative_to(root))!r})
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 passed = 0
@@ -759,18 +776,12 @@ import json
 print("RESULT_JSON:" + json.dumps({{"passed": passed, "total": total, "errors": errs[:10]}}))
 '''
             try:
-                proc = subprocess.run(
-                    [sys.executable, "-c", runner_code],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                )
-                for line in reversed(proc.stdout.splitlines()):
-                    if line.startswith("RESULT_JSON:"):
+                rc, stdout = run_python(runner_code, timeout=timeout_s, files=root)
+                for line in reversed(stdout.splitlines()):
+                    if rc == 0 and line.startswith("RESULT_JSON:"):
                         obj = json.loads(line[len("RESULT_JSON:"):])
                         return int(obj["passed"]), int(obj["total"]), list(obj["errors"])
-                return 0, 0, [f"runner_exit={proc.returncode}: {(proc.stderr or proc.stdout)[-400:]}"]
+                return 0, 0, [f"runner_exit={rc}: {stdout[-400:]}"]
             except subprocess.TimeoutExpired:
                 return 0, 0, [f"timeout>{timeout_s}s"]
 
@@ -791,8 +802,8 @@ print("RESULT_JSON:" + json.dumps({{"passed": passed, "total": total, "errors": 
         return {
             "files_extracted": len(files),
             "file_list": sorted(files.keys()),
-            "syntax_ok": syntax_ok,
-            "syntax_total": sum(1 for r in files if r.endswith(".py")),
+            "syntax_ok": len(python_files) - len(syntax_errors),
+            "syntax_total": len(python_files),
             "model_tests_passed": m_pass,
             "model_tests_total": m_tot,
             "hidden_tests_passed": h_pass,
@@ -1004,43 +1015,6 @@ def load_humaneval() -> List[Dict[str, Any]]:
     rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
     cache_file.write_text(json.dumps(rows), encoding="utf-8")
     return rows
-
-
-def _exec_worker(code_str: str, result_q: Any) -> None:
-    try:
-        ns: Dict[str, Any] = {}
-        exec(code_str, ns, ns)
-        result_q.put((True, ""))
-    except Exception as exc:
-        result_q.put((False, f"{type(exc).__name__}: {exc}"))
-
-
-def check_humaneval_solution(prompt_code: str, completion_text: str, test_code: str, entry_point: str, timeout_s: float = 5.0) -> Tuple[bool, str]:
-    text = completion_text
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
-    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL)
-    body = m.group(1) if m else text.split("```")[0]
-    if re.search(rf"^\s*def\s+{re.escape(entry_point)}\b", body, re.MULTILINE):
-        full_prog = prompt_code + "\n" + body + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-    else:
-        lines = body.splitlines()
-        while lines and not lines[0].strip():
-            lines.pop(0)
-        if lines and not lines[0].startswith((" ", "\t")):
-            lines = ["    " + ln if ln.strip() else ln for ln in lines]
-        full_prog = prompt_code + "\n".join(lines) + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-    q: Any = multiprocessing.Queue()
-    proc = multiprocessing.Process(target=_exec_worker, args=(full_prog, q))
-    proc.start()
-    proc.join(timeout_s)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join(1.0)
-        return False, "Timeout"
-    if not q.empty():
-        return q.get()
-    return False, "NoResult"
 
 
 def run_humaneval_timed(base_url: str, api_key: str, model_id: str, max_tokens: int = 512) -> Dict[str, Any]:

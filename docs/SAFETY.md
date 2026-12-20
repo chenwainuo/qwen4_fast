@@ -40,6 +40,16 @@
 
 ---
 
+## Offline evaluation of generated Python
+
+HumanEval, LiveCodeBench and generated-project grading require Linux, `bwrap` (Bubblewrap) with `--disable-userns` support, unprivileged user namespaces and `/usr/bin/python3`. If the sandbox cannot start, grading stops. These tools install no packages. GSM8K and ordinary inference do not require Bubblewrap.
+
+The runner clears the environment, isolates network and process IDs, mounts the system libraries and candidate read-only, and provides a disposable 16 MiB `/tmp`. It limits wall time, address space (1 GiB), individual file size (1 MiB) and process creation. The system interpreter runs in isolated mode with site imports disabled, so submissions should use the standard library. The runner also checks the syntax of generated project files inside the sandbox.
+
+LiveCodeBench test data can be a JSON list of objects or a compressed pickle containing one JSON string. The loader reads only the string literal and checks the JSON structure. It rejects object construction, references, trailing data and archives expanding beyond 64 MiB.
+
+Use a dedicated evaluation machine for untrusted submissions. Namespace isolation shares the host kernel and does not establish that a candidate is honest. Verify the dataset version, keep private inputs and logs outside published artifacts, and inspect failed executions before treating results as comparable. The desktop service does not execute these graders.
+
 ## 4. Agentic Coding & Tool-Execution Boundaries
 
 - **Inference-only server:** `qwen4_fast` generates token completions and parses structured `<tool_call>` payloads; it **never executes shell commands, edits files, or accesses the network on behalf of the model**.

@@ -17,7 +17,6 @@ tokenized prompts via single-process --prompts-file batch execution.
 """
 import argparse
 import json
-import multiprocessing
 import os
 import re
 import subprocess
@@ -30,6 +29,11 @@ from pathlib import Path
 MODEL_DIR = "/root/models/qwen4_nvfp4"
 ENGINE_BIN = "/root/qwen4_engine/qwen4_fast"
 DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.home() / ".cache" / "qwen4_eval")
+
+if __package__:
+    from .eval_sandbox import check_humaneval_solution
+else:
+    from eval_sandbox import check_humaneval_solution
 
 
 def load_tokenizer(path=MODEL_DIR):
@@ -168,55 +172,6 @@ def run_engine_batch(prompt_id_lists, mode, max_new, stop_ids, extra_flags, bin_
             ids = [int(x) for x in line.split(":", 1)[1].split(",") if x]
             outputs.setdefault(cur_idx, {})["hybrid"] = ids
     return outputs, stats, wall
-
-
-def _exec_worker(code_str, result_q):
-    try:
-        ns = {}
-        exec(code_str, ns, ns)
-        result_q.put((True, ""))
-    except Exception as e:
-        result_q.put((False, f"{type(e).__name__}: {e}"))
-
-
-def check_humaneval_solution(prompt_code, completion_text, test_code, entry_point, timeout_s=5.0):
-    # Extract clean Python code from completion
-    text = completion_text
-    # Strip any residual thinking block if emitted
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
-    # If fenced code block exists, extract first python block
-    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL)
-    if m:
-        body = m.group(1)
-    else:
-        body = text.split("```")[0]
-
-    # Decide whether model returned full function definition or indented body
-    if re.search(rf"^\s*def\s+{re.escape(entry_point)}\b", body, re.MULTILINE):
-        # Include prompt imports/helpers before the function definition if needed
-        full_prog = prompt_code + "\n" + body + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-    else:
-        # Ensure proper indentation for body continuation
-        lines = body.splitlines()
-        # Drop leading blank lines
-        while lines and not lines[0].strip():
-            lines.pop(0)
-        if lines and not lines[0].startswith((" ", "\t")):
-            lines = ["    " + ln if ln.strip() else ln for ln in lines]
-        full_prog = prompt_code + "\n".join(lines) + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-
-    q = multiprocessing.Queue()
-    proc = multiprocessing.Process(target=_exec_worker, args=(full_prog, q))
-    proc.start()
-    proc.join(timeout_s)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join(1.0)
-        return False, "Timeout"
-    if not q.empty():
-        return q.get()
-    return False, "NoResult"
 
 
 def extract_gsm8k_number(text):

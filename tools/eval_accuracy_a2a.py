@@ -15,13 +15,17 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
-import multiprocessing
 import os
 import re
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+if __package__:
+    from .eval_sandbox import check_humaneval_solution
+else:
+    from eval_sandbox import check_humaneval_solution
 
 
 DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.home() / ".cache" / "qwen4_eval")
@@ -118,44 +122,6 @@ def chat_complete(
     ttft = (t_first - t0) if t_first is not None else (t_end - t0)
     gen_s = max(t_end - (t_first if t_first is not None else t0), 1e-6)
     return "".join(chunks), ctok, ttft, gen_s
-
-
-def _exec_worker(code_str: str, result_q: Any) -> None:
-    try:
-        ns: Dict[str, Any] = {}
-        exec(code_str, ns, ns)
-        result_q.put((True, ""))
-    except Exception as exc:
-        result_q.put((False, f"{type(exc).__name__}: {exc}"))
-
-
-def check_humaneval_solution(prompt_code: str, completion_text: str, test_code: str, entry_point: str, timeout_s: float = 5.0) -> Tuple[bool, str]:
-    text = completion_text
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
-    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL)
-    body = m.group(1) if m else text.split("```")[0]
-    if re.search(rf"^\s*def\s+{re.escape(entry_point)}\b", body, re.MULTILINE):
-        full_prog = prompt_code + "\n" + body + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-    else:
-        lines = body.splitlines()
-        while lines and not lines[0].strip():
-            lines.pop(0)
-        if lines and not lines[0].startswith((" ", "\t")):
-            lines = ["    " + ln if ln.strip() else ln for ln in lines]
-        full_prog = prompt_code + "\n".join(lines) + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-
-    q: Any = multiprocessing.Queue()
-    proc = multiprocessing.Process(target=_exec_worker, args=(full_prog, q))
-    proc.start()
-    proc.join(timeout_s)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join(1.0)
-        return False, "Timeout"
-    if not q.empty():
-        return q.get()
-    return False, "NoResult"
 
 
 def extract_gsm8k_number(text: str) -> Optional[str]:
