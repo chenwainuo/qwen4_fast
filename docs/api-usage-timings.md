@@ -15,10 +15,10 @@ Where a field goes depends on the API's own spec name for cached prompt tokens:
 |---|---|---|
 | `/v1/chat/completions` | `usage.prompt_tokens_details.cached_tokens` | `timings` |
 | `/v1/responses` | `usage.input_tokens_details.cached_tokens` | `timings` |
-| `/v1/messages` (Anthropic) | `usage.cache_read_input_tokens` | `timings` |
+| `/v1/messages` (Anthropic) | `usage.cache_read_input_tokens` | Usage only |
 
-`timings` (llama.cpp names, kept alongside the existing
-`prefill_tokens_per_second` / `decode_tokens_per_second` / `spec_avg_accept`):
+Chat includes `prefill_tokens_per_second`, `decode_tokens_per_second` and
+`spec_avg_accept` when available. Chat and Responses share these `timings` fields.
 
 | Key | Meaning |
 |---|---|
@@ -53,23 +53,31 @@ Invariants:
 
 ## Multi-phase replies
 
-A reply that takes two engine generations (a thinking budget forced a close, or
-the fork's B4 think-resume) does **not** add the phases up for the token counts.
-Phase 2 re-prefills the same prompt plus phase-1 output, so summing would count
-the prompt twice and could push `cache_n` above `usage.prompt_tokens` (measured:
-`cache_n=57344` against a 28925-token prompt).
+A thinking budget can split a reply across two generations. The second prompt
+includes the original prompt and earlier output. Only the first generation
+supplies `cache_n`, `prompt_n`, `prompt_ms` and the prompt rate. `reprefill_ms`
+reports later prefill time when available. `predicted_ms` sums decode times
+only when every generation reports milliseconds.
 
-Instead:
+For split replies and generations interrupted before `DONE`, `phases` counts
+engine calls. Each `phase_details` entry gives `tokens`, `end` (`limit`,
+`loop_guard`, `eos` or `engine_stop`), `timed` and any reported `prefill_ms`
+and `decode_ms`. Ordinary single-generation replies keep their existing shape.
 
-* `cache_n`, `prompt_n` and `prompt_ms` describe the HTTP request's prompt, i.e.
-  phase 1. `cache_n + prompt_n == usage.prompt_tokens` and
-  `cached_tokens <= prompt_tokens` hold again.
-* `predicted_ms` is the sum of decode time over all phases.
-* `reprefill_ms` is the prefill time phase 2 and later spent re-prefilling, so
-  nothing is hidden; `phases` says how many generations the reply took.
-
-An engine that emits only one generation reports no `reprefill_ms`/`phases`
-keys at all.
+- `timed_tokens` counts all tokens from phases with decode timing coverage.
+  The first token of each generation comes from prefill, so only `max(n - 1, 0)`
+  tokens contribute to decode throughput. Divide their sum by the corresponding
+  decode seconds. Prefer positive `decode_ms` and fall back to the engine rate.
+  A one-token generation with `DONE` needs no decode steps.
+- `untimed_tokens` counts generated tokens without timing coverage. A loop guard
+  can close a generation before `DONE`. Its tokens still count towards usage.
+- `injected_tokens` counts the forced `</think>` and optional note. For a
+  completed split reply, `timed_tokens + untimed_tokens + injected_tokens`
+  equals the output count.
+- `timing_complete` is false if any phase lacks timing. Throughput and average
+  acceptance use only measured phases with the corresponding data. Unavailable
+  rates are omitted from Chat and logged as `n/a`. Telemetry reports coverage in
+  `last_timing_complete` and keeps its existing numeric defaults.
 
 ## Engine protocol
 
