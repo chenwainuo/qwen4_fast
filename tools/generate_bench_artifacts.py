@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
 """
-Generate verified benchmark JSON for the Vercel website (web/src/data/benchmarks.json)
-and print clean, single-value-cell Markdown tables directly from raw saved logs.
+Append new benchmark IDs from saved logs and print Markdown tables.
 
-Re-run whenever new GPU or Apple Silicon logs land in benchmarks/multi_gpu/ or benchmarks/apple_silicon/.
+The checked-in web/src/data/benchmarks.json is required. Some published rows
+combine runs from several suites or waves. Review same-ID updates manually.
 """
-import datetime
-import glob
 import json
-import os
 import re
+import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MULTI = ROOT / "benchmarks" / "multi_gpu"
 APPLE = ROOT / "benchmarks" / "apple_silicon"
-REPO_URL = "https://github.com/chenwainuo/qwen4_fast"
-HF_URL = "https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast"
 
 
 def read_text(path: Path) -> str:
@@ -54,7 +51,7 @@ def parse_he_json(path: Path, key: str):
         return None
     j = json.loads(path.read_text())
     v = j.get(key)
-    if not isinstance(v, dict):
+    if not isinstance(v, dict) or v.get("passed") is None or not v.get("total"):
         return None
     arr = v.get("items") or v.get("details") or v.get("samples") or v.get("per_task") or []
     if not arr:
@@ -68,8 +65,8 @@ def parse_he_json(path: Path, key: str):
     return {
         "avg_tps": float(v.get("avg_tps", 0.0)),
         "max_tps": float(max(tps)) if tps else None,
-        "passed": int(v.get("passed", 0)),
-        "total": int(v.get("total", 164)),
+        "passed": int(v["passed"]),
+        "total": int(v["total"]),
         "exact": exact_num,
     }
 
@@ -96,18 +93,6 @@ def speed_equivalent(avg_tps: float) -> str:
     if mult >= 10.0:
         return f"{mult:.0f}× Sonnet 4.5"
     return f"{mult:.1f}× Sonnet 4.5"
-
-
-def bench_equivalent(track: str, quant: str, he_pass1: str | None) -> str:
-    # Artificial Analysis Intelligence Index v5 + GPQA Diamond:
-    # Qwen4-35B-A3B = 25 AA v5 / 86.9% GPQA -> above Haiku 4.5 (7-11 AA v5 / 65-73% GPQA),
-    # below Haiku 5.5 (36-37 AA v5) & Sonnet 5.5 (54-55 AA v5).
-    pct_str = None
-    if he_pass1 and "(" in he_pass1:
-        pct_str = he_pass1.split("(")[1].rstrip(")")
-    if pct_str:
-        return f">Haiku 4.5 ({pct_str} HE)"
-    return ">Haiku 4.5 (IQ3)"
 
 
 def parse_iq_dir(tag: str, meta: dict):
@@ -230,7 +215,6 @@ def parse_iq_dir(tag: str, meta: dict):
         "hePass1": he_pass1,
         "exactParity": exact_parity,
         "speedSimilarTo": speed_equivalent(avg_out),
-        "benchSimilarTo": bench_equivalent("iq3_xxs", "IQ3_XXS", he_pass1),
         "speedupAvg": round(sp_avg, 2) if sp_avg else None,
         "speedupPeak": round(sp_peak, 2) if sp_peak else None,
         "speedupPrefill": round(sp_pf, 2) if sp_pf else None,
@@ -300,7 +284,6 @@ def parse_nvfp4_dir(tag: str, mode: str, meta: dict):
         "hePass1": he_pass1,
         "exactParity": exact_parity,
         "speedSimilarTo": speed_equivalent(avg_out),
-        "benchSimilarTo": bench_equivalent("nvfp4", quant_label, he_pass1),
         "speedupAvg": round(sp_avg, 2) if sp_avg else None,
         "speedupPeak": round(sp_peak, 2) if sp_peak else None,
         "speedupPrefill": round(sp_pf, 2) if sp_pf else None,
@@ -312,7 +295,7 @@ def parse_nvfp4_dir(tag: str, mode: str, meta: dict):
     }
 
 
-def main():
+def collect_records():
     gpus = []
 
     # Blackwell 32 GB native NVFP4/MXFP6
@@ -382,7 +365,6 @@ def main():
             "hePass1": None,
             "exactParity": "4/4 0-Diff",
             "speedSimilarTo": speed_equivalent(137.0),
-            "benchSimilarTo": ">Haiku 4.5 (IQ3)",
             "speedupAvg": None,
             "speedupPeak": None,
             "speedupPrefill": None,
@@ -394,7 +376,6 @@ def main():
         })
 
     # Auto-ingest Apple Silicon benchmarks (both summary.json and verified Metal wave logs)
-    mac_records = []
     if APPLE.exists():
         seen_mac_dirs = set()
         for sp in sorted(APPLE.glob("*/summary.json")):
@@ -402,7 +383,6 @@ def main():
                 rec = json.loads(sp.read_text())
                 rec.setdefault("category", "apple_silicon")
                 rec.setdefault("vramTier", "mac")
-                mac_records.append(rec)
                 gpus.append(rec)
                 seen_mac_dirs.add(sp.parent.name)
             except Exception as e:
@@ -415,22 +395,21 @@ def main():
             pp_txt = read_text(m2_dir / "wave12_pp2048_pp8192.log")
             lc_m2_txt = read_text(m2_dir / "llamacpp_metal_baseline.log")
             he_m2 = parse_he_json(m2_dir / "wave12_metal_iq3_humaneval164.json", "METAL_IQ3")
-            if both_txt or he_m2:
+            if both_txt and pp_txt and he_m2:
                 nospec_vals = [float(x) for x in re.findall(r"\[NOSPEC\]\s+\d+ tokens \| ([\d.]+) tok/s", both_txt)]
                 df_vals = [float(x) for x in re.findall(r"\[DFLASH2\]\s+\d+ tokens \| ([\d.]+) tok/s", both_txt)]
                 pp_df_vals = [float(x) for x in re.findall(r"\[DFLASH2\]\s+\d+ tokens \| ([\d.]+) tok/s", pp_txt)]
                 pp_pf_vals = [float(x) for x in re.findall(r"prefill=([\d.]+) tok/s", pp_txt)]
-                raw_t1 = sum(nospec_vals) / len(nospec_vals) if nospec_vals else 17.6
-                avg_out = he_m2["avg_tps"] if he_m2 else (sum(df_vals) / len(df_vals) if df_vals else 35.6)
-                he_max = he_m2["max_tps"] if he_m2 else None
+                he_max = he_m2["max_tps"]
                 peak_cands = df_vals + pp_df_vals + ([he_max] if he_max else [])
-                peak_out = max(peak_cands) if peak_cands else 69.8
-                prefill = max(pp_pf_vals) if pp_pf_vals else 209.9
-                he_pass1 = (
-                    f"{he_m2['passed']}/{he_m2['total']} ({100.0 * he_m2['passed'] / he_m2['total']:.1f}%)"
-                    if he_m2
-                    else None
-                )
+                if not nospec_vals or not peak_cands or not pp_pf_vals:
+                    print("Skipping incomplete M2 Pro Wave 12 logs", file=sys.stderr)
+                    return gpus
+                raw_t1 = sum(nospec_vals) / len(nospec_vals)
+                avg_out = he_m2["avg_tps"]
+                peak_out = max(peak_cands)
+                prefill = max(pp_pf_vals)
+                he_pass1 = f"{he_m2['passed']}/{he_m2['total']} ({100.0 * he_m2['passed'] / he_m2['total']:.1f}%)"
                 # Extract strongest fitting upstream llama.cpp config on 16 GB Mac (-ngl 0 -r 3: best overall!)
                 lc_m2 = None
                 if lc_m2_txt:
@@ -450,14 +429,14 @@ def main():
                                 elif test == "pp8192" and "± 7." in parts[-1]:
                                     best_pp8k = val
                     if best_tg:
-                        lc_m2 = {"ngl": 0, "tg256": best_tg, "pp2048": best_pp2k or 65.86, "pp8192": best_pp8k or 63.76}
+                        lc_m2 = {"ngl": 0, "tg256": best_tg, "pp2048": best_pp2k, "pp8192": best_pp8k}
                 sp_avg = round(avg_out / lc_m2["tg256"], 2) if (lc_m2 and lc_m2.get("tg256")) else None
                 sp_peak = round(peak_out / lc_m2["tg256"], 2) if (lc_m2 and lc_m2.get("tg256")) else None
                 sp_pf = round(prefill / lc_m2["pp8192"], 2) if (lc_m2 and lc_m2.get("pp8192")) else None
                 m_fp = re.search(r"phys_footprint=([\d.]+) GiB", both_txt)
-                fp_str = f"{m_fp.group(1)} / 16.00 GiB" if m_fp else "10.29 / 16.00 GiB"
+                fp_str = f"{m_fp.group(1)} / 16.00 GiB" if m_fp else "Not measured"
                 m_hit = re.search(r"ram_hit=([\d.]+)%", both_txt)
-                hit_str = f"{m_hit.group(1)}% RAM hit (54% wired + 1536-slot LRU)" if m_hit else "96.8% RAM hit"
+                hit_str = f"{m_hit.group(1)}% RAM hit (54% wired + 1536-slot LRU)" if m_hit else "Not measured"
                 rec = {
                     "id": "m2pro_16gb",
                     "name": "Apple M2 Pro (16 GB)",
@@ -475,15 +454,14 @@ def main():
                     "vramUsedGiB": fp_str,
                     "rawT1": round(raw_t1, 1),
                     "avgOut": round(avg_out, 1),
-                    "avgOutLabel": "HumanEval-164 avg (DFlash2)" if he_m2 else "4-task board avg (DFlash2)",
+                    "avgOutLabel": "HumanEval-164 avg (DFlash2)",
                     "peakOut": round(peak_out, 1),
                     "peakOutLabel": "8K DFlash2 peak (65.1 HE max · 53.1 edit)",
                     "prefill": round(prefill, 1),
                     "prefillLabel": "pp8192 exact (206.7 pp2048)",
                     "hePass1": he_pass1,
-                    "exactParity": "34/34 (5,125 tok) 0-Diff" if lc_m2 else ("16/16 + 10/10 0-Diff" if he_m2 else "10/10 0-Diff"),
+                    "exactParity": "34/34 (5,125 tok) 0-Diff" if lc_m2 else "16/16 + 10/10 0-Diff",
                     "speedSimilarTo": speed_equivalent(avg_out),
-                    "benchSimilarTo": bench_equivalent("iq3_xxs", "IQ3_XXS", he_pass1),
                     "speedupAvg": sp_avg,
                     "speedupPeak": sp_peak,
                     "speedupPrefill": sp_pf,
@@ -493,44 +471,48 @@ def main():
                     "logPath": "benchmarks/apple_silicon/m2pro_16gb",
                     "notes": "Wave 12 vs upstream llama.cpp (9ccc71b) on the exact same 16 GB M2 Pro: 4.3× faster than llama.cpp's fastest 16 GB config (-ngl 0 CPU/AMX = 13.0 tok/s) and 6.8× faster than best Metal (-fitt 1024 = 8.4 tok/s; default -ngl 99 OOM crashes). 56.6 tok/s HumanEval-164 avg (150/164 = 91.5%, 34/34 prompts 0-Diff) in 10.29 GiB with 96.8–98.8% RAM hit.",
                 }
-                mac_records.append(rec)
                 gpus.append(rec)
+    return gpus
 
-    dataset = {
-        "generatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "repoUrl": REPO_URL,
-        "hfUrl": HF_URL,
-        "llamacppBuild": "aa16847",
-        "gpus": gpus,
-        "macStatus": {
-            "ready": len(mac_records) > 0,
-            "specUrl": f"{REPO_URL}/blob/main/MAC_METAL_SPEC.md",
-            "targetChips": ["Apple M2 Pro 16 GB", "Apple M4 16–32 GB", "Apple M3/M4 Max", "Apple M2/M3 Ultra"],
-            "summary": (
-                "Native Metal 3.1 engine (qwen4_fast_metal) is live! Verified on Apple M2 Pro 16 GB: 56.6 tok/s HumanEval-164 avg (91.5% pass@1 · 4.3× vs best llama.cpp -ngl 0 · 6.8× vs best Metal; -ngl 99 OOMs) · 69.8 peak · 209.9 pp8192 · 34/34 0-Diff in 10.3 GiB RAM."
-                if mac_records
-                else "Native Metal port (qwen4_fast_metal) is underway targeting 16 GB Macs first via NVMe-streamed PLE (<50 MB RAM) + profile-guided wired Metal experts + Metal DFlash2, auto-scaling up to 512 GB Macs."
-            ),
-        },
-    }
 
+def build_dataset(published):
+    # Keep whole records together so measurements retain their labels and sources.
+    by_id = {row["id"]: row for row in published["gpus"]}
+    if len(by_id) != len(published["gpus"]):
+        raise ValueError("Duplicate published benchmark ID")
+    for row in collect_records():
+        previous = by_id.get(row["id"])
+        if previous is None:
+            if not all((row.get(key) or 0) > 0 for key in ("rawT1", "avgOut", "peakOut", "prefill")):
+                raise ValueError(f"Incomplete benchmark measurements for {row['id']}")
+            by_id[row["id"]] = {**row, "benchSimilarTo": f"HE-164 {row['hePass1'] or 'not measured'}"}
+            continue
+        changed = [key for key in row if key != "benchSimilarTo" and row[key] != previous.get(key)]
+        if changed:
+            print(f"Keeping published {row['id']}, review differences in {', '.join(changed)}", file=sys.stderr)
+    return {**published, "gpus": list(by_id.values())}
+
+
+def main():
     out_json = ROOT / "web" / "src" / "data" / "benchmarks.json"
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(dataset, indent=2) + "\n")
-    print(f"Wrote {out_json} with {len(gpus)} benchmark entries.")
+    published = json.loads(out_json.read_text(encoding="utf-8"))
+    dataset = build_dataset(published)
+    gpus = dataset["gpus"]
 
     # Print clean single-value-cell Markdown tables
     def md_table(rows):
         lines = [
-            "| GPU | VRAM | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | Speed ~ | Bench ~ |",
+            "| GPU | VRAM | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | Speed ~ | HE-164 `pass@1` |",
             "|---|---|---|---:|---:|---:|---:|---:|---|---|",
         ]
         for r in rows:
-            sp = f"**{r['speedupAvg']:.1f}×**" if r["speedupAvg"] else ("**3.5× PF**" if r["speedupPrefill"] else "—")
+            sp = f"**{r['speedupAvg']:.1f}×**" if r["speedupAvg"] else "—"
+            if not r["speedupAvg"] and r["speedupPrefill"]:
+                sp = f"**{r['speedupPrefill']:.1f}× PF**"
             lines.append(
                 f"| **{r['name']}** | {r['vramLabel']} | `{r['quant']}` | "
                 f"{round(r['rawT1']):,} | **{round(r['avgOut']):,}** | {round(r['peakOut']):,} | "
-                f"{round(r['prefill']):,} | {sp} | {r['speedSimilarTo']} | {r['benchSimilarTo']} |"
+                f"{round(r['prefill']):,} | {sp} | {r['speedSimilarTo']} | {r['hePass1'] or 'Not measured'} |"
             )
         return "\n".join(lines)
 
@@ -549,11 +531,21 @@ def main():
         ngl = str(lc["ngl"]) if lc else "—"
         tg = f"{lc['tg256']:.1f}" if lc and lc["tg256"] else "—"
         pp = f"{round(lc['pp2048'] or lc['pp8192']):,}" if lc and (lc["pp2048"] or lc["pp8192"]) else "—"
-        he = g["hePass1"] or "—"
+        he = g["hePass1"] or "Not measured"
         print(
             f"| {g['name']} | {ngl} | {tg} | {pp} | **{g['avgOut']:.1f}** | {round(g['prefill']):,} | "
             f"{he} | {g['exactParity']} | [`logs`]({g['logPath']}) |"
         )
+
+    if dataset != published:
+        with tempfile.TemporaryDirectory(dir=out_json.parent) as staging:
+            candidate = Path(staging) / out_json.name
+            candidate.write_text(json.dumps(dataset, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            candidate.chmod(out_json.stat().st_mode & 0o777)
+            candidate.replace(out_json)
+        print(f"Wrote {out_json} with {len(gpus)} benchmark entries.")
+    else:
+        print(f"Unchanged {out_json} with {len(gpus)} benchmark entries.")
 
 
 if __name__ == "__main__":
