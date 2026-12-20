@@ -44,6 +44,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import zlib
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout, suppress
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -839,6 +840,7 @@ class TeeStream:
 
     def __init__(self, original: TextIO, log_path: Optional[Path]):
         self.original = original
+        self._original_failed = False
         self.lock = threading.Lock()
         self._log = open(log_path, "a", encoding="utf-8", buffering=1) if log_path else None
         # print()/argparse test isatty/encoding on the stream; forward what they need.
@@ -846,23 +848,40 @@ class TeeStream:
         self.encoding = getattr(original, "encoding", "utf-8") or "utf-8"
         self.errors = getattr(original, "errors", "replace") or "replace"
 
-    def write(self, data) -> int:
+    def _disable_original(self, error: Exception) -> None:
+        self._original_failed = True
+        # A dead parent `tee` leaves buffered bytes that Python retries at exit.
+        # Only redirect the actual broken standard fd, never a caller's stream.
+        if not isinstance(error, BrokenPipeError):
+            return
+        with suppress(OSError, ValueError):
+            for fd, stream in ((1, sys.__stdout__), (2, sys.__stderr__)):
+                if self.original is stream and stream.fileno() == fd:
+                    with open(os.devnull, "w") as null:
+                        os.dup2(null.fileno(), fd)
+
+    def write(self, data: str) -> int:
         with self.lock:
             if self._log is not None:
-                try:
+                with suppress(Exception):
                     self._log.write(data)
-                except Exception:
-                    pass  # a logging failure must never break serving
-            return self.original.write(data)
+            if not self._original_failed:
+                try:
+                    return self.original.write(data)
+                except (OSError, ValueError) as e:
+                    self._disable_original(e)
+            return len(data)
 
     def flush(self) -> None:
         with self.lock:
             if self._log is not None:
-                try:
+                with suppress(Exception):
                     self._log.flush()
-                except Exception:
-                    pass
-            self.original.flush()
+            if not self._original_failed:
+                try:
+                    self.original.flush()
+                except (OSError, ValueError) as e:
+                    self._disable_original(e)
 
     def fileno(self) -> int:
         return self.original.fileno()
@@ -871,12 +890,11 @@ class TeeStream:
         return True
 
     def close(self) -> None:
+        self.flush()
         with self.lock:
             if self._log is not None:
-                try:
+                with suppress(Exception):
                     self._log.close()
-                except Exception:
-                    pass
                 self._log = None
 
 
@@ -913,7 +931,8 @@ class EngineWorker:
             if extra_libs:
                 cur_ld = env.get("LD_LIBRARY_PATH", "")
                 env["LD_LIBRARY_PATH"] = ":".join(extra_libs + ([cur_ld] if cur_ld else []))
-        print(f"[serve] Starting engine: {' '.join(shlex.quote(c) for c in self.cmd)}", flush=True)
+        # Custom engine arguments can include arbitrary credentials.
+        print(f"[serve] Starting engine: {shlex.quote(self.cmd[0])}", flush=True)
         self.proc = subprocess.Popen(
             self.cmd,
             stdin=subprocess.PIPE,
@@ -926,17 +945,32 @@ class EngineWorker:
         assert self.proc.stderr is not None
         assert self.proc.stdout is not None
 
-        def _drain_engine_stderr() -> None:
-            # The engine's 65 fprintf(stderr,...) sites (CUDA/CUBLAS/model-load failures)
-            # used to inherit our fd and bypass any Python-side tee; pump them through
-            # the mirrored sys.stderr instead so they land in terminal + log file too.
+        def _drain_engine_stderr(pipe: TextIO, sink: TextIO) -> None:
             try:
-                for line in self.proc.stderr:
-                    sys.stderr.write(f"[engine-err] {line.rstrip()}\n")
-            except Exception:
-                pass
+                # Native diagnostics can contain non-UTF-8 bytes. Keep stdout strict.
+                if hasattr(pipe, "reconfigure"):
+                    pipe.reconfigure(errors="replace")
+                for line in pipe:
+                    # A failed sink must not let a full stderr pipe block the engine.
+                    with suppress(Exception):
+                        sink.write(f"[engine-err] {line.rstrip()}\n")
+            except (OSError, ValueError):
+                pass  # pipe closed during shutdown
+            finally:
+                if hasattr(pipe, "close"):
+                    pipe.close()
 
-        threading.Thread(target=_drain_engine_stderr, name="engine-stderr", daemon=True).start()
+        self._stderr_thread = threading.Thread(
+            target=_drain_engine_stderr, args=(self.proc.stderr, sys.stderr),
+            name="engine-stderr", daemon=True)
+        self._stderr_thread.start()
+        try:
+            self._wait_for_ready()
+        except BaseException:
+            self.stop()
+            raise
+
+    def _wait_for_ready(self) -> None:
         self.cancel_supported = False
         self.delta_prompt_supported = False
         self.sample_penalties_supported = False
@@ -1001,6 +1035,16 @@ class EngineWorker:
                         proc.wait(timeout=5)
                     except Exception:
                         pass
+        if proc is not None and proc.poll() is not None:
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    with suppress(OSError):
+                        pipe.close()
+        # A custom engine's descendants may still hold a copy of the pipe.
+        thread = getattr(self, "_stderr_thread", None)
+        if thread is not None:
+            thread.join(timeout=2)
+            self._stderr_thread = None
         self.proc = None
         self._last_prompt_arr = None
 
@@ -1138,8 +1182,7 @@ class EngineWorker:
                     line = self.proc.stdout.readline()
                     if not line:
                         rc = self.proc.wait()
-                        self.proc = None
-                        self._last_prompt_arr = None
+                        self.stop()
                         finished = True
                         raise RuntimeError(f"Engine process crashed mid-generation (rc={rc})")
                     s = line.strip()
@@ -1185,7 +1228,7 @@ class EngineWorker:
                     while True:
                         dline = self.proc.stdout.readline()
                         if not dline:
-                            self.proc = None
+                            self.stop()
                             break
                         ds = dline.strip()
                         if ds.startswith("DONE ") or ds.startswith("ERR "):
@@ -3741,6 +3784,11 @@ def make_handler(ctx: ServerContext):
 
 
 def main() -> None:
+    with ExitStack() as cleanup:
+        _main(cleanup)
+
+
+def _main(cleanup: ExitStack) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description="qwen4_fast OpenAI-compatible HTTP/SSE server (OpenCode ready)")
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -3780,25 +3828,30 @@ def main() -> None:
     ap.add_argument("--no-log-file", action="store_true", help="Disable the diagnostic log mirror")
     args = ap.parse_args()
 
-    # Mirror diagnostics to a file so a direct launch (no run-script tee) is still
-    # diagnosable after the fact. The tee wraps the ORIGINAL streams, so run scripts'
-    # `2>&1 | tee` still works unchanged (double logging, harmless).
-    if not args.no_log_file:
+    log_path = None
+    if not args.no_log_file and args.log_file != "":
         log_path = Path(args.log_file) if args.log_file else (
             repo_root / "logs" / f"serve-{args.port}-{time.strftime('%Y%m%d_%H%M%S')}.log")
-        try:
+    try:
+        if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            sys.stdout = TeeStream(sys.stdout, log_path)
-            sys.stderr = TeeStream(sys.stderr, log_path)
-            sys.stderr.write(
-                f"[serve] logging to {log_path} (pid={os.getpid()} UTC={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})\n"
-                f"[serve] argv: {shlex.join(sys.argv)}\n"
-            )
-        except OSError as e:
-            # Degrade, never block serving.
-            print(f"[serve] WARNING: log mirror disabled, cannot open {log_path}: {e}", file=sys.stderr, flush=True)
+        out = cleanup.enter_context(closing(TeeStream(sys.stdout, log_path)))
+        err = cleanup.enter_context(closing(TeeStream(sys.stderr, log_path)))
+    except OSError as e:
+        cleanup.close()
+        out, err = TeeStream(sys.stdout, None), TeeStream(sys.stderr, None)
+        err.write(f"[serve] WARNING: log mirror disabled, cannot open {log_path}: {e}\n")
     else:
-        sys.stderr.write("[serve] log mirror disabled by --no-log-file\n")
+        if log_path is None:
+            err.write("[serve] log mirror disabled\n")
+        else:
+            # Raw argv includes abbreviated and repeated keys and opaque engine commands.
+            err.write(
+                f"[serve] logging to {log_path} (pid={os.getpid()} UTC={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})\n"
+                f"[serve] port={args.port} track={args.track} mode={args.mode}\n"
+            )
+    cleanup.enter_context(redirect_stdout(out))
+    cleanup.enter_context(redirect_stderr(err))
 
     # Reject unsupported --iq-model combinations before any host/tokenizer/engine work.
     if args.iq_model is not None:
@@ -3896,7 +3949,7 @@ def main() -> None:
     max_tries = 16 if args.auto_port else 1
     for attempt in range(max_tries):
         try:
-            httpd = _ReuseHTTPServer((bind_host, bind_port), BaseHTTPRequestHandler)
+            httpd = cleanup.enter_context(_ReuseHTTPServer((bind_host, bind_port), BaseHTTPRequestHandler))
             break
         except OSError as e:
             if attempt + 1 < max_tries:
@@ -3938,11 +3991,8 @@ def main() -> None:
         except Exception:
             eff_pc_slots = 0
 
-    try:
-        worker = EngineWorker(cmd, default_mode=args.mode, sampling_enabled=sampling_enabled)
-    except Exception:
-        httpd.server_close()
-        raise
+    worker = EngineWorker(cmd, default_mode=args.mode, sampling_enabled=sampling_enabled)
+    cleanup.callback(worker.stop)
 
     ctx = ServerContext(
         worker=worker,
@@ -3968,12 +4018,18 @@ def main() -> None:
     )
     httpd.RequestHandlerClass = make_handler(ctx)
 
-    def handle_sig(signum: int, _frame: Any) -> None:
-        print(f"\n[serve] Shutting down (signal {signum})...", flush=True)
-        threading.Thread(target=httpd.shutdown, daemon=True).start()
+    shutdown_signal = None
 
-    signal.signal(signal.SIGINT, handle_sig)
-    signal.signal(signal.SIGTERM, handle_sig)
+    def handle_sig(signum: int, _frame: Any) -> None:
+        nonlocal shutdown_signal
+        # The signal may interrupt a write while this thread holds the tee lock.
+        if shutdown_signal is None:
+            shutdown_signal = signum
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        previous = signal.signal(sig, handle_sig)
+        cleanup.callback(signal.signal, sig, previous)
 
     disp_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
     ui_url = f"http://{disp_host}:{bind_port}"
@@ -4004,11 +4060,9 @@ def main() -> None:
         can_open = (sys.platform in ("darwin", "win32")) or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
         if can_open:
             threading.Timer(0.6, lambda: webbrowser.open(ui_url)).start()
-    try:
-        httpd.serve_forever()
-    finally:
-        httpd.server_close()
-        worker.stop()
+    httpd.serve_forever()
+    if shutdown_signal is not None:
+        print(f"\n[serve] Shutting down (signal {shutdown_signal})...", flush=True)
 
 
 if __name__ == "__main__":
