@@ -447,8 +447,10 @@ class TestToolCallAfterClose(BudgetCase):
         self.assertEqual((s["blocks"], s["tools"], s["stop"]), (["thinking", "tool_use"], ["read_file"], "tool_use"))
         r_tools = [{"type": "function", "name": "read_file", "parameters": TOOLS[0]["function"]["parameters"]}]
         o = self.srv.post("/v1/responses", responses_body(tools=r_tools))
-        self.assertEqual([i["type"] for i in o["output"]], ["function_call"])
-        self.assertEqual(json.loads(o["output"][0]["arguments"]), {"path": "a.py"})
+        # The reasoning item is always emitted; a two-phase reply keeps its thinking,
+        # so a tool call after a forced close is [reasoning, function_call].
+        self.assertEqual([i["type"] for i in o["output"]], ["reasoning", "function_call"])
+        self.assertEqual(json.loads(o["output"][1]["arguments"]), {"path": "a.py"})
 
 
 class TestThinkingEndsByItself(BudgetCase):
@@ -652,7 +654,9 @@ class TestBudgetOffIsTheOldServer(unittest.TestCase):
             for path, body in self.REQUESTS:
                 reply = srv.post(path, body)
                 out.append((self.VOLATILE.sub("X", json.dumps(reply)), list(srv.worker.calls),
-                            [line for line in srv.log.splitlines() if line.startswith("[gen]")]))
+                            # Responses now appends stop diagnostics, including a per-request ID and timestamp.
+                            [line.partition(" stop=")[0] if line.startswith("[gen] responses-") else line
+                             for line in srv.log.splitlines() if line.startswith("[gen]")]))
         finally:
             srv.close()
         return out
