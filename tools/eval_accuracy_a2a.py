@@ -26,6 +26,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.home() / ".cache" / "qwen4_eval")
 
+if __package__:
+    from .eval_accuracy import norm_num
+else:
+    from eval_accuracy import norm_num
+
 
 def load_humaneval() -> List[Dict[str, Any]]:
     DATA_CACHE.mkdir(parents=True, exist_ok=True)
@@ -173,18 +178,6 @@ def extract_gsm8k_number(text: str) -> Optional[str]:
     if nums:
         return nums[-1].replace(",", "").strip()
     return None
-
-
-def norm_num(s: Optional[str]) -> Optional[str]:
-    if s is None:
-        return None
-    try:
-        v = float(s)
-        if abs(v - round(v)) < 1e-6:
-            return str(int(round(v)))
-        return f"{v:.6g}"
-    except Exception:
-        return s.strip()
 
 
 def run_humaneval(base_url: str, api_key: str, model_id: str, limit: int, max_tokens: int) -> Dict[str, Any]:

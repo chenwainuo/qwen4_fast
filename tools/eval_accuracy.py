@@ -239,16 +239,19 @@ def extract_gsm8k_number(text):
     return None
 
 
-def norm_num(s):
-    if s is None:
+def norm_num(value):
+    """Canonicalize extracted fixed-point literals without rounding close answers together."""
+    from decimal import Decimal
+
+    if value is None:
         return None
-    try:
-        v = float(s)
-        if abs(v - round(v)) < 1e-6:
-            return str(int(round(v)))
-        return f"{v:.6g}"
-    except Exception:
-        return s.strip()
+    value = value.strip()
+    if not re.fullmatch(r'[+-]?\d+(?:\.\d+)?', value):
+        return value
+    number = Decimal(value)
+    if not number:
+        return '0'
+    return str(number) if '.' not in value else format(number, 'f').rstrip('0').rstrip('.')
 
 
 def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):

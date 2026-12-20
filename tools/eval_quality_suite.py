@@ -614,18 +614,22 @@ def grade_bfcl_calls(tool_calls: List[Dict[str, Any]], ground_truth: Optional[Li
             return False
         parsed.append((name, args))
 
-    # Order-independent bipartite greedy match for parallel calls
-    used = [False] * len(parsed)
-    for gt_entry in ground_truth:
-        matched = False
-        for pi, (pname, pargs) in enumerate(parsed):
-            if not used[pi] and _single_call_matches(pname, pargs, gt_entry):
-                used[pi] = True
-                matched = True
-                break
-        if not matched:
-            return False
-    return True
+    # A flexible reference can take a call needed by a more restrictive one.
+    matches = [[i for i, (name, args) in enumerate(parsed) if _single_call_matches(name, args, gt)]
+               for gt in ground_truth]
+    owners = {}
+
+    def assign(index, seen):
+        for candidate in matches[index]:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            if candidate not in owners or assign(owners[candidate], seen):
+                owners[candidate] = index
+                return True
+        return False
+
+    return all(assign(i, set()) for i in range(len(matches)))
 
 
 def run_bfcl(
