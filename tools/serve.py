@@ -360,6 +360,8 @@ def build_default_engine_cmd(
     kv_mode: Optional[str],
     expert_profile: Optional[str],
     iq_model: Optional[Any] = None,
+    kv_swap_slots: Optional[int] = None,
+    kv_swap_mb: Optional[int] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
@@ -468,6 +470,10 @@ def build_default_engine_cmd(
         "--kv", kv,
         "--serve-stdin",
     ]
+    if kv_swap_slots is not None:
+        cmd.extend(["--kv-swap-slots", str(kv_swap_slots)])
+    if kv_swap_mb is not None:
+        cmd.extend(["--kv-swap-mb", str(kv_swap_mb)])
     prof = expert_profile
     if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -3688,6 +3694,8 @@ def main() -> None:
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
+    ap.add_argument("--kv-swap-slots", type=int, default=None, help="Host-RAM whole-context KV snapshots for multi-context resume (iq engine; default: engine default, 0=off)")
+    ap.add_argument("--kv-swap-mb", type=int, default=None, help="Host-RAM budget (MiB) for context snapshots; LRU-evicts beyond it (OOM guard; default: engine 8192)")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")
@@ -3785,6 +3793,8 @@ def main() -> None:
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
             iq_model=args.iq_model,
+            kv_swap_slots=args.kv_swap_slots,
+            kv_swap_mb=args.kv_swap_mb,
         )
 
     eff_max_seq = 65536
