@@ -3476,7 +3476,10 @@ struct Qwen4IQEngine {
                     adapt_dma_pending = false;
                 }
                 start_pos = swap_in_context(pool_idx);
-                prefix_cache.invalidate_after(start_pos);
+                // swap_in_context replaces VRAM KV with a different session:
+                // invalidate ALL checkpoints so shorter slots from the outgoing
+                // session cannot remain valid over the incoming KV.
+                prefix_cache.invalidate_all();
                 pf_last_reused = (uint64_t)start_pos;
                 if (has_dflash) {
                     const int64_t anchor_tok = ids[start_pos - 1];  // last restored token
