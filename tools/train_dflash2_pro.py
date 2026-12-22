@@ -38,6 +38,9 @@ SLIDING_WIN = 2048
 MASK_TOKEN_ID = 248077
 SEL_RANK = 256
 SEL_TOPK = 16
+TREE_TEMP = 1.25
+TREE_DECAY = 0.95
+TREE_MAX_WIDTH = 4
 RMS_EPS = 1e-6
 ROPE_THETA = 10000000.0
 
@@ -354,12 +357,15 @@ def compute_seq_loss_and_metrics(
     rng: np.random.Generator,
     max_window: int = 1536,
     train_mode: bool = True,
-    kl_weight: float = 0.70,
+    kl_weight: float = 0.75,
     sel_weight: float = 1.00,
     prompt_tok_weight: float = 0.10,
     slot_gamma: float = 0.85,
     kl_temp: float = 1.0,
     use_teacher_top1: bool = False,
+    tree_temp: float = TREE_TEMP,
+    tree_decay: float = TREE_DECAY,
+    tree_max_width: int = TREE_MAX_WIDTH,
 ) -> Tuple[Optional[torch.Tensor], Dict[str, float]]:
     device = embed_w.device
     L = tok.shape[0]
@@ -542,8 +548,12 @@ def compute_seq_loss_and_metrics(
                         else:
                             break
                     sim_lin_acc_sum += acc_lin
+                    sim_lin_blks += 1
+                    if tree_max_width == 1:
+                        sim_tree_acc_sum += acc_lin
+                        continue
 
-                    # 2) Wave 24 Lattice-DDTree topology (tree_temp=1.5, depth_decay=0.95, max_width=4).
+                    # 2) Lattice-DDTree with the selected target's effective temperature.
                     # Off-path branches reuse teacher-path states; real engine acceptance needs a separate run.
                     raw_tok = [int(anc_b[bi].item())]
                     raw_par = [-1]
@@ -558,14 +568,14 @@ def compute_seq_loss_and_metrics(
                             s = raw_dep[expand_u]
                             pv = model.sel_pred_cb[raw_tok[expand_u]] * hp_b[bi, s]
                             sv = model.sel_succ_cb[real_cids_b[bi, s]]
-                            sc = (real_cu_b[bi, s] + (sv @ pv)) / 1.5
+                            sc = (real_cu_b[bi, s] + (sv @ pv)) / tree_temp
                             pr = F.softmax(sc, dim=-1).tolist()
-                            fac = raw_prob[expand_u] * 0.95
+                            fac = raw_prob[expand_u] * tree_decay
                             cand_probs[expand_u] = [p * fac for p in pr]
                             cand_used[expand_u] = [False] * SEL_TOPK
                         best_p, best_u, best_c = -1.0, 0, 0
                         for ui in range(len(raw_tok)):
-                            if raw_dep[ui] < 7 and raw_nch[ui] < 4:
+                            if raw_dep[ui] < 7 and raw_nch[ui] < tree_max_width:
                                 cp = cand_probs[ui]
                                 cu = cand_used[ui]
                                 for k in range(SEL_TOPK):
@@ -597,7 +607,6 @@ def compute_seq_loss_and_metrics(
                         else:
                             break
                     sim_tree_acc_sum += acc_tree
-                    sim_lin_blks += 1
 
     total_comp_pos = max(float(total_comp_t.item()), 1.0)
     metrics = {
@@ -623,17 +632,19 @@ def verify_vs_cuda(
     lm_head_w: torch.Tensor,
     cos_tbl: torch.Tensor,
     sin_tbl: torch.Tensor,
+    **metric_options,
 ) -> None:
-    """Verify PyTorch DFlash2 forward matches CUDA inference math & check baseline RadixArk metrics."""
+    """Report baseline loss and simulated acceptance on the recorded teacher path."""
     model.eval()
     rng = np.random.default_rng(42)
     agg: Dict[str, List[float]] = {
-        k: [] for k in ("kl", "ce", "sel_loss", "top1", "top16", "sel_top1", "sim_accept", "sim_tree_accept")
+        k: [] for k in ("loss", "kl", "ce", "sel_loss", "top1", "top16", "sel_top1", "sim_accept", "sim_tree_accept")
     }
     for i in range(min(20, len(ds))):
         tok, taps, hfin, pl = ds.get_seq(i)
         _, m = compute_seq_loss_and_metrics(
-            model, tok, taps, hfin, pl, embed_w, lm_head_w, cos_tbl, sin_tbl, rng, train_mode=False
+            model, tok, taps, hfin, pl, embed_w, lm_head_w, cos_tbl, sin_tbl, rng,
+            train_mode=False, **metric_options,
         )
         if not m:
             continue
@@ -651,7 +662,8 @@ def main() -> None:
     ap.add_argument("--meta-json", default="")
     ap.add_argument("--out-dir", required=True, help="New or empty checkpoint directory for training")
     ap.add_argument("--epochs", type=int, default=2)
-    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=8,
+                    help="Average gradients over this many usable sequences (default %(default)s), or fewer at the end.")
     ap.add_argument("--lr-backbone", type=float, default=4e-5)
     ap.add_argument("--lr-selector", type=float, default=2e-4)
     ap.add_argument("--weight-decay", type=float, default=0.01)
@@ -663,9 +675,30 @@ def main() -> None:
     ap.add_argument("--anchor-lambda", type=float, default=0.0)
     ap.add_argument("--max-window", type=int, default=1536)
     ap.add_argument("--val-count", type=int, default=80)
-    ap.add_argument("--eval-only", action="store_true")
+    ap.add_argument("--eval-only", action="store_true",
+                    help="Evaluate the first 20 sequences with the same loss and tree settings as validation.")
+    tree = ap.add_argument_group("Teacher-path tree simulation (does not measure sampled acceptance)")
+    temp = tree.add_mutually_exclusive_group()
+    temp.add_argument("--tree-temp", type=float, default=TREE_TEMP,
+                      help="Positive tree temperature (default %(default)s for greedy IQ and Blackwell). "
+                           "For Blackwell sampling pass the engine's effective temperature, "
+                           "normally max(1.25, 1.25 * sampling temperature).")
+    temp.add_argument("--tree-iq-sampled", dest="tree_temp", action="store_const", const=1.60,
+                      help="Select the IQ sampled tree temperature (equivalent to --tree-temp 1.60).")
+    tree.add_argument("--tree-decay", type=float, default=TREE_DECAY,
+                      help="Per-depth probability discount in (0, 1] (default %(default)s).")
+    tree.add_argument("--tree-max-width", type=int, default=TREE_MAX_WIDTH,
+                      help=f"Maximum children per node, 1 to {SEL_TOPK} (default %(default)s). Use 1 for a linear chain.")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+    if args.grad_accum < 1:
+        ap.error("--grad-accum must be positive")
+    if not math.isfinite(args.tree_temp) or args.tree_temp <= 0:
+        ap.error("--tree-temp must be finite and positive")
+    if not 0 < args.tree_decay <= 1:
+        ap.error("--tree-decay must be in (0, 1]")
+    if not 1 <= args.tree_max_width <= SEL_TOPK:
+        ap.error(f"--tree-max-width must be in [1, {SEL_TOPK}]")
     out = Path(args.out_dir)
     if not args.eval_only and out.exists() and (not out.is_dir() or any(out.iterdir())):
         ap.error("--out-dir must be a new or empty directory for training")
@@ -690,8 +723,14 @@ def main() -> None:
     cos_tbl, sin_tbl = build_rope_cache(max(8192, max_seq_len), device)
     print(f"Dataset: {len(ds)} seqs, {ds.total_toks:,} toks (max_len={int(ds.lens.max())}), ready in {time.perf_counter()-t0:.1f}s", flush=True)
 
+    metric_options = dict(
+        max_window=args.max_window, kl_weight=args.kl_weight, sel_weight=args.sel_weight,
+        kl_temp=args.kl_temp, use_teacher_top1=args.use_teacher_top1,
+        tree_temp=args.tree_temp, tree_decay=args.tree_decay, tree_max_width=args.tree_max_width,
+    )
+    print(f"Teacher-path tree simulation: temp={args.tree_temp} decay={args.tree_decay} width={args.tree_max_width}", flush=True)
     if args.eval_only:
-        verify_vs_cuda(model, ds, embed_w, lm_head_w, cos_tbl, sin_tbl)
+        verify_vs_cuda(model, ds, embed_w, lm_head_w, cos_tbl, sin_tbl, **metric_options)
         return
 
     # Optional category labels for per-category validation breakdown
@@ -760,9 +799,7 @@ def main() -> None:
             tok, taps, hfin, pl = ds.get_seq(idx)
             _, m = compute_seq_loss_and_metrics(
                 model, tok, taps, hfin, pl, embed_w, lm_head_w, cos_tbl, sin_tbl, rng_v,
-                max_window=args.max_window, train_mode=False,
-                kl_weight=args.kl_weight, sel_weight=args.sel_weight,
-                kl_temp=args.kl_temp, use_teacher_top1=args.use_teacher_top1,
+                train_mode=False, **metric_options,
             )
             if not m or m["n_comp_blks"] <= 0:
                 continue
@@ -815,9 +852,7 @@ def main() -> None:
             tok, taps, hfin, pl = ds.get_seq(int(seq_idx))
             loss, m = compute_seq_loss_and_metrics(
                 model, tok, taps, hfin, pl, embed_w, lm_head_w, cos_tbl, sin_tbl, rng,
-                max_window=args.max_window, train_mode=True,
-                kl_weight=args.kl_weight, sel_weight=args.sel_weight,
-                kl_temp=args.kl_temp, use_teacher_top1=args.use_teacher_top1,
+                train_mode=True, **metric_options,
             )
             if loss is None:
                 continue
@@ -863,6 +898,11 @@ def main() -> None:
                         )
 
     if accum_cnt > 0:
+        # Each backward already divided by grad_accum, including this short final group.
+        scale = args.grad_accum / accum_cnt
+        for p in model.parameters():
+            if p.grad is not None:
+                p.grad.mul_(scale)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         set_lr(opt_step)
         optimizer.step()
