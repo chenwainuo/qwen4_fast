@@ -177,7 +177,7 @@ Directly measured on physical hardware (single-stream deterministic greedy `temp
 | **BFCL v3** (`1,240` tool calls, `reasoning=low`)\* | RTX 5090 400 W\*, `UD-IQ4_XS` | 1,060/1,240 (85.48%) @ **529.2 tok/s** (**423.0s**) | **1,064/1,240 (85.81%)** @ 487.8 tok/s (529.9s) | `-0.33%` (4 cases) · **1.25×** faster (`-20.2%` wall) |
 | **10,240-tok 5-File Feature Build** (`enable_thinking=False`)\* | RTX 5090 400 W\*, `UD-IQ4_XS` | **17.15s** (`13,026` ptok · 22.0 GiB) | 17.19s (`13,055` ptok · **21.2 GiB**) | Dead heat (`-0.2%` wall) |
 
-*\*LiveCodeBench v6, BFCL v3, and the 10,240-tok feature build ran on the earlier 400 W RTX 5090 host; HumanEval-164 and GSM8K-200 above were re-run on the post-fix `4/4 128/128 (0-DIFF PASS)` binary. On LiveCodeBench v6, `qwen4_fast` hit the `8,192`-token cap `67` times (`empty_code: 64`) vs Strata `12` (`empty_code: 0`) because `tools/serve.py` relies on Qwen4's Jinja template without a server-side thinking-token cap or loop guard.*
+*\*LiveCodeBench v6, BFCL v3, and the 10,240-tok feature build ran on the earlier 400 W RTX 5090 host; HumanEval-164 and GSM8K-200 above were re-run on the post-fix `4/4 128/128 (0-DIFF PASS)` binary. On LiveCodeBench v6, `qwen4_fast` hit the `8,192`-token cap `67` times (`empty_code: 64`) vs Strata `12` (`empty_code: 0`) because that run predates the server-side thinking-loop guard and answer reserve (now default-on in `tools/serve.py`); the Jinja template alone has no thinking-token cap.*
 
 ### Exact Dual-Track KL Divergence vs Uncompressed Official BF16 (`Qwen/Qwen4-35B-A3B`)
 
@@ -276,7 +276,7 @@ At low reasoning effort the model sometimes plans inside its thinking block unti
 
 | Where | How |
 |---|---|
-| Server default | `tools/serve.py --thinking-budget N` (default `0` = off: replies are exactly as before, unless the request asks for a budget) |
+| Server default | `tools/serve.py --thinking-budget N` (default `0` = no explicit thinking cap; the default answer reserve `--thinking-answer-reserve 512` and the thinking-loop guard still apply unless disabled, so replies are not necessarily identical to a bare template run) |
 | OpenAI chat / responses request | first present of `thinking_budget`, `thinking_token_budget`, `reasoning.max_tokens`, `chat_template_kwargs.thinking_budget` |
 | Anthropic messages request | `thinking.budget_tokens` |
 | Closing sentence | `--thinking-budget-note "..."` (default `I have thought enough; I will act now.`; `''` = none) |
@@ -287,7 +287,7 @@ A request value overrides the server default, also when the default is off; a va
 
 **How it works:** the engine is asked for at most N tokens first. If that ends inside the thinking block, a second generation runs over `prompt + thinking so far + closing sentence + </think>`, which is how the chat template itself renders a finished thinking block. It gets the rest of `max_tokens` and the non-thinking default temperature unless the request set one. Only one close is forced per reply: if the model opens a new thinking block afterwards, `max_tokens` ends it. Thinking never takes the whole reply either: 2,048 tokens of `max_tokens` (or of what is left of the context window, whichever is smaller) are kept for the answer, or half when less than 4,096 remain.
 
-**Cost:** the second generation reads the whole prompt again, so each forced close costs one extra read of the prompt (a full prefill of the conversation, at the `prefill=` rate in the log), plus the thinking so far. A reply whose thinking ends by itself but which is longer than N tokens in total is continued the same way, without a close, and pays the same extra read. With a prefix cache in the engine (none in this tree yet; one is proposed in pull request #8) the second generation resumes from the cached prompt and re-reads only its last chunk and the thinking.
+**Cost:** the second generation reads the whole prompt again, so each forced close costs one extra read of the prompt (a full prefill of the conversation, at the `prefill=` rate in the log), plus the thinking so far. A reply whose thinking ends by itself but which is longer than N tokens in total is continued the same way, without a close, and pays the same extra read. With the engine prefix cache enabled (`--prefix-cache-slots`, default auto 4 slots when the engine supports it) the second generation resumes from the cached prompt and re-reads only its last chunk and the thinking.
 
 Tests (no GPU needed): `python3 tools/test_thinking_budget.py`.
 

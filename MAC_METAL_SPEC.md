@@ -162,5 +162,5 @@ Use these exact outputs to sanity-check your Metal port before tuning speed:
      `71093,12305,198,464,43424,198,464,2857,198,464,8132,198,464,6673,198,464`
 
 4. **Full Accuracy + Parity Gate:**
-   - Run `python3 tools/eval_accuracy.py --suite humaneval --configs IQ3_3090_W4 --bin ./qwen4_fast_metal --tokenizer ./models_hf/tokenizer-compat --extra-flags "--kv int8 --expert-profile ./profiles/expert_profile_q4ep.bin"`
+   - Run `python3 tools/eval_accuracy.py --suite humaneval --configs METAL_IQ3 --bin ./qwen4_fast_metal --tokenizer ./models_hf/tokenizer-compat` (the `METAL_IQ3` config supplies the `./models_hf/iq3_xxs` model/PLE/draft paths, `--expert-profile`, `--max-seq 8192` and `--kv int8`).
    - Target: **pass@1 ~89%–92%** (`~146–152 / 164`) AND **`exact_vs_ref = 164/164`** (`0`-diff vs greedy `nospec`)!
