@@ -61,19 +61,29 @@ def verify_engine_output(stdout, mode, count):
 
     for idx in range(count):
         result = outputs.get(idx, {})
+        info = lines.get(idx, {})
         for arm in arms:
             if not result.get(arm):
                 raise SystemExit(f"FAIL: missing {arm} output for prompt {idx}")
             ids = result[arm]
-            declared = re.search(r"\]\s+(\d+)\s+tokens\b", lines[idx].get(arm, ""))
-            if declared and int(declared[1]) != len(ids):
+            # Integrity: a bare ALL_*_IDS line is not evidence of a complete run.
+            # Require the arm's statistics line and a declared token count that
+            # matches the emitted IDs, so two identical truncated streams cannot
+            # pass parity by themselves.
+            stat_line = info.get(arm)
+            if not stat_line:
+                raise SystemExit(f"FAIL: missing {arm} statistics for prompt {idx}")
+            declared = re.search(r"\]\s+(\d+)\s+tokens\b", stat_line)
+            if not declared:
+                raise SystemExit(f"FAIL: {arm} statistics lack a token count for prompt {idx}")
+            if int(declared[1]) != len(ids):
                 raise SystemExit(f"FAIL: incomplete {arm} output for prompt {idx} ({len(ids)}/{declared[1]})")
             ref = result[arms[0]]
             if ids != ref:
                 diff = next((i for i, (a, b) in enumerate(zip(ref, ids)) if a != b), min(len(ref), len(ids)))
                 raise SystemExit(f"PARITY FAIL: prompt {idx} nospec vs {arm} at index {diff} "
                                  f"(lengths {len(ref)} vs {len(ids)})")
-        parity = lines[idx].get("parity")
+        parity = info.get("parity")
         if parity and not re.search(r"\bPASS\b", parity):
             raise SystemExit(f"PARITY FAIL: prompt {idx} {parity}")
     return outputs, lines

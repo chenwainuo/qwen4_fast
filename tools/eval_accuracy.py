@@ -176,6 +176,18 @@ def compare_sequences(outputs, count, reference):
     return sequences, f"{matches}/{count}"
 
 
+def native_finish(gen_ids, stop_ids, max_new):
+    """Derive a completion status for the native (token-ID) engine path.
+
+    The native engine emits a stop token on EOS; reaching max_new without one
+    is a length truncation. Mirrors the API path's finish_reason so formal
+    scoring uses one explicit termination rule across both harnesses.
+    """
+    if any(t in stop_ids for t in gen_ids):
+        return "stop"
+    return "length" if len(gen_ids) >= max_new else "stop"
+
+
 def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
     rows = load_humaneval()[:limit]
     if limit < 1 or len(rows) != limit or not configs:
@@ -199,14 +211,20 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
         if reference is None:
             reference = sequences
         passed = 0
+        truncated = 0
         tps_vals, acc_vals = [], []
         details = []
         for idx, r in enumerate(rows):
             gen_ids = sequences[idx]
+            finish = native_finish(gen_ids, stop_ids, max_new)
             # Strip trailing stop token before decoding
             clean_ids = [t for t in gen_ids if t not in stop_ids]
             text = tok.decode(clean_ids, skip_special_tokens=True)
-            ok, err = check_humaneval_solution(r["prompt"], text, r["test"], r["entry_point"])
+            if finish == "stop":
+                ok, err = check_humaneval_solution(r["prompt"], text, r["test"], r["entry_point"])
+            else:
+                ok, err = False, "truncated (length)"
+                truncated += 1
             if ok:
                 passed += 1
             st = stats.get(idx, {}).get("dflash2", {})
@@ -218,6 +236,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
                 "task_id": r["task_id"],
                 "passed": ok,
                 "error": err,
+                "finish_reason": finish,
                 "n_tokens": len(gen_ids),
                 "tps": st.get("tps", 0.0),
                 "avg_accept": st.get("avg_accept", 0.0),
@@ -231,6 +250,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
             "passed": passed,
             "total": len(rows),
             "pass@1": round(pass1, 2),
+            "truncated_runs": truncated,
             **({"exact_seq_vs_ref": exact} if exact else {}),
             "avg_tps": round(avg_tps, 1),
             "avg_accept": round(avg_acc, 3),
@@ -282,15 +302,19 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
         if reference is None:
             reference = sequences
         correct = 0
+        truncated = 0
         tps_vals, acc_vals = [], []
         details = []
         for idx, r in enumerate(rows):
             gen_ids = sequences[idx]
+            finish = native_finish(gen_ids, stop_ids, max_new)
             clean_ids = [t for t in gen_ids if t not in stop_ids]
             text = tok.decode(clean_ids, skip_special_tokens=True)
             pred = norm_num(extract_gsm8k_number(text))
             gold = gold_nums[idx]
-            ok = (pred is not None and pred == gold)
+            ok = (finish == "stop" and pred is not None and pred == gold)
+            if finish != "stop":
+                truncated += 1
             if ok:
                 correct += 1
             st = stats.get(idx, {}).get("dflash2", {})
@@ -304,6 +328,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
                 "pred": pred,
                 "diagnostic_pred": pred or norm_num(extract_gsm8k_number(text, diagnostic=True)),
                 "correct": ok,
+                "finish_reason": finish,
                 "n_tokens": len(gen_ids),
                 "tps": st.get("tps", 0.0),
                 "avg_accept": st.get("avg_accept", 0.0),
@@ -317,6 +342,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
             "correct": correct,
             "total": len(rows),
             "accuracy": round(acc, 2),
+            "truncated_runs": truncated,
             **({"exact_seq_vs_ref": exact} if exact else {}),
             "avg_tps": round(avg_tps, 1),
             "avg_accept": round(avg_acc, 3),

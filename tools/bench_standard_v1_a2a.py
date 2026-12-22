@@ -63,11 +63,27 @@ def load_verified_corpus(corpus_dir: Path) -> Tuple[str, List[Dict[str, Any]], D
         data = (corpus_dir / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"SHA-256 mismatch for fixture {name}")
+    if not entries:
+        raise ValueError("Empty MANIFEST.sha256: a frozen corpus must hash at least its build and requests")
     build = json.loads((corpus_dir / "build.json").read_text(encoding="utf-8"))
+    # The manifest must cover the build descriptor and every request it points to,
+    # so an unsigned or swapped request cannot ride on an unrelated manifest.
+    required = {"build.json"}
+    ids = [row["id"] for row in build["requests"]]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate request id in build.json")
+    for rid in ids:
+        required.add(f"requests/{rid}.json")
+    missing = sorted(required - set(entries))
+    if missing:
+        raise ValueError(f"MANIFEST.sha256 does not cover: {', '.join(missing)}")
     specs = [
         json.loads((corpus_dir / "requests" / f"{row['id']}.json").read_text(encoding="utf-8"))
         for row in build["requests"]
     ]
+    for row, spec in zip(build["requests"], specs):
+        if spec.get("id") != row["id"]:
+            raise ValueError(f"Request id mismatch: build={row['id']!r} file={spec.get('id')!r}")
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     return manifest_sha, specs, build
 

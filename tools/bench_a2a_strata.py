@@ -448,6 +448,11 @@ def run_one_request(
     gen_s = max(t_end - t_first, 1e-6)
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
+    # A receipt that claims completion tokens but streamed no observable content
+    # cannot yield a real throughput: gen_s would collapse to the 1e-6 floor and
+    # report absurd tok/s. Reject it instead of fabricating a speed.
+    if completion_tokens > 1 and streamed_chunks == 0:
+        raise ValueError("Benchmark receipt claims completion tokens but streamed no content; throughput is not observable")
     decode_tps = (max(completion_tokens - 1, 1) / gen_s) if completion_tokens > 1 else 0.0
     e2e_tps = (completion_tokens / max(total_s, 1e-6)) if completion_tokens > 0 else 0.0
     prefill_tps = (prompt_tokens / max(ttft_s, 1e-6)) if prompt_tokens > 0 else 0.0

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import struct
 import time
 from pathlib import Path
@@ -315,6 +316,10 @@ def cmd_compare(args):
     for spec in args.cand:
         label, path_str = spec.split("=", 1) if "=" in spec else (Path(spec).stem, spec)
         cand_p = Path(path_str)
+        # A candidate that is the reference file itself yields a trivially perfect
+        # KLD and is not a quantization comparison. Reject self-comparison.
+        if cand_p.resolve() == ref_p.resolve() or (cand_p.exists() and ref_p.exists() and os.path.samefile(cand_p, ref_p)):
+            raise SystemExit(f"FAIL: candidate '{label}' is the reference file itself; KLD self-comparison is invalid")
         n_c, v_c = _read_q4lg_header(cand_p)
         assert n_c == n_ref and v_c == v_ref, f"Shape mismatch {label}: ({n_c},{v_c}) vs ({n_ref},{v_ref})"
         cand_mms.append((label, np.memmap(cand_p, dtype=np.float16, mode="r", offset=16, shape=(n_c, v_c))))

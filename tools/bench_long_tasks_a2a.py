@@ -770,11 +770,18 @@ print("RESULT_JSON:" + json.dumps({{"passed": passed, "total": total, "errors": 
 '''
             try:
                 rc, stdout = run_python(runner_code, timeout=timeout_s, files=root)
+                # A nonzero child exit invalidates any RESULT_JSON it printed:
+                # a crashed/forged runner must not contribute passing tests.
+                if rc != 0:
+                    return 0, 0, [f"runner_exit={rc}: {stdout[-400:]}"]
                 for line in reversed(stdout.splitlines()):
                     if line.startswith("RESULT_JSON:"):
                         obj = json.loads(line[len("RESULT_JSON:"):])
-                        return int(obj["passed"]), int(obj["total"]), list(obj["errors"])
-                return 0, 0, [f"runner_exit={rc}: {stdout[-400:]}"]
+                        passed, total = int(obj["passed"]), int(obj["total"])
+                        if not (0 <= passed <= total):
+                            return 0, 0, [f"invalid RESULT_JSON counts: {obj}"]
+                        return passed, total, list(obj["errors"])
+                return 0, 0, [f"runner_exit={rc}: no RESULT_JSON: {stdout[-400:]}"]
             except subprocess.TimeoutExpired:
                 return 0, 0, [f"timeout>{timeout_s}s"]
 

@@ -390,15 +390,19 @@ def run_lcb(
         pub = decode_lcb_tests(row.get("public_test_cases", ""))
         priv = decode_lcb_tests(row.get("private_test_cases", ""))
         all_tests = pub + priv
-        ok, reason = grade_lcb_problem(code, all_tests, starter, meta)
+        # Formal scoring uses one explicit termination rule across suites: a
+        # length-truncated generation is not a completed answer (mirrors BFCL).
+        if res["finish_reason"] == "length":
+            ok, reason = False, "truncated (length)"
+            truncated += 1
+        else:
+            ok, reason = grade_lcb_problem(code, all_tests, starter, meta)
         diff = row.get("difficulty", "unknown")
         by_diff.setdefault(diff, [0, 0])
         by_diff[diff][1] += 1
         if ok:
             passed += 1
             by_diff[diff][0] += 1
-        if res["finish_reason"] == "length":
-            truncated += 1
         decode.add(res["completion_tokens"], res["gen_sec"])
         details.append({
             "idx": idx, "id": row["question_id"], "difficulty": diff,
