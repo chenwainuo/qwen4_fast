@@ -29,10 +29,10 @@ from pathlib import Path
 
 if __package__:
     from .eval_engine import verify_engine_output
-    from .eval_sandbox import check_humaneval_solution, norm_num
+    from .eval_sandbox import check_humaneval_solution, extract_gsm8k_number, norm_num
 else:
     from eval_engine import verify_engine_output
-    from eval_sandbox import check_humaneval_solution, norm_num
+    from eval_sandbox import check_humaneval_solution, extract_gsm8k_number, norm_num
 
 MODEL_DIR = "/root/models/qwen4_nvfp4"
 ENGINE_BIN = "/root/qwen4_engine/qwen4_fast"
@@ -176,26 +176,6 @@ def compare_sequences(outputs, count, reference):
     return sequences, f"{matches}/{count}"
 
 
-def extract_gsm8k_number(text):
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
-    # 1. #### <number>
-    m = re.findall(r"####\s*([-+]?\$?\d[\d,]*(?:\.\d+)?)", text)
-    if m:
-        return m[-1].replace(",", "").replace("$", "").strip()
-    # 2. \boxed{<number>}
-    m = re.findall(r"\\boxed\{([^{}]+)\}", text)
-    if m:
-        nums = re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", m[-1])
-        if nums:
-            return nums[-1].replace(",", "").strip()
-    # 3. Last number in text
-    nums = re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", text)
-    if nums:
-        return nums[-1].replace(",", "").strip()
-    return None
-
-
 def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
     rows = load_humaneval()[:limit]
     if limit < 1 or len(rows) != limit or not configs:
@@ -322,6 +302,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
                 "idx": idx,
                 "gold": gold,
                 "pred": pred,
+                "diagnostic_pred": pred or norm_num(extract_gsm8k_number(text, diagnostic=True)),
                 "correct": ok,
                 "n_tokens": len(gen_ids),
                 "tps": st.get("tps", 0.0),

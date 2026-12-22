@@ -70,6 +70,26 @@ def check_humaneval_solution(prompt_code, completion_text, test_code, entry_poin
     return True, ''
 
 
+def extract_gsm8k_number(text, *, diagnostic=False):
+    """Score only a complete final fixed-point answer. Bare numbers are diagnostic only."""
+    text = text.rsplit('</think>', 1)[-1].strip()
+    if '<think>' in text:
+        return None
+    boxed = re.search(r'\\boxed\{([^{}]*)\}\s*(?:\$\$?|\\[)\]])?\.?\Z', text)
+    marker = re.search(r'(?<!#)####[ \t]*([^\r\n]*)\Z', text)
+    if boxed:
+        value = boxed[1].strip().replace(r'\$', '$')
+    elif marker:
+        value = marker[1]
+    elif diagnostic and '####' not in text and r'\boxed' not in text and text:
+        value = text.split()[-1].removesuffix('.')
+    else:
+        return None
+    if re.fullmatch(r'(?:[+-]?\$?|\$[+-])(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?', value):
+        return value.replace(',', '').replace('$', '')
+    return None
+
+
 def norm_num(value):
     """Canonicalize extracted fixed-point literals without rounding close answers together."""
     if value is None:

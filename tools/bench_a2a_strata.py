@@ -14,11 +14,9 @@ and identical quantization weights across 16 deterministic prompts covering ever
 Every request disables server-side conversation prefix sharing across prompts by using
 a unique nonce header / distinct prompt text, measures exact client wall-clock TTFT
 (request send -> first streamed content/reasoning delta), exact decode throughput
-((completion_tokens - 1) / (t_end - t_first_tok) using server usage OR exact tokenizer
-count when server usage is absent), end-to-end throughput, and records full raw JSON.
+((completion_tokens - 1) / (t_end - t_first_tok) using server usage), end-to-end throughput, and records full raw JSON.
 
-Zero heavy dependencies: uses Python stdlib only (+ optional `tokenizers` for exact client
-token counting verification).
+Zero heavy dependencies: uses Python stdlib and the shared stream validator.
 """
 
 import argparse
@@ -33,6 +31,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+if __package__:
+    from .eval_stream import iter_chat_stream
+else:
+    from eval_stream import iter_chat_stream
 
 
 # ---------------------------------------------------------------------------
@@ -412,17 +415,7 @@ def run_one_request(
     finish_reason: Optional[str] = None
 
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line or not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
-            try:
-                obj = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
+        for obj in iter_chat_stream(resp):
             if isinstance(obj.get("usage"), dict) and obj["usage"]:
                 usage = obj["usage"]
             if isinstance(obj.get("timings"), dict) and obj["timings"]:
@@ -444,6 +437,8 @@ def run_one_request(
                     reasoning_parts.append(r)
                     streamed_chunks += 1
 
+    if "prompt_tokens" not in usage or "completion_tokens" not in usage:
+        raise ValueError("Benchmark stream omitted token usage; throughput cannot be calculated")
     t_end = time.perf_counter()
     if t_first is None:
         t_first = t_end
@@ -536,11 +531,13 @@ def main() -> None:
     ap.add_argument("--cold-nonce", default="", help="Optional unique nonce prepended to every prompt so repeat runs cannot hit conversation prefix caches on any engine")
     args = ap.parse_args()
 
-    model_id = args.model or get_first_model_id(args.url, args.api_key)
     prompts = build_16_prompts()
     if args.categories:
         wanted = {c.strip() for c in args.categories.split(",") if c.strip()}
+        if not wanted or not wanted <= {p["category"] for p in prompts}:
+            ap.error("--categories requires one or more known benchmark categories")
         prompts = [p for p in prompts if p["category"] in wanted]
+    model_id = args.model or get_first_model_id(args.url, args.api_key)
     if args.cold_nonce:
         for p in prompts:
             p["prompt"] = f"[bench-session: {args.cold_nonce}/{p['id']}]\n" + p["prompt"]

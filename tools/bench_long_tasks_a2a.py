@@ -40,8 +40,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 if __package__:
     from .eval_sandbox import check_humaneval_solution, run_python
+    from .eval_stream import iter_chat_stream
 else:
     from eval_sandbox import check_humaneval_solution, run_python
+    from eval_stream import iter_chat_stream
 
 
 DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.home() / ".cache" / "qwen4_eval")
@@ -955,22 +957,19 @@ def stream_chat_trace(
     usage: Dict[str, Any] = {}
     finish_reason: Optional[str] = None
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        for raw in resp:
-            if not raw.startswith(b"data:"):
-                continue
-            payload = raw[5:].strip()
-            if payload == b"[DONE]":
-                break
-            ev = json.loads(payload.decode("utf-8", errors="replace"))
+        for ev in iter_chat_stream(resp):
             if isinstance(ev.get("usage"), dict):
                 usage = ev["usage"]
             for ch in ev.get("choices") or []:
                 if ch.get("finish_reason"):
                     finish_reason = ch["finish_reason"]
                 d = ch.get("delta") or {}
-                txt = d.get("content") or d.get("reasoning_content") or d.get("reasoning") or ""
+                # Only visible output may be graded as a submitted solution.
+                txt = d.get("content") or ""
                 if txt:
                     events.append((round(time.monotonic() - t0, 5), txt))
+    if "prompt_tokens" not in usage or "completion_tokens" not in usage:
+        raise ValueError("Benchmark stream omitted token usage; throughput cannot be calculated")
     t_end = round(time.monotonic() - t0, 5)
     full_text = "".join(e[1] for e in events)
     ttft = events[0][0] if events else t_end
@@ -1083,10 +1082,12 @@ def main() -> None:
     ap.add_argument("--tasks", default="1,2,3", help="Comma-separated tasks to run (1,2,3)")
     args = ap.parse_args()
 
+    want = {x.strip() for x in args.tasks.split(",") if x.strip()}
+    if not want or not want <= {"1", "2", "3"}:
+        ap.error("--tasks must select one or more of 1,2,3")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     model_id = get_first_model_id(args.url, args.api_key)
-    want = {x.strip() for x in args.tasks.split(",") if x.strip()}
     print(f"[{args.label}] url={args.url} model={model_id} tasks={sorted(want)}", flush=True)
 
     summary: Dict[str, Any] = {

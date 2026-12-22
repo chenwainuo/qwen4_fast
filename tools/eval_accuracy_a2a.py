@@ -16,16 +16,17 @@ import argparse
 import gzip
 import json
 import os
-import re
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 if __package__:
-    from .eval_sandbox import check_humaneval_solution, norm_num
+    from .eval_sandbox import check_humaneval_solution, extract_gsm8k_number, norm_num
+    from .eval_stream import DecodeStats, read_chat_stream
 else:
-    from eval_sandbox import check_humaneval_solution, norm_num
+    from eval_sandbox import check_humaneval_solution, extract_gsm8k_number, norm_num
+    from eval_stream import DecodeStats, read_chat_stream
 
 
 DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.home() / ".cache" / "qwen4_eval")
@@ -73,7 +74,7 @@ def chat_complete(
     max_tokens: int,
     temperature: float = 0.0,
     timeout_s: float = 180.0,
-) -> Tuple[str, int, float, float]:
+) -> Tuple[str, Optional[int], float, float, str]:
     body: Dict[str, Any] = {
         "model": model_id,
         "messages": [{"role": "user", "content": user_msg}],
@@ -95,57 +96,16 @@ def chat_complete(
     if api_key:
         req.add_header("Authorization", f"Bearer {api_key}")
 
-    t0 = time.monotonic()
-    t_first: Optional[float] = None
-    chunks: List[str] = []
-    ctok = 0
+    start = time.monotonic()
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        for raw in resp:
-            if not raw.startswith(b"data:"):
-                continue
-            data = raw[5:].strip()
-            if data == b"[DONE]":
-                break
-            ev = json.loads(data.decode("utf-8", errors="replace"))
-            u = ev.get("usage")
-            if isinstance(u, dict) and u.get("completion_tokens"):
-                ctok = int(u["completion_tokens"])
-            for ch in ev.get("choices") or []:
-                d = ch.get("delta") or {}
-                c = d.get("content") or ""
-                r = d.get("reasoning_content") or d.get("reasoning") or ""
-                if (c or r) and t_first is None:
-                    t_first = time.monotonic()
-                if c:
-                    chunks.append(c)
-    t_end = time.monotonic()
-    ttft = (t_first - t0) if t_first is not None else (t_end - t0)
-    gen_s = max(t_end - (t_first if t_first is not None else t0), 1e-6)
-    return "".join(chunks), ctok, ttft, gen_s
-
-
-def extract_gsm8k_number(text: str) -> Optional[str]:
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
-    m = re.findall(r"####\s*([-+]?\$?\d[\d,]*(?:\.\d+)?)", text)
-    if m:
-        return m[-1].replace(",", "").replace("$", "").strip()
-    m = re.findall(r"\\boxed\{([^{}]+)\}", text)
-    if m:
-        nums = re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", m[-1])
-        if nums:
-            return nums[-1].replace(",", "").strip()
-    nums = re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", text)
-    if nums:
-        return nums[-1].replace(",", "").strip()
-    return None
+        result = read_chat_stream(resp, start)
+    return result["content"], result["completion_tokens"], result["ttft_s"], result["gen_sec"], result["finish_reason"]
 
 
 def run_humaneval(base_url: str, api_key: str, model_id: str, limit: int, max_tokens: int) -> Dict[str, Any]:
     rows = load_humaneval()[:limit]
     passed = 0
-    tot_tok = 0
-    tot_gen_s = 0.0
+    decode = DecodeStats()
     details = []
     t0 = time.monotonic()
     for idx, r in enumerate(rows):
@@ -154,17 +114,16 @@ def run_humaneval(base_url: str, api_key: str, model_id: str, limit: int, max_to
             "(either the full function or its body) inside a ```python code block, with no explanations.\n\n"
             f"```python\n{r['prompt']}```"
         )
-        text, ctok, ttft, gen_s = chat_complete(base_url, api_key, model_id, user_msg, max_tokens=max_tokens)
-        ok, err = check_humaneval_solution(r["prompt"], text, r["test"], r["entry_point"])
+        text, ctok, ttft, gen_s, finish = chat_complete(base_url, api_key, model_id, user_msg, max_tokens=max_tokens)
+        ok, err = check_humaneval_solution(r["prompt"], text, r["test"], r["entry_point"]) if finish == "stop" else (False, "truncated or non-text completion")
         if ok:
             passed += 1
-        tot_tok += max(ctok - 1, 0)
-        tot_gen_s += gen_s
-        details.append({"task_id": r["task_id"], "passed": ok, "error": err, "tokens": ctok, "ttft_s": round(ttft, 3)})
+        decode.add(None if ctok is None else max(ctok - 1, 0), gen_s)
+        details.append({"task_id": r["task_id"], "passed": ok, "error": err, "finish_reason": finish, "tokens": ctok, "ttft_s": round(ttft, 3)})
         if (idx + 1) % 20 == 0 or (idx + 1) == len(rows):
             print(
                 f"  [HumanEval {idx + 1:3d}/{len(rows)}] pass@1={passed}/{idx + 1} "
-                f"({100.0 * passed / (idx + 1):.2f}%) | dec={tot_tok / max(tot_gen_s, 1e-6):.1f} tok/s",
+                f"({100.0 * passed / (idx + 1):.2f}%) | dec={decode.tps} tok/s",
                 flush=True,
             )
     return {
@@ -172,7 +131,7 @@ def run_humaneval(base_url: str, api_key: str, model_id: str, limit: int, max_to
         "passed": passed,
         "total": len(rows),
         "pass@1_pct": round(100.0 * passed / max(1, len(rows)), 2),
-        "decode_tps": round(tot_tok / max(tot_gen_s, 1e-6), 1),
+        "decode_tps": decode.tps,
         "wall_s": round(time.monotonic() - t0, 1),
         "details": details,
     }
@@ -181,8 +140,7 @@ def run_humaneval(base_url: str, api_key: str, model_id: str, limit: int, max_to
 def run_gsm8k(base_url: str, api_key: str, model_id: str, limit: int, max_tokens: int) -> Dict[str, Any]:
     rows = load_gsm8k(limit)
     passed = 0
-    tot_tok = 0
-    tot_gen_s = 0.0
+    decode = DecodeStats()
     details = []
     t0 = time.monotonic()
     for idx, r in enumerate(rows):
@@ -192,18 +150,20 @@ def run_gsm8k(base_url: str, api_key: str, model_id: str, limit: int, max_tokens
             "after `#### ` on the last line.\n\n"
             f"{r['question']}"
         )
-        text, ctok, ttft, gen_s = chat_complete(base_url, api_key, model_id, user_msg, max_tokens=max_tokens)
-        pred = norm_num(extract_gsm8k_number(text))
+        text, ctok, ttft, gen_s, finish = chat_complete(base_url, api_key, model_id, user_msg, max_tokens=max_tokens)
+        pred = norm_num(extract_gsm8k_number(text)) if finish == "stop" else None
         ok = (pred is not None and pred == gold)
         if ok:
             passed += 1
-        tot_tok += max(ctok - 1, 0)
-        tot_gen_s += gen_s
-        details.append({"idx": idx, "passed": ok, "gold": gold, "pred": pred, "tokens": ctok})
+        decode.add(None if ctok is None else max(ctok - 1, 0), gen_s)
+        details.append({
+            "idx": idx, "passed": ok, "gold": gold, "pred": pred, "tokens": ctok, "finish_reason": finish,
+            "diagnostic_pred": pred or norm_num(extract_gsm8k_number(text, diagnostic=True)),
+        })
         if (idx + 1) % 25 == 0 or (idx + 1) == len(rows):
             print(
                 f"  [GSM8K {idx + 1:3d}/{len(rows)}] acc={passed}/{idx + 1} "
-                f"({100.0 * passed / (idx + 1):.2f}%) | dec={tot_tok / max(tot_gen_s, 1e-6):.1f} tok/s",
+                f"({100.0 * passed / (idx + 1):.2f}%) | dec={decode.tps} tok/s",
                 flush=True,
             )
     return {
@@ -211,7 +171,7 @@ def run_gsm8k(base_url: str, api_key: str, model_id: str, limit: int, max_tokens
         "passed": passed,
         "total": len(rows),
         "accuracy_pct": round(100.0 * passed / max(1, len(rows)), 2),
-        "decode_tps": round(tot_tok / max(tot_gen_s, 1e-6), 1),
+        "decode_tps": decode.tps,
         "wall_s": round(time.monotonic() - t0, 1),
         "details": details,
     }

@@ -31,6 +31,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+if __package__:
+    from .eval_stream import iter_chat_stream
+else:
+    from eval_stream import iter_chat_stream
+
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SAMPLING = {
@@ -179,18 +184,9 @@ def run_spec(base_url: str, api_key: str, model_id: str, spec: Dict[str, Any], t
     timings: Dict[str, Any] = {}
     finish_reason: Optional[str] = None
     error: Optional[str] = None
-    done = False
-
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            for raw_line in resp:
-                if not raw_line.startswith(b"data:"):
-                    continue
-                data = raw_line[5:].strip()
-                if data == b"[DONE]":
-                    done = True
-                    break
-                ev = json.loads(data.decode("utf-8", errors="replace"))
+            for ev in iter_chat_stream(resp):
                 if isinstance(ev.get("usage"), dict) and ev["usage"]:
                     usage = ev["usage"]
                 if isinstance(ev.get("timings"), dict) and ev["timings"]:
@@ -232,6 +228,8 @@ def run_spec(base_url: str, api_key: str, model_id: str, spec: Dict[str, Any], t
                             t_answer = now
                     if ch.get("finish_reason"):
                         finish_reason = str(ch["finish_reason"])
+        if "prompt_tokens" not in usage or "completion_tokens" not in usage:
+            raise ValueError("Benchmark stream omitted token usage; throughput cannot be calculated")
     except Exception as exc:
         error = str(exc)
 
@@ -263,7 +261,7 @@ def run_spec(base_url: str, api_key: str, model_id: str, spec: Dict[str, Any], t
         status = "failed"
     elif finish_reason == "length":
         status = "truncated"
-    elif finish_reason in ("stop", "tool_calls") and done:
+    elif finish_reason in ("stop", "tool_calls"):
         status = "completed"
     else:
         status = "failed"
@@ -308,10 +306,11 @@ def main() -> None:
     args = ap.parse_args()
 
     manifest_sha, specs, build = load_verified_corpus(Path(args.corpus_dir))
+    phases = ("warmup", "performance") if args.skip_sanity else ("warmup", "performance", "sanity")
+    if not set(phases) <= {s["phase"] for s in specs}:
+        ap.error("The benchmark corpus is missing a requested phase")
     model_id = args.model or get_first_model_id(args.url, args.api_key)
     print(f"[{args.label}] standard-v1 url={args.url} model={model_id} manifest={manifest_sha[:12]}")
-
-    phases = ("warmup", "performance") if args.skip_sanity else ("warmup", "performance", "sanity")
     records: List[Dict[str, Any]] = []
     for phase in phases:
         for spec in [s for s in specs if s["phase"] == phase]:
@@ -344,7 +343,7 @@ def main() -> None:
             "total_s_median": round(statistics.median([r["total_s"] for r in rows]), 3),
         }
 
-    sanity_rows = [r for r in records if r["phase"] == "sanity"]
+    sanity_rows = [r for r in records if r["phase"] == "sanity" and r["status"] != "failed"]
     sanity_passed = sum(1 for r in sanity_rows if r.get("check", {}).get("passed"))
 
     out = {
@@ -378,6 +377,8 @@ def main() -> None:
     if sanity_rows:
         print(f"  sanity      : {sanity_passed}/{len(sanity_rows)}")
     print(f"Saved -> {args.out}")
+    if any(r["status"] == "failed" for r in records):
+        raise SystemExit("Incomplete standard-v1 run. See failed records in the report.")
 
 
 if __name__ == "__main__":

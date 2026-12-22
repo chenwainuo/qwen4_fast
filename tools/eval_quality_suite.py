@@ -32,8 +32,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 if __package__:
     from .eval_sandbox import run_python
+    from .eval_stream import DecodeStats, read_chat_stream
 else:
     from eval_sandbox import run_python
+    from eval_stream import DecodeStats, read_chat_stream
 
 
 def hf_hub_download(*args, **kwargs):
@@ -84,72 +86,9 @@ def chat_completion_stream(
         data=data,
         headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
     )
-    t0 = time.perf_counter()
-    t_first: Optional[float] = None
-    reasoning_parts: List[str] = []
-    content_parts: List[str] = []
-    tool_calls_by_idx: Dict[int, Dict[str, Any]] = {}
-    usage: Dict[str, Any] = {}
-    finish_reason = "stop"
-
+    start = time.monotonic()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data: "):
-                continue
-            body = line[6:]
-            if body == "[DONE]":
-                break
-            obj = json.loads(body)
-            if obj.get("usage"):
-                usage = obj["usage"]
-            choices = obj.get("choices") or []
-            if not choices:
-                continue
-            c0 = choices[0]
-            if c0.get("finish_reason"):
-                finish_reason = c0["finish_reason"]
-            delta = c0.get("delta") or {}
-            r_delta = delta.get("reasoning_content") or delta.get("reasoning")
-            if r_delta:
-                if t_first is None:
-                    t_first = time.perf_counter()
-                reasoning_parts.append(r_delta)
-            if delta.get("content"):
-                if t_first is None:
-                    t_first = time.perf_counter()
-                content_parts.append(delta["content"])
-            if delta.get("tool_calls"):
-                if t_first is None:
-                    t_first = time.perf_counter()
-                for tc in delta["tool_calls"]:
-                    idx = int(tc.get("index", 0))
-                    slot = tool_calls_by_idx.setdefault(
-                        idx, {"id": tc.get("id", f"call_{idx}"), "type": "function", "function": {"name": "", "arguments": ""}}
-                    )
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        slot["function"]["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        slot["function"]["arguments"] += fn["arguments"]
-
-    t1 = time.perf_counter()
-    wall = max(1e-6, t1 - t0)
-    gen_sec = max(1e-6, t1 - (t_first or t0))
-    comp_toks = int(usage.get("completion_tokens") or 0)
-    prompt_toks = int(usage.get("prompt_tokens") or 0)
-    tool_calls = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
-    return {
-        "reasoning": "".join(reasoning_parts),
-        "content": "".join(content_parts),
-        "tool_calls": tool_calls,
-        "finish_reason": finish_reason,
-        "prompt_tokens": prompt_toks,
-        "completion_tokens": comp_toks,
-        "wall_sec": wall,
-        "gen_sec": gen_sec,
-        "tps": (comp_toks / gen_sec) if comp_toks > 0 else 0.0,
-    }
+        return read_chat_stream(resp, start)
 
 
 # ============================================================================
@@ -158,25 +97,23 @@ def chat_completion_stream(
 def extract_gpqa_choice(text: str) -> Optional[str]:
     if not text:
         return None
-    # Priority 1: \boxed{A} or \boxed{\text{A}}
-    m_all = re.findall(r"\\boxed\{\s*(?:\\text\{)?\s*([A-D])\s*\}?\s*\}", text, re.I)
-    if m_all:
-        return m_all[-1].upper()
-    # Priority 2: explicit "Answer: X" / "final answer is X"
-    m_all = re.findall(
-        r"(?:final\s+answer\s*(?:is|:)|answer\s*(?:is|:))\s*\*{0,2}\s*\(?([A-D])\)?\b",
-        text,
-        re.I,
+    # Some compatible servers put thinking tags inside content.
+    text = text.rsplit("</think>", 1)[-1].strip()
+    if not text or "<think>" in text:
+        return None
+    # Require a final boxed choice, explicit answer, or standalone choice line.
+    match = re.search(
+        r"\\boxed\{\s*(?:\\text\{\s*([A-D])\s*\}|([A-D]))\s*\}"
+        r"\s*(?:\$\$?|\\[)\]])?\s*\.?$",
+        text, re.I,
     )
-    if m_all:
-        return m_all[-1].upper()
-    # Priority 3: bold letter or standalone final line like "(D)" or "D."
-    tail = text.strip().splitlines()[-3:]
-    for ln in reversed(tail):
-        m = re.search(r"(?:^|\s)\*{0,2}\(?([A-D])\)?\.?\*{0,2}\s*$", ln.strip())
-        if m:
-            return m.group(1).upper()
-    return None
+    if match:
+        return (match[1] or match[2]).upper()
+    match = re.search(
+        r"(?:^|\banswer\s*(?:is\b|:))\s*\*{0,2}(?:\(([A-D])\)|([A-D]))\.?\*{0,2}\.?$",
+        text.splitlines()[-1], re.I,
+    )
+    return (match[1] or match[2]).upper() if match else None
 
 
 def run_gpqa(
@@ -211,8 +148,8 @@ def run_gpqa(
     truncated = 0
     total_runs = 0
     total_passed = 0
-    total_toks = 0
-    total_gen_sec = 0.0
+    diagnostic_passed = 0
+    decode = DecodeStats()
     details = []
     t_start = time.perf_counter()
 
@@ -233,8 +170,12 @@ def run_gpqa(
                 top_k=top_k,
                 seed=seed_val,
             )
-            pred = extract_gpqa_choice(res["content"]) or extract_gpqa_choice(res["reasoning"])
-            ok = (pred == gold)
+            content_pred = extract_gpqa_choice(res["content"])
+            pred = content_pred if res["finish_reason"] == "stop" else None
+            ok = pred == gold
+            diagnostic_pred = content_pred or extract_gpqa_choice(res["reasoning"])
+            source = "content" if content_pred else "reasoning" if diagnostic_pred else "none"
+            diagnostic_passed += diagnostic_pred == gold
             if ok:
                 seed_passed[s_i] += 1
                 total_passed += 1
@@ -242,11 +183,11 @@ def run_gpqa(
             if res["finish_reason"] == "length":
                 truncated += 1
             total_runs += 1
-            total_toks += res["completion_tokens"]
-            total_gen_sec += res["gen_sec"]
+            decode.add(res["completion_tokens"], res["gen_sec"])
             q_samples.append({
-                "seed": seed_val, "pred": pred, "ok": ok,
-                "tokens": res["completion_tokens"], "tps": round(res["tps"], 1),
+                "seed": seed_val, "pred": pred, "ok": ok, "answer_source": source,
+                "diagnostic_pred": diagnostic_pred, "diagnostic_ok": diagnostic_pred == gold,
+                "tokens": res["completion_tokens"], "tps": res["tps"],
                 "finish": res["finish_reason"],
             })
         if any_ok:
@@ -257,12 +198,12 @@ def run_gpqa(
             "samples": q_samples,
         })
         if (idx + 1) % 5 == 0 or idx + 1 == len(qs):
-            avg_tps = total_toks / max(1e-6, total_gen_sec)
             avg_acc = 100.0 * total_passed / max(1, total_runs)
             last_s = q_samples[-1]
             print(
                 f"  [GPQA avg@{n_samples}] {idx+1:3d}/{len(qs)} | avg@{n_samples}={avg_acc:.2f}% ({total_passed}/{total_runs}) "
-                f"| pass@{n_samples}={pass_at_k}/{idx+1} | trunc={truncated} | avg={avg_tps:.0f} tok/s "
+                f"| pass@{n_samples}={pass_at_k}/{idx+1} | diagnostic={diagnostic_passed}/{total_runs} "
+                f"| trunc={truncated} | avg={decode.tps} tok/s "
                 f"| last={last_s['tokens']} tok ({[x['pred'] for x in q_samples]}/{gold})",
                 flush=True,
             )
@@ -275,11 +216,13 @@ def run_gpqa(
                     "passed": total_passed,
                     "total_runs": total_runs,
                     "accuracy_pct": round(avg_acc, 2),
+                    "diagnostic_passed": diagnostic_passed,
+                    "diagnostic_accuracy_pct": round(100.0 * diagnostic_passed / total_runs, 2),
                     "per_seed_pct": [round(100.0 * sp / (idx + 1), 2) for sp in seed_passed],
                     "pass_at_k_pct": round(100.0 * pass_at_k / (idx + 1), 2),
                     "truncated_runs": truncated,
-                    "avg_tps": round(avg_tps, 1),
-                    "total_completion_tokens": total_toks,
+                    "avg_tps": decode.tps,
+                    "total_completion_tokens": decode.tokens,
                     "wall_sec": round(time.perf_counter() - t_start, 1),
                     "details": details,
                 })
@@ -292,11 +235,13 @@ def run_gpqa(
         "total_runs": total_runs,
         "total": len(qs),
         "accuracy_pct": round(100.0 * total_passed / max(1, total_runs), 2),
+        "diagnostic_passed": diagnostic_passed,
+        "diagnostic_accuracy_pct": round(100.0 * diagnostic_passed / max(1, total_runs), 2),
         "per_seed_pct": [round(100.0 * sp / max(1, len(qs)), 2) for sp in seed_passed],
         "pass_at_k_pct": round(100.0 * pass_at_k / max(1, len(qs)), 2),
         "truncated_runs": truncated,
-        "avg_tps": round(total_toks / max(1e-6, total_gen_sec), 1),
-        "total_completion_tokens": total_toks,
+        "avg_tps": decode.tps,
+        "total_completion_tokens": decode.tokens,
         "wall_sec": round(wall, 1),
         "details": details,
     }
@@ -411,8 +356,7 @@ def run_lcb(
     passed = 0
     truncated = 0
     by_diff: Dict[str, List[int]] = {}
-    total_toks = 0
-    total_gen_sec = 0.0
+    decode = DecodeStats()
     details = []
     t_start = time.perf_counter()
 
@@ -455,19 +399,17 @@ def run_lcb(
             by_diff[diff][0] += 1
         if res["finish_reason"] == "length":
             truncated += 1
-        total_toks += res["completion_tokens"]
-        total_gen_sec += res["gen_sec"]
+        decode.add(res["completion_tokens"], res["gen_sec"])
         details.append({
             "idx": idx, "id": row["question_id"], "difficulty": diff,
             "ok": ok, "reason": reason, "n_tests": len(all_tests),
-            "tokens": res["completion_tokens"], "tps": round(res["tps"], 1),
+            "tokens": res["completion_tokens"], "tps": res["tps"],
             "finish": res["finish_reason"],
         })
         if (idx + 1) % 5 == 0 or idx + 1 == len(rows):
-            avg_tps = total_toks / max(1e-6, total_gen_sec)
             print(
                 f"  [LCB-v6] {idx+1:3d}/{len(rows)} | pass@1={passed}/{idx+1} ({100.0*passed/(idx+1):.1f}%) "
-                f"| trunc={truncated} | avg={avg_tps:.0f} tok/s | last={row['question_id']} ({diff}: {reason}, {res['completion_tokens']} tok)",
+                f"| trunc={truncated} | avg={decode.tps} tok/s | last={row['question_id']} ({diff}: {reason}, {res['completion_tokens']} tok)",
                 flush=True,
             )
             if checkpoint_fn is not None:
@@ -479,8 +421,8 @@ def run_lcb(
                     "pass1_pct": round(100.0 * passed / (idx + 1), 2),
                     "truncated_runs": truncated,
                     "by_difficulty": {k: {"passed": v[0], "total": v[1], "pct": round(100.0 * v[0] / max(1, v[1]), 1)} for k, v in by_diff.items()},
-                    "avg_tps": round(avg_tps, 1),
-                    "total_completion_tokens": total_toks,
+                    "avg_tps": decode.tps,
+                    "total_completion_tokens": decode.tokens,
                     "wall_sec": round(time.perf_counter() - t_start, 1),
                     "details": details,
                 })
@@ -493,8 +435,8 @@ def run_lcb(
         "pass1_pct": round(100.0 * passed / max(1, len(rows)), 2),
         "truncated_runs": truncated,
         "by_difficulty": {k: {"passed": v[0], "total": v[1], "pct": round(100.0 * v[0] / max(1, v[1]), 1)} for k, v in by_diff.items()},
-        "avg_tps": round(total_toks / max(1e-6, total_gen_sec), 1),
-        "total_completion_tokens": total_toks,
+        "avg_tps": decode.tps,
+        "total_completion_tokens": decode.tokens,
         "wall_sec": round(wall, 1),
         "details": details,
     }
@@ -547,24 +489,23 @@ def _norm_str(s: str) -> str:
 
 def _val_matches(pred: Any, allowed_list: List[Any]) -> bool:
     for exp in allowed_list:
-        if pred == exp:
-            return True
-        # Numeric float/int tolerance
-        if isinstance(pred, (int, float)) and isinstance(exp, (int, float)) and not isinstance(pred, bool) and not isinstance(exp, bool):
-            if math.isclose(float(pred), float(exp), rel_tol=1e-4, abs_tol=1e-4):
+        # Python container equality would silently equate true, 1 and 1.0.
+        if type(pred) is not type(exp):
+            continue
+        if isinstance(pred, list):
+            if len(pred) == len(exp) and all(_val_matches(p, [e]) for p, e in zip(pred, exp)):
                 return True
-        # String normalization (standard BFCL AST standardization)
-        if isinstance(pred, str) and isinstance(exp, str):
+        elif isinstance(pred, dict):
+            if pred.keys() == exp.keys() and all(_val_matches(pred[k], [exp[k]]) for k in pred):
+                return True
+        elif isinstance(pred, float):
+            if math.isfinite(pred) and math.isclose(pred, exp, rel_tol=1e-4, abs_tol=1e-4):
+                return True
+        elif isinstance(pred, str):
             if _norm_str(pred) == _norm_str(exp):
                 return True
-        # List comparison element-wise
-        if isinstance(pred, list) and isinstance(exp, list) and len(pred) == len(exp):
-            if all(_val_matches(p, [e]) for p, e in zip(pred, exp)):
-                return True
-        # Dict comparison
-        if isinstance(pred, dict) and isinstance(exp, dict) and set(pred.keys()) == set(exp.keys()):
-            if all(_val_matches(pred[k], [exp[k]]) for k in pred):
-                return True
+        elif pred == exp:
+            return True
     return False
 
 
@@ -601,7 +542,7 @@ def grade_bfcl_calls(tool_calls: List[Dict[str, Any]], ground_truth: Optional[Li
         name = fn.get("name", "")
         raw_args = fn.get("arguments", "{}")
         try:
-            args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
         except Exception:
             return False
         if not isinstance(args, dict):
@@ -647,8 +588,7 @@ def run_bfcl(
     cat_results: Dict[str, Any] = {}
     grand_passed = 0
     grand_total = 0
-    total_toks = 0
-    total_gen_sec = 0.0
+    decode = DecodeStats()
     t_start = time.perf_counter()
 
     for cname, qfile, afile, is_irrel in cats:
@@ -680,15 +620,12 @@ def run_bfcl(
                 top_k=top_k,
                 seed=base_seed + idx,
             )
-            ok = grade_bfcl_calls(res["tool_calls"], gt_map.get(row["id"]), is_irrel)
-            if ok:
+            if res["finish_reason"] != "length" and grade_bfcl_calls(res["tool_calls"], gt_map.get(row["id"]), is_irrel):
                 passed += 1
-            total_toks += res["completion_tokens"]
-            total_gen_sec += res["gen_sec"]
+            decode.add(res["completion_tokens"], res["gen_sec"])
             if (idx + 1) % 50 == 0 or idx + 1 == len(qrows):
-                avg_tps = total_toks / max(1e-6, total_gen_sec)
                 print(
-                    f"  [BFCL:{cname}] {idx+1:3d}/{len(qrows)} | acc={passed}/{idx+1} ({100.0*passed/(idx+1):.1f}%) | avg={avg_tps:.0f} tok/s",
+                    f"  [BFCL:{cname}] {idx+1:3d}/{len(qrows)} | acc={passed}/{idx+1} ({100.0*passed/(idx+1):.1f}%) | avg={decode.tps} tok/s",
                     flush=True,
                 )
 
@@ -707,8 +644,8 @@ def run_bfcl(
         "total": grand_total,
         "accuracy_pct": round(100.0 * grand_passed / max(1, grand_total), 2),
         "categories": cat_results,
-        "avg_tps": round(total_toks / max(1e-6, total_gen_sec), 1),
-        "total_completion_tokens": total_toks,
+        "avg_tps": decode.tps,
+        "total_completion_tokens": decode.tokens,
         "wall_sec": round(wall, 1),
     }
 
@@ -732,6 +669,9 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="Optional smoke-test item limit (0 = full benchmark)")
     ap.add_argument("--out", required=True, help="Output JSON path")
     args = ap.parse_args()
+    selected = [b.strip().lower() for b in args.benchmarks.split(",")]
+    if set(selected) - {"gpqa", "lcb", "bfcl"}:
+        ap.error("--benchmarks must be a nonempty comma-separated subset of gpqa,lcb,bfcl")
 
     if args.model == "auto":
         with urllib.request.urlopen(args.base_url.rstrip("/") + "/models", timeout=15) as r:
@@ -739,7 +679,6 @@ def main():
         args.model = (mdata.get("data") or [{}])[0].get("id") or "qwen4-35b-a3b"
         print(f"Auto-detected model ID: {args.model}", flush=True)
 
-    selected = [b.strip().lower() for b in args.benchmarks.split(",") if b.strip()]
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
@@ -813,7 +752,7 @@ def main():
     print(f"\n=== QUALITY SUITE COMPLETE ({args.label}) -> {out_p} ===", flush=True)
     for k, v in report["results"].items():
         metric = v.get("accuracy_pct", v.get("pass1_pct"))
-        print(f"  {k:20s}: {v['passed']}/{v['total']} ({metric}%) | {v['avg_tps']} tok/s | {v['wall_sec']}s", flush=True)
+        print(f"  {k:20s}: {v['passed']}/{v.get('total_runs', v['total'])} ({metric}%) | {v['avg_tps']} tok/s | {v['wall_sec']}s", flush=True)
 
 
 if __name__ == "__main__":
