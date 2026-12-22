@@ -4451,7 +4451,13 @@ int main(int argc, char** argv) {
             // PR #8/#6: on a cache hit only the unreused suffix is freshly prefilled.
             double pf_tps = (pf_s > 0.0) ? ((double)eng.pf_last_prefilled / pf_s) : 0.0;
             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
-            printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
+            // Positional fields stay first (older servers parse parts[1..4]); the
+            // trailing key=value tokens are per-request cache/timing truth for the
+            // server usage/timings (cache_n, cached_tokens, prompt_ms).
+            printf("DONE %zu %.1f %.1f %.3f reused=%llu prefilled=%llu prefill_ms=%.1f decode_ms=%.1f\n",
+                   out.size(), pf_tps, dec_tps, avg_acc,
+                   (unsigned long long)eng.pf_last_reused, (unsigned long long)eng.pf_last_prefilled,
+                   pf_s * 1000.0, dec_s * 1000.0);
             fflush(stdout);
         }
         return 0;

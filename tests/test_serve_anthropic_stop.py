@@ -17,6 +17,12 @@ def ids_utf8(text):
 
 TOOL = [501, *ids("<function=demo></function>"), 502]
 
+# The contract (docs/tool-call-contract.md): a captured block is structured into
+# tool_use only when the request declared that function. Tool-call tests
+# therefore declare `demo` in Anthropic tool format.
+ANTH_TOOLS = [{"name": "demo", "description": "d",
+               "input_schema": {"type": "object", "properties": {}}}]
+
 
 def make_ctx(stream_events):
     ctx = Mock(
@@ -52,7 +58,7 @@ def run_sync(chunks_events, stop_sequences):
     sent = []
     handler._send_json = lambda code, obj: sent.append((code, obj))
     make_handler(ctx)._handle_anthropic_messages(
-        handler, {"messages": [{"role": "user", "content": "hi"}],
+        handler, {"messages": [{"role": "user", "content": "hi"}], "tools": ANTH_TOOLS,
                   "max_tokens": 128, "stop_sequences": stop_sequences})
     return sent[0][1], closed
 
@@ -64,7 +70,7 @@ def run_stream(bursts, stop_sequences):
     handler._send_sse_event = Mock(side_effect=lambda name, obj: True)
     handler._peer_closed.return_value = False
     make_handler(ctx)._handle_anthropic_messages(
-        handler, {"messages": [{"role": "user", "content": "hi"}], "stream": True,
+        handler, {"messages": [{"role": "user", "content": "hi"}], "tools": ANTH_TOOLS, "stream": True,
                   "max_tokens": 128, "stop_sequences": stop_sequences})
     sent = handler._send_sse_event.call_args_list
     evts = [(c.args[0], c.args[1]) for c in sent]
@@ -216,6 +222,14 @@ class AnthropicStreamStopTests(unittest.TestCase):
         self.assertEqual(thinking, "STOP")
         self.assertEqual(text_of_stream(evts), "hi")
         self.assertEqual(message_delta(evts)["delta"]["stop_reason"], "end_turn")
+
+    def test_partial_stop_prefix_before_tool_stays_in_one_text_block(self):
+        evts, _ = run_stream([ids("okST"), TOOL], ["STOP"])
+        starts = [event[1]["content_block"]["type"] for event in evts if event[0] == "content_block_start"]
+        self.assertEqual(starts, ["text", "tool_use"])
+        self.assertEqual(text_of_stream(evts), "okST")
+        body, _ = run_sync([("tokens", ids("okST") + TOOL), ("done", {})], ["STOP"])
+        self.assertEqual(body["content"][0], {"type": "text", "text": "okST"})
 
     def test_stop_in_tool_args_stream_not_matched(self):
         tool = [501, *ids("<function=demo><parameter=x>STOP</parameter></function>"), 502]
