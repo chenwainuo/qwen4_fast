@@ -518,7 +518,7 @@ def normalize_messages_for_qwen4(messages: List[Dict[str, Any]]) -> List[Dict[st
                         fn["arguments"] = {}
                     else:
                         try:
-                            parsed = json.loads(s)
+                            parsed = _tool_json(s)
                             fn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
                         except Exception:
                             fn["arguments"] = {"raw": s}
@@ -531,10 +531,29 @@ def normalize_messages_for_qwen4(messages: List[Dict[str, Any]]) -> List[Dict[st
     return out
 
 
+def _finite_tool_number(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("non-finite tool argument")
+    return number
+
+
+def _tool_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate tool argument")
+    return obj
+
+
+def _tool_json(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_tool_object, parse_constant=_finite_tool_number,
+                      parse_float=_finite_tool_number)
+
+
 def coerce_param_value(raw_val: str, schema: Optional[Dict[str, Any]]) -> Any:
     """Coerce XML parameter string according to the declared tool JSON schema when present."""
     val = raw_val
-    ptype = (schema or {}).get("type")
+    ptype = schema.get("type") if isinstance(schema, dict) else None
     if ptype == "string":
         return val
     stripped = val.strip()
@@ -543,33 +562,35 @@ def coerce_param_value(raw_val: str, schema: Optional[Dict[str, Any]]) -> Any:
             return True
         if stripped.lower() == "false":
             return False
+        raise ValueError("non-boolean tool argument")
     if ptype == "integer":
         try:
             return int(stripped)
         except ValueError:
             pass
-    if ptype == "number":
-        try:
-            parsed = json.loads(stripped)
-            if isinstance(parsed, (int, float)) and not isinstance(parsed, bool):
-                return parsed
-        except Exception:
+    try:
+        parsed = _tool_json(stripped)
+    except json.JSONDecodeError:
+        # XML also permits ordinary text and numbers such as .5 or +1.
+        if ptype == "number":
             try:
-                return float(stripped)
+                number = float(stripped)
             except ValueError:
-                pass
-    if ptype in ("array", "object") or ptype is None:
-        if stripped and stripped[0] in "[{\"0123456789-tfn":
-            try:
-                parsed = json.loads(stripped)
-                if ptype is None and isinstance(parsed, (dict, list, bool, int, float)):
-                    return parsed
-                if ptype == "array" and isinstance(parsed, list):
-                    return parsed
-                if ptype == "object" and isinstance(parsed, dict):
-                    return parsed
-            except Exception:
-                pass
+                return val
+            if not math.isfinite(number):
+                raise ValueError("non-finite tool argument")
+            return number
+        if ptype in ("object", "array"):
+            raise ValueError("unparseable container tool argument")
+        return val
+    if ptype is None and isinstance(parsed, (dict, list, bool, int, float)):
+        return parsed
+    if ptype == "number" and type(parsed) in (int, float):
+        return parsed
+    if (ptype == "array" and isinstance(parsed, list)) or (ptype == "object" and isinstance(parsed, dict)):
+        return parsed
+    if ptype in ("object", "array"):
+        raise ValueError("tool argument does not match declared container type")
     return val
 
 
@@ -584,7 +605,7 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
     for t in (tools or []):
         fn = t.get("function") if isinstance(t, dict) and "function" in t else t
         if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn.get("name"):
-            params = fn.get("parameters") or {}
+            params = fn.get("parameters") or fn.get("input_schema") or {}
             props = params.get("properties") if isinstance(params, dict) else {}
             prop_schemas[fn["name"]] = props if isinstance(props, dict) else {}
 
@@ -595,6 +616,11 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
     if m_fn:
         fn_name = m_fn.group(1).strip()
         fn_body = m_fn.group(2)
+        # Reject unbalanced parameter markers (e.g. a nested <parameter=...
+        # with a single closing tag): malformed model output must stay raw
+        # text, not become a structured call with a garbage value.
+        if fn_body.count('<parameter=') != fn_body.count('</parameter>'):
+            return None
         fn_props = prop_schemas.get(fn_name, {})
         args: Dict[str, Any] = {}
         pos = 0
@@ -602,8 +628,12 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
             if fn_body[pos:pm.start()].strip():
                 return None
             k = pm.group(1).strip()
-            v = pm.group(2)
-            args[k] = coerce_param_value(v, fn_props.get(k))
+            if k in args:
+                return None
+            try:
+                args[k] = coerce_param_value(pm.group(2), fn_props.get(k))
+            except (ValueError, RecursionError):
+                return None
             pos = pm.end()
         if fn_body[pos:].strip():
             return None
@@ -618,11 +648,11 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
 
     # Fallback JSON format: {"name": "...", "arguments": {...}}
     try:
-        obj = json.loads(text)
+        obj = _tool_json(text)
         if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"]:
             args = obj.get("arguments", {})
             if isinstance(args, str):
-                if not isinstance(json.loads(args), dict):
+                if not isinstance(_tool_json(args), dict):
                     return None
             elif isinstance(args, dict):
                 args = json.dumps(args, ensure_ascii=False)
