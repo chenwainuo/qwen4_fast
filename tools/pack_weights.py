@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import struct
+import tempfile
 import time
 import numpy as np
 import torch
@@ -39,9 +40,21 @@ class Q4BWriter:
     def __init__(self, out_path: str):
         self.out_path = out_path
         self.entries = []
-        self.f_out = open(out_path, "wb")
+        self._done = False
+        # Write to a sibling temp file and publish atomically on finalize, so a
+        # missing tensor / OOM / interrupt never truncates an existing model.
+        d = os.path.dirname(os.path.abspath(out_path)) or "."
+        fd, self.tmp_path = tempfile.mkstemp(prefix=".q4b_", suffix=".tmp", dir=d)
+        self.f_out = os.fdopen(fd, "wb")
         self.f_out.write(b"\x00" * self.HEADER_RESERVE)
         self.cur_off = 0
+
+    def __del__(self):
+        if not getattr(self, "_done", True):
+            try:
+                os.unlink(self.tmp_path)
+            except OSError:
+                pass
 
     def add_tensor(self, name: str, t: torch.Tensor):
         t = t.contiguous().cpu()
@@ -59,7 +72,9 @@ class Q4BWriter:
     def finalize(self):
         n = len(self.entries)
         hdr_size = 32 + n * 184
-        assert hdr_size <= self.HEADER_RESERVE, f"Header overflow: {hdr_size} > {self.HEADER_RESERVE}"
+        # Explicit checks (not assert) so -O cannot strip the format guards.
+        if hdr_size > self.HEADER_RESERVE:
+            raise ValueError(f"Header overflow: {hdr_size} > {self.HEADER_RESERVE}")
         data_start = self.HEADER_RESERVE
         total_size = data_start + self.cur_off
 
@@ -67,12 +82,17 @@ class Q4BWriter:
         self.f_out.write(struct.pack("<QIIQQ", Q4B_MAGIC, Q4B_VERSION, n, data_start, total_size))
         for name, rel_off, nbytes, dcode, shape in self.entries:
             nb = name.encode("ascii")
-            assert len(nb) < 128, f"Tensor name too long: {name}"
+            if len(nb) >= 128:
+                raise ValueError(f"Tensor name too long: {name}")
             nb = nb + b"\x00" * (128 - len(nb))
             s4 = (shape + [0, 0, 0, 0])[:4]
             self.f_out.write(nb)
             self.f_out.write(struct.pack("<QQII4q", data_start + rel_off, nbytes, dcode, len(shape), *s4))
+        self.f_out.flush()
+        os.fsync(self.f_out.fileno())
         self.f_out.close()
+        os.replace(self.tmp_path, self.out_path)
+        self._done = True
         print(f"Wrote {self.out_path}: {n} tensors, {total_size / 1e9:.3f} GB", flush=True)
 
 
