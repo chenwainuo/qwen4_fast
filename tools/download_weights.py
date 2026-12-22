@@ -215,6 +215,35 @@ def _hf_base() -> str:
     return (os.environ.get("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Drop Authorization when a redirect crosses to a different origin.
+
+    urllib's default handler copies the Authorization header to the redirect
+    target, which would leak the HF token to a CDN or third-party host. Signed
+    CDN URLs do not need the bearer token, so stripping it on cross-origin
+    redirects is safe and keeps normal downloads working.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        newreq = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if newreq is not None:
+            old = urllib.parse.urlsplit(req.full_url)
+            new = urllib.parse.urlsplit(newurl)
+            if (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port):
+                newreq.remove_header("Authorization")
+        return newreq
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
+# Route the stdlib urlopen through the safe redirect handler so existing
+# callers keep working while cross-origin redirects no longer carry the token.
+urllib.request.install_opener(_SAFE_OPENER)
+
+
+def _urlopen(req, timeout):
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def fetch_remote_file_list(repo_id: str, track: str) -> List[Tuple[str, int]]:
     """Query Hugging Face tree/model API for exact relative paths and byte sizes."""
     if track == "ud_iq4_xs":
