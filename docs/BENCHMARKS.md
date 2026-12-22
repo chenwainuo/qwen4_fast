@@ -198,7 +198,9 @@ Covers algorithmic Python coding + `<|thought|>`, multi-turn XML tool calling, C
 
 ## 5. Non-Saturated Quality Benchmarks (`GPQA Diamond · LiveCodeBench v6 · BFCL v3`)
 
-Evaluated end-to-end against `tools/serve.py` (`/v1/chat/completions`) using [`tools/eval_quality_suite.py`](../tools/eval_quality_suite.py) on `1× RTX 5090` (`NVFP4+MXFP6 --fp6`, greedy `temp=0`, strict `8,192`-token cap, `reasoning_effort=high` on GPQA/LCB and `low` on BFCL). Raw per-item receipts: [`benchmarks/quality/rtx5090_fp6_quality.json`](../benchmarks/quality/rtx5090_fp6_quality.json).
+These historical runs used [the quality suite](../tools/eval_quality_suite.py) against `/v1/chat/completions` on one RTX 5090. The [32K sampled GPQA run](../benchmarks/quality/rtx5090_fp6_gpqa198_32k.json) used a separate protocol from the [8K greedy GPQA, LiveCodeBench and BFCL run](../benchmarks/quality/rtx5090_fp6_quality.json). The latter used high reasoning effort for GPQA and LiveCodeBench and low effort for BFCL.
+
+The historical GPQA grader could extract a choice from reasoning when the final answer was missing. The sampled and greedy receipts respectively include four and seven correct results marked `length`. They do not identify the source of those choices. The table preserves the original scores. Use the same grading protocol for both sides of any new comparison.
 
 > **Qwen4 Official Sampled Protocol (`32K` budget, `GEN_S` speculative sampling):** Enabled by v0.3.0 exact speculative sampling (`csrc/sampling.cuh`, `temp=1.0, top_p=0.95, top_k=20`, `max_tokens=32768`, `avg@1`), flagship RTX 5090 `--fp6` jumped from `75.3%` (strict `8K` greedy cap) to **`84.34%` (`167/198`)** overall and **`91.57%` (`163/178`)** on non-truncated answers across `1,420,931` completion tokens at **`411.1 tok/s` weighted avg (`533.4 tok/s` median · `739.7 tok/s` p90 · `907.8 tok/s` peak)** (`benchmarks/quality/rtx5090_fp6_gpqa198_32k.json`). Qwen's published BF16 reference (`86.9%`) uses a `64K` `avg@4` budget (20/198 questions still hit our `32K` cap).
 

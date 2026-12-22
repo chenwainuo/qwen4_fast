@@ -18,7 +18,7 @@ with real pytest / Python unit tests:
                               per-problem wall-clock timeline & sandboxed unit-test grading
                               (~45-95s on RTX 3090).
 
-Zero heavy runtime dependencies (Python stdlib only).
+Executing generated Python requires Linux bubblewrap and system Python 3.
 """
 from __future__ import annotations
 
@@ -26,7 +26,6 @@ import argparse
 import gzip
 import hashlib
 import json
-import multiprocessing
 import os
 import py_compile
 import re
@@ -36,8 +35,15 @@ import sys
 import tempfile
 import time
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
+
+if __package__:
+    from .eval_sandbox import check_humaneval_solution, run_python
+    from .eval_stream import iter_chat_stream
+else:
+    from eval_sandbox import check_humaneval_solution, run_python
+    from eval_stream import iter_chat_stream
 
 
 DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.home() / ".cache" / "qwen4_eval")
@@ -693,12 +699,16 @@ def extract_and_verify_project(
     extra_regression_code: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extract `=== FILE: path ===` python blocks, compile-check them, and execute all `test_*` functions."""
+    if sys.platform != "linux":
+        raise RuntimeError("Generated-project grading requires Linux bubblewrap")
     files: Dict[str, str] = {}
     for m in FILE_BLOCK_RE.finditer(full_text):
-        rel = (m.group(1) or m.group(2) or "").strip().lstrip("/")
-        if not rel or ".." in Path(rel).parts:
+        rel = (m.group(1) or m.group(2) or "").strip()
+        path = Path(rel)
+        if (not path.parts or path.is_absolute() or PureWindowsPath(rel).drive
+                or ".." in path.parts or "\\" in rel or "\x00" in rel):
             continue
-        files[rel] = m.group(3)
+        files[path.as_posix()] = m.group(3)
 
     if not files:
         return {
@@ -736,8 +746,8 @@ def extract_and_verify_project(
         def run_test_file(tf_path: Path, timeout_s: float = 30.0) -> Tuple[int, int, List[str]]:
             runner_code = f'''
 import importlib.util, inspect, sys, traceback
-sys.path.insert(0, {str(root)!r})
-spec = importlib.util.spec_from_file_location("mod_under_test", {str(tf_path)!r})
+sys.path.insert(0, '/inputs')
+spec = importlib.util.spec_from_file_location("mod_under_test", {str(Path('/inputs') / tf_path.relative_to(root))!r})
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 passed = 0
@@ -759,18 +769,19 @@ import json
 print("RESULT_JSON:" + json.dumps({{"passed": passed, "total": total, "errors": errs[:10]}}))
 '''
             try:
-                proc = subprocess.run(
-                    [sys.executable, "-c", runner_code],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                )
-                for line in reversed(proc.stdout.splitlines()):
+                rc, stdout = run_python(runner_code, timeout=timeout_s, files=root)
+                # A nonzero child exit invalidates any RESULT_JSON it printed:
+                # a crashed/forged runner must not contribute passing tests.
+                if rc != 0:
+                    return 0, 0, [f"runner_exit={rc}: {stdout[-400:]}"]
+                for line in reversed(stdout.splitlines()):
                     if line.startswith("RESULT_JSON:"):
                         obj = json.loads(line[len("RESULT_JSON:"):])
-                        return int(obj["passed"]), int(obj["total"]), list(obj["errors"])
-                return 0, 0, [f"runner_exit={proc.returncode}: {(proc.stderr or proc.stdout)[-400:]}"]
+                        passed, total = int(obj["passed"]), int(obj["total"])
+                        if not (0 <= passed <= total):
+                            return 0, 0, [f"invalid RESULT_JSON counts: {obj}"]
+                        return passed, total, list(obj["errors"])
+                return 0, 0, [f"runner_exit={rc}: no RESULT_JSON: {stdout[-400:]}"]
             except subprocess.TimeoutExpired:
                 return 0, 0, [f"timeout>{timeout_s}s"]
 
@@ -953,22 +964,19 @@ def stream_chat_trace(
     usage: Dict[str, Any] = {}
     finish_reason: Optional[str] = None
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        for raw in resp:
-            if not raw.startswith(b"data:"):
-                continue
-            payload = raw[5:].strip()
-            if payload == b"[DONE]":
-                break
-            ev = json.loads(payload.decode("utf-8", errors="replace"))
+        for ev in iter_chat_stream(resp):
             if isinstance(ev.get("usage"), dict):
                 usage = ev["usage"]
             for ch in ev.get("choices") or []:
                 if ch.get("finish_reason"):
                     finish_reason = ch["finish_reason"]
                 d = ch.get("delta") or {}
-                txt = d.get("content") or d.get("reasoning_content") or d.get("reasoning") or ""
+                # Only visible output may be graded as a submitted solution.
+                txt = d.get("content") or ""
                 if txt:
                     events.append((round(time.monotonic() - t0, 5), txt))
+    if "prompt_tokens" not in usage or "completion_tokens" not in usage:
+        raise ValueError("Benchmark stream omitted token usage; throughput cannot be calculated")
     t_end = round(time.monotonic() - t0, 5)
     full_text = "".join(e[1] for e in events)
     ttft = events[0][0] if events else t_end
@@ -1004,43 +1012,6 @@ def load_humaneval() -> List[Dict[str, Any]]:
     rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
     cache_file.write_text(json.dumps(rows), encoding="utf-8")
     return rows
-
-
-def _exec_worker(code_str: str, result_q: Any) -> None:
-    try:
-        ns: Dict[str, Any] = {}
-        exec(code_str, ns, ns)
-        result_q.put((True, ""))
-    except Exception as exc:
-        result_q.put((False, f"{type(exc).__name__}: {exc}"))
-
-
-def check_humaneval_solution(prompt_code: str, completion_text: str, test_code: str, entry_point: str, timeout_s: float = 5.0) -> Tuple[bool, str]:
-    text = completion_text
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
-    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL)
-    body = m.group(1) if m else text.split("```")[0]
-    if re.search(rf"^\s*def\s+{re.escape(entry_point)}\b", body, re.MULTILINE):
-        full_prog = prompt_code + "\n" + body + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-    else:
-        lines = body.splitlines()
-        while lines and not lines[0].strip():
-            lines.pop(0)
-        if lines and not lines[0].startswith((" ", "\t")):
-            lines = ["    " + ln if ln.strip() else ln for ln in lines]
-        full_prog = prompt_code + "\n".join(lines) + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-    q: Any = multiprocessing.Queue()
-    proc = multiprocessing.Process(target=_exec_worker, args=(full_prog, q))
-    proc.start()
-    proc.join(timeout_s)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join(1.0)
-        return False, "Timeout"
-    if not q.empty():
-        return q.get()
-    return False, "NoResult"
 
 
 def run_humaneval_timed(base_url: str, api_key: str, model_id: str, max_tokens: int = 512) -> Dict[str, Any]:
@@ -1118,10 +1089,12 @@ def main() -> None:
     ap.add_argument("--tasks", default="1,2,3", help="Comma-separated tasks to run (1,2,3)")
     args = ap.parse_args()
 
+    want = {x.strip() for x in args.tasks.split(",") if x.strip()}
+    if not want or not want <= {"1", "2", "3"}:
+        ap.error("--tasks must select one or more of 1,2,3")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     model_id = get_first_model_id(args.url, args.api_key)
-    want = {x.strip() for x in args.tasks.split(",") if x.strip()}
     print(f"[{args.label}] url={args.url} model={model_id} tasks={sorted(want)}", flush=True)
 
     summary: Dict[str, Any] = {

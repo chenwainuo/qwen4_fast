@@ -88,6 +88,17 @@ class LongctxParityTests(unittest.TestCase):
         self.assertIn("Needle: 1/1", out)
         self.assertIn("DFlash2 Dec", out)
 
+    def test_passkey_inside_larger_number_fails(self):
+        wrong = list(map(ord, '1' + PASSKEY + '2'))
+        code, out = run_longctx('both', wrong, wrong)
+        self.assertNotEqual(code, 0)
+        self.assertIn('NEEDLE MISS', out)
+
+    def test_empty_lengths_do_not_pass(self):
+        with patch.object(sys, 'argv', ['eval_longctx.py', '--lengths', ',']), self.assertRaises(SystemExit) as exc:
+            eval_longctx.main()
+        self.assertNotEqual(exc.exception.code, 0)
+
     def test_both_token_mismatch_fails(self):
         bad = GOOD[:-1] + [999]
         code, out = run_longctx("both", GOOD, bad)
