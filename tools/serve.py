@@ -2276,6 +2276,16 @@ def make_handler(ctx: ServerContext):
             except ValueError:
                 return None
 
+        def _read_exactly(self, n: int) -> bytes:
+            """Read exactly n body bytes. A short read (peer EOF mid-frame) is
+            an incomplete request, not a valid smaller body; reject it so a
+            truncated frame cannot be parsed as a complete JSON request."""
+            buf = self.rfile.read(n)
+            if len(buf) != n:
+                self.close_connection = True
+                raise ValueError("incomplete request body")
+            return buf
+
         def _framing_reject(self, message: str) -> bool:
             """Reject (and close) a request whose body framing we do not
             decode: any Transfer-Encoding, or an invalid/duplicate/
@@ -2315,13 +2325,16 @@ def make_handler(ctx: ServerContext):
             self.end_headers()
 
         def _handle_show(self) -> None:
+            if self._framing_reject("Invalid or unsupported request framing"):
+                return
             if not self._check_auth():
                 return
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
+                clen = self._content_length() or 0
                 if clen < 0 or clen > SHOW_MAX_BODY_BYTES:
+                    self.close_connection = True
                     raise ValueError("body too large")
-                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                body = json.loads(self._read_exactly(clen).decode("utf-8"))
                 if not isinstance(body, dict):
                     raise ValueError("body must be a JSON object")
                 name = body.get("model", body.get("name"))
@@ -2458,7 +2471,7 @@ def make_handler(ctx: ServerContext):
                 self._send_json(413, {"error": {"message": "Request body too large", "type": "invalid_request_error"}})
                 return
             try:
-                raw_body = self.rfile.read(clen)
+                raw_body = self._read_exactly(clen)
                 body = json.loads(raw_body.decode("utf-8"))
             except Exception as e:
                 self._send_json(400, {"error": {"message": f"Invalid JSON body: {e}", "type": "invalid_request_error"}})
@@ -2556,7 +2569,7 @@ def make_handler(ctx: ServerContext):
                     self.close_connection = True
                     self._send_json(413, {"error": {"message": "Request body too large", "type": "invalid_request_error"}})
                     return
-                body = json.loads(self.rfile.read(clen).decode("utf-8") or "{}")
+                body = json.loads(self._read_exactly(clen).decode("utf-8") or "{}")
                 if not isinstance(body, dict):
                     raise ValueError("body must be a JSON object")
             except Exception as e:
