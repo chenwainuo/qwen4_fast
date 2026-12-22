@@ -226,7 +226,7 @@ Evaluated end-to-end against `tools/serve.py` (`/v1/chat/completions`) using [`t
 
 ### RTX 5090 (`32 GiB`, Blackwell `sm_120a` · Wave 23.4 `cuBLASLt` + `W4A8`/`W4A4` Prefill, `400 W` Host Cap)
 
-Measured back-to-back on the exact same `400 W`-capped RTX 5090 host (`-30%` below stock 575 W TDP; `cuBLASLt` MXFP8-VEC32/NVFP4-VEC16 + 128-token double-buffered `W4A8` MXFP8-TC MoE default + SMEM-staged GDN WY v3 + fused Combine+Norm v2, `STACK: 0`). Full receipts & Gate A/B logs: [`benchmarks/rtx5090_prefill_w23/SUMMARY.md`](../benchmarks/rtx5090_prefill_w23/SUMMARY.md).
+Measured back-to-back on the exact same `400 W`-capped RTX 5090 host (`-30%` below stock 575 W TDP; `cuBLASLt` MXFP8-VEC32/NVFP4-VEC16 + 128-token double-buffered `W4A8` MXFP8-TC MoE default + SMEM-staged GDN WY v3 + fused Combine+Norm v2, `STACK: 0` on the MoE/GDN hot kernels; QSA sparse-attention kernels use stack — see the spill audit above). Full receipts & Gate A/B logs: [`benchmarks/rtx5090_prefill_w23/SUMMARY.md`](../benchmarks/rtx5090_prefill_w23/SUMMARY.md).
 
 | Filled Context | `--fp6` Baseline (`--no-w23-pf`) | `--fp6` Wave 23.4 (`W4A8` Default) | `--fp4` Baseline (`--no-w23-pf`) | `--fp4` Wave 23.4 (`W4A8` Default) | `--fp4 --pf-moe-w4a4` (Opt-in Turbo) |
 |---:|---:|---:|---:|---:|---:|
@@ -244,13 +244,15 @@ Measured back-to-back on the exact same `400 W`-capped RTX 5090 host (`-30%` bel
 
 | Filled Context | KV Precision & VRAM | Prefill | Raw Decode | DFlash2 Decode | Parity (`0`-Diff) | 50% Needle |
 |---:|---|---:|---:|---:|:---:|:---:|
-| `2,048` (`2K`) | BF16 KV (`26.5 GiB`) | `18,702 tok/s` | `375.1 tok/s` | **761.0 tok/s** (`3.73×`) | `128/128` | PASS |
-| `8,192` (`8K`) | BF16 KV (`26.5 GiB`) | `16,097 tok/s` | `362.2 tok/s` | **693.4 tok/s** (`3.53×`) | `128/128` | PASS |
-| `36,000` (`36K`) | FP8 KV + QSA-Top2048 (`27.9 GiB`) | `15,242 tok/s` | `313.1 tok/s` | **844.2 tok/s** (`4.69×`) | `512/512` | PASS |
-| `127,251` (`128K`) | FP8 KV + QSA-Top2048 (`27.9 GiB`) | `14,259 tok/s` | `307.7 tok/s` | **814.5 tok/s** (`4.53×`) | `512/512` | PASS |
-| `260,000` (`256K`) | FP8 KV + QSA-Top2048 (`27.9 GiB`) | `13,577 tok/s` | `302.0 tok/s` | **594.9 tok/s** (`3.53×`) | `128/128` | PASS |
-| `524,288` (`512K`) | FP8 KV + QSA-Top2048 (`30.5 GiB`) | `11,939 tok/s` | `283.3 tok/s` | **561.4 tok/s** (`3.62×`) | `128/128` | PASS |
-| `1,000,000` (`1M`) | INT4 KV + QSA-Top2048 (`31.0 GiB`) | `9,027 tok/s` | `199.9 tok/s` | **430.8 tok/s** (`3.05×`) | `128/128` | PASS |
+| `2,048` (`2K`) | BF16 KV (`26.5 GiB`) | `18,702 tok/s` | `375.1 tok/s` | **761.0 tok/s** (accept 3.73) | `128/128` | PASS |
+| `8,192` (`8K`) | BF16 KV (`26.5 GiB`) | `16,097 tok/s` | `362.2 tok/s` | **693.4 tok/s** (accept 3.53) | `128/128` | PASS |
+| `36,000` (`36K`) | FP8 KV + QSA-Top2048 (`27.9 GiB`) | `15,242 tok/s` | `313.1 tok/s` | **844.2 tok/s** (accept 4.69) | `512/512` | PASS |
+| `127,251` (`128K`) | FP8 KV + QSA-Top2048 (`27.9 GiB`) | `14,259 tok/s` | `307.7 tok/s` | **814.5 tok/s** (accept 4.53) | `512/512` | PASS |
+| `260,000` (`256K`) | FP8 KV + QSA-Top2048 (`27.9 GiB`) | `13,577 tok/s` | `302.0 tok/s` | **594.9 tok/s** (accept 3.53) | `128/128` | PASS |
+| `524,288` (`512K`) | FP8 KV + QSA-Top2048 (`30.5 GiB`) | `11,939 tok/s` | `283.3 tok/s` | **561.4 tok/s** (accept 3.62) | `128/128` | PASS |
+| `1,000,000` (`1M`) | INT4 KV + QSA-Top2048 (`31.0 GiB`) | `9,027 tok/s` | `199.9 tok/s` | **430.8 tok/s** (accept 3.05) | `128/128` | PASS |
+
+*The parenthetical is the average speculative acceptance length (`avg_accept`), not a speedup. The decode speedup is DFlash2 ÷ Raw Decode (e.g. 2K: 761.0 ÷ 375.1 ≈ 2.03×).*
 
 ### RTX 3090 (`24 GiB`, `sm_86`, 100% Experts in VRAM · `qwen4_fast_iq` Wave 4.7)
 
