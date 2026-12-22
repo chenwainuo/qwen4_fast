@@ -1,6 +1,7 @@
 import io
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from tools import serve
@@ -47,6 +48,7 @@ def raw(ctx, request: bytes):
     wire = io.BytesIO()
     handler_cls = serve.make_handler(ctx)
     h = handler_cls.__new__(handler_cls)
+    h.server = SimpleNamespace(server_port=80)
     h.client_address = ("127.0.0.1", 12345)
     h.rfile = io.BytesIO(request)
     h.wfile = wire
@@ -62,7 +64,7 @@ def raw(ctx, request: bytes):
 
 def post(ctx, path, body=None, raw_body=None):
     data = raw_body if raw_body is not None else json.dumps(body).encode()
-    req = f"POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
+    req = f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
     return raw(ctx, req)
 
 

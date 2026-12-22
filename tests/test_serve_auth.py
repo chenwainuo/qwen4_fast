@@ -52,6 +52,9 @@ class BindValidationTests(unittest.TestCase):
         with patch.object(socket, "gethostbyname", return_value="192.0.2.1"):
             self.check_startup(["--host", "localhost"], {})
 
+    def test_ipv6_loopback(self):
+        self.check_startup(["--host", "::1"], {}, "::1")
+
     def test_external_and_unproven_bindings_require_key(self):
         for host in ("0.0.0.0", "192.0.2.1", ""):
             with self.subTest(host=host):
@@ -72,6 +75,7 @@ class RequestAuthTests(unittest.TestCase):
         handler_cls = serve.make_handler(ctx)
         ctx.vision_enabled = vision
         handler = handler_cls.__new__(handler_cls)
+        handler.server = SimpleNamespace(server_port=80)
         handler.client_address = (address, 12345)
         handler.rfile = io.BytesIO(request)
         handler.wfile = wire
@@ -80,14 +84,24 @@ class RequestAuthTests(unittest.TestCase):
         return wire.getvalue()
 
     def status(self, address, key, headers=b""):
-        request = b"GET /v1/models HTTP/1.1\r\nHost: test\r\nConnection: close\r\n" + headers + b"\r\n"
+        request = b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + headers + b"\r\n"
         return int(self.response(address, key, request).split()[1])
+
+    def test_loopback_exemption_checks_host_and_port(self):
+        def status(headers):
+            request = b"GET /v1/models HTTP/1.1\r\nConnection: close\r\nHost: " + headers + b"\r\n\r\n"
+            return int(self.response("127.0.0.1", "secret", request).split()[1])
+        for host in (b"external.invalid", b"external.invalid\r\nOrigin: http://external.invalid",
+                     b"localhost:81", b"localhost\r\nHost: external.invalid"):
+            self.assertEqual(status(host), 401)
+        self.assertEqual(status(b"[::1]:80"), 200)
+        self.assertEqual(status(b"external.invalid\r\nAuthorization: Bearer secret"), 200)
 
     def test_rejected_post_does_not_parse_body_as_next_request(self):
         body = b'{"name":"qwen4-35b-a3b"}'
         for path, status in (("/missing", 404), ("/api/show", 401), ("/v1/responses", 401)):
             with self.subTest(path=path):
-                request = f"POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {len(body)}\r\n\r\n"
+                request = f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(body)}\r\n\r\n"
                 wire = self.response("192.0.2.34", "fake-key", request.encode() + body)
                 self.assertEqual(int(wire.split()[1]), status)
                 self.assertNotIn(b"Bad request syntax", wire)
@@ -129,7 +143,7 @@ class RequestAuthTests(unittest.TestCase):
         raw = b""
         if body is not None:
             raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-        request = (f"{method} {path} HTTP/1.1\r\nHost: test\r\n"
+        request = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n"
                    f"Content-Length: {len(raw)}\r\n").encode() + headers + b"\r\n" + raw
         wire = self.response(address, key, request, model_id, vision, effort)
         head, _, payload = wire.partition(b"\r\n\r\n")

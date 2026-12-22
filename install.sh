@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # True 1-line installer for qwen4_fast + OpenCode (Linux CUDA + macOS Apple Silicon Metal):
-#   curl -fsSL https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/skygunner/qwen4_fast/main/install.sh | bash
 # Wrapped in main() so piped `curl | bash` is truncation-safe.
 
 main() {
   set -euo pipefail
 
-  local repo_url="${QWEN4_REPO_URL:-https://github.com/chenwainuo/qwen4_fast.git}"
+  local repo_url="${QWEN4_REPO_URL:-https://github.com/${QWEN4_REPO_OWNER:-skygunner}/${QWEN4_REPO_NAME:-qwen4_fast}.git}"
   local install_dir="${QWEN4_DIR:-${HOME}/qwen4_fast}"
 
   echo ""

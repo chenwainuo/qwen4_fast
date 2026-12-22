@@ -13,7 +13,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
-REPO_OWNER="${QWEN4_REPO_OWNER:-chenwainuo}"
+REPO_OWNER="${QWEN4_REPO_OWNER:-skygunner}"
 REPO_NAME="${QWEN4_REPO_NAME:-qwen4_fast}"
 STATE_FILE="${HOME}/.qwen4_fast/state.json"
 HF_REPO="${QWEN4_HF_REPO:-chenwainuo/Qwen4-35B-A3B-qwen4_fast}"
@@ -123,7 +123,7 @@ setup_python_env() {
 # Helpers: Release tag state, SHA-256 verification & atomic swap (.prev backup)
 # ----------------------------------------------------------------------------
 read_state_binary_tag() {
-  python3 - "${STATE_FILE}" <<'PY'
+  python3 - "${STATE_FILE}" "${REPO_OWNER}/${REPO_NAME}" <<'PY'
 import json, sys
 from pathlib import Path
 p = Path(sys.argv[1])
@@ -131,7 +131,7 @@ if not p.exists():
     sys.exit(0)
 try:
     d = json.loads(p.read_text(encoding="utf-8"))
-    if isinstance(d, dict):
+    if isinstance(d, dict) and d.get("binary_release_repo") == sys.argv[2]:
         val = d.get("binary_release_tag") or d.get("engine_version") or ""
         if isinstance(val, str):
             print(val.strip())
@@ -142,8 +142,8 @@ PY
 
 write_state_binary_tag() {
   local tag="$1"
-  python3 - "${STATE_FILE}" "${tag}" <<'PY'
-import json, os, sys
+  python3 - "${STATE_FILE}" "${tag}" "${REPO_OWNER}/${REPO_NAME}" <<'PY'
+import json, os, sys, tempfile
 from pathlib import Path
 p = Path(sys.argv[1])
 tag = sys.argv[2]
@@ -157,8 +157,10 @@ if p.exists():
     except Exception:
         data = {}
 data["binary_release_tag"] = tag
-tmp = p.with_name(p.name + ".tmp")
-tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+data["binary_release_repo"] = sys.argv[3]
+with tempfile.NamedTemporaryFile("w", dir=p.parent, encoding="utf-8", delete=False) as f:
+    tmp = f.name
+    f.write(json.dumps(data, indent=2) + "\n")
 os.replace(tmp, p)
 PY
 }
@@ -224,10 +226,6 @@ verify_release_sha256() {
   http_code=$(curl -sSL --retry 2 --retry-delay 1 --connect-timeout 5 --max-time 20 \
     -o "${sums_file}" -w '%{http_code}' "${sums_url}" 2>/dev/null || echo "000")
 
-  if [[ "${http_code}" == "404" ]]; then
-    echo "  ⚠ Warning: release ${tag:-latest} lacks SHA256SUMS.txt (older release); skipping SHA-256 verification." >&2
-    return 0
-  fi
   if [[ "${http_code}" != "200" ]]; then
     echo "ERROR: Failed to fetch SHA256SUMS.txt from ${sums_url} (HTTP ${http_code}). Refusing unverified binary." >&2
     exit 1

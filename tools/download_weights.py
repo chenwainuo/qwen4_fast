@@ -6,7 +6,7 @@ Features:
   - Machine-wide shared cache (~/.qwen4_fast/models) that ALSO auto-detects and reuses
     existing legacy downloads (./models, ~/qwen4_fast/models) so re-running or re-cloning
     NEVER downloads the 27-45 GB weights twice.
-  - Instant (<5 ms, offline-safe) verification via <track>/.complete.json byte-size manifest.
+  - Offline size probe for --resolve-only and content digest checks during installation.
   - Preflight checks BEFORE byte 1: free disk space (+2 GiB margin) and host/WSL2 RAM.
   - Pure-stdlib resumable HTTP download with 4-connection byte-range parallelism for large
     files (>64 MiB), atomic .part -> final rename, and a single clean aggregate progress bar
@@ -18,6 +18,9 @@ import argparse
 import concurrent.futures
 import fnmatch
 import json
+import hashlib
+import re
+import tempfile
 import os
 import platform
 import shutil
@@ -215,7 +218,7 @@ def _hf_base() -> str:
     return (os.environ.get("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
 
 
-def fetch_remote_file_list(repo_id: str, track: str) -> List[Tuple[str, int]]:
+def fetch_remote_file_list(repo_id: str, track: str) -> Tuple[str, List[Tuple[str, int, str]]]:
     """Query Hugging Face tree/model API for exact relative paths and byte sizes."""
     if track == "ud_iq4_xs":
         patterns = [
@@ -231,26 +234,40 @@ def fetch_remote_file_list(repo_id: str, track: str) -> List[Tuple[str, int]]:
     req = urllib.request.Request(api_url, headers=_hf_headers())
     with urllib.request.urlopen(req, timeout=30) as resp:
         info = json.loads(resp.read().decode("utf-8"))
-    out: List[Tuple[str, int]] = []
+    revision = info.get("sha", "")
+    if not re.fullmatch("[a-f0-9]{40}", revision):
+        raise ValueError("Missing model commit SHA")
+    out = []
     for sib in info.get("siblings") or []:
         rname = sib.get("rfilename") or ""
         if not any(fnmatch.fnmatch(rname, pat) for pat in patterns):
             continue
-        size = sib.get("size")
-        if size is None and isinstance(sib.get("lfs"), dict):
-            size = sib["lfs"].get("size")
-        if size is None:
-            url = f"{hf_base}/{repo_id}/resolve/main/{urllib.parse.quote(rname)}"
-            hreq = urllib.request.Request(url, method="HEAD", headers=_hf_headers())
-            try:
-                with urllib.request.urlopen(hreq, timeout=20) as hr:
-                    size = int(hr.headers.get("Content-Length") or 0)
-            except Exception:
-                size = 0
-        out.append((rname, int(size or 0)))
+        if ".." in rname.split("/") or "\\" in rname or ":" in rname:
+            raise ValueError(f"Invalid model path {rname}")
+        lfs = sib.get("lfs") or {}
+        size = sib.get("size", lfs.get("size"))
+        digest = lfs.get("sha256") if lfs else sib.get("blobId")
+        if not isinstance(size, int) or size < 0 or not re.fullmatch(
+                "[a-f0-9]{64}" if lfs else "[a-f0-9]{40}", digest or ""):
+            raise ValueError(f"Missing size or digest for {rname}")
+        out.append((rname, size, digest))
+    missing = set(_track_core_markers(track)) - {name for name, _, _ in out}
+    if missing:
+        raise ValueError(f"Missing model files: {sorted(missing)}")
     # Sort smallest tokenizer/config files first, then largest weights cleanly
     out.sort(key=lambda x: (0 if x[0].startswith("tokenizer-compat/") else 1, x[1], x[0]))
-    return out
+    return revision, out
+
+
+def _matches(path: Path, size: int, digest: str) -> bool:
+    if not path.is_file() or path.stat().st_size != size:
+        return False
+    # LFS hashes raw bytes. Small Git blobs include the Git object header.
+    h = hashlib.sha256() if len(digest) == 64 else hashlib.sha1(f"blob {size}\0".encode())
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(4 * MIB), b""):
+            h.update(chunk)
+    return h.hexdigest() == digest
 
 
 class AggregateProgress:
@@ -351,8 +368,8 @@ def _download_range_chunk(
             hdrs["Range"] = f"bytes={cur}-{end}"
             req = urllib.request.Request(url, headers=hdrs)
             with urllib.request.urlopen(req, timeout=45) as resp:
-                if resp.status not in (200, 206):
-                    raise RuntimeError(f"HTTP {resp.status}")
+                if resp.status != 206 or not resp.headers.get("Content-Range", "").startswith(f"bytes {cur}-{end}/"):
+                    raise RuntimeError("Invalid range response")
                 with open(dest_path, "r+b") as f:
                     f.seek(cur)
                     while cur <= end:
@@ -393,6 +410,8 @@ def _download_single_stream(
                 hdrs["Range"] = f"bytes={existing}-"
             req = urllib.request.Request(url, headers=hdrs)
             with urllib.request.urlopen(req, timeout=45) as resp:
+                if resp.status == 206 and resp.headers.get("Content-Range") != f"bytes {existing}-{expected_size-1}/{expected_size}":
+                    raise RuntimeError("Invalid resume offset")
                 mode = "ab" if (existing > 0 and resp.status == 206) else "wb"
                 if mode == "wb" and existing > 0:
                     # Server ignored Range; restart cleanly
@@ -430,6 +449,7 @@ def _has_hf_xet() -> bool:
 
 def _download_via_hf_xet(
     repo_id: str,
+    revision: str,
     rname: str,
     expected_size: int,
     models_dir: Path,
@@ -516,6 +536,7 @@ def _download_via_hf_xet(
         hf_hub_download(
             repo_id=repo_id,
             filename=rname,
+            revision=revision,
             local_dir=str(models_dir),
             token=tok.strip() if tok else False,
             tqdm_class=_AggregateTqdmShim,
@@ -531,6 +552,8 @@ def _download_via_hf_xet(
 
 def download_file_resumable(
     repo_id: str,
+    revision: str,
+    digest: str,
     rname: str,
     expected_size: int,
     dest_path: Path,
@@ -539,12 +562,9 @@ def download_file_resumable(
     models_dir: Optional[Path] = None,
 ) -> None:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    if dest_path.exists() and (expected_size == 0 or dest_path.stat().st_size == expected_size):
-        return
-
-    url = f"{_hf_base()}/{repo_id}/resolve/main/{urllib.parse.quote(rname)}"
-    part_path = dest_path.with_name(dest_path.name + ".part")
-    state_path = dest_path.with_name(dest_path.name + ".part.json")
+    url = f"{_hf_base()}/{repo_id}/resolve/{revision}/{urllib.parse.quote(rname)}"
+    part_path = dest_path.with_name(f"{dest_path.name}.{digest}.part")
+    state_path = part_path.with_suffix(".part.json")
 
     # Fast path: use huggingface_hub + hf_xet direct S3/CAS chunked transfer for large files (>= 16 MiB)
     # when not resuming an existing stdlib .part file (5x-30x faster than cas-bridge HTTP Range).
@@ -555,9 +575,13 @@ def download_file_resumable(
         and _has_hf_xet()
     ):
         try:
-            if _download_via_hf_xet(repo_id, rname, expected_size, models_dir, progress):
-                if dest_path.exists() and (expected_size == 0 or dest_path.stat().st_size == expected_size):
-                    return
+            with tempfile.TemporaryDirectory(dir=dest_path.parent) as staging:
+                if _download_via_hf_xet(repo_id, revision, rname, expected_size, Path(staging), progress):
+                    staged = Path(staging) / rname
+                    if _matches(staged, expected_size, digest):
+                        os.replace(staged, dest_path)
+                        return
+                    progress.add(-expected_size)
         except KeyboardInterrupt:
             raise
         except Exception:
@@ -619,8 +643,9 @@ def download_file_resumable(
     else:
         _download_single_stream(url, part_path, expected_size, progress)
 
-    if expected_size > 0 and part_path.stat().st_size != expected_size:
-        raise RuntimeError(f"Size mismatch for {rname}: got {part_path.stat().st_size}, expected {expected_size}")
+    if not _matches(part_path, expected_size, digest):
+        part_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Digest mismatch for {rname} at {revision}")
     os.replace(part_path, dest_path)
 
 
@@ -678,6 +703,17 @@ def main() -> None:
         }))
         return
 
+    manifest_p = models_dir / args.track / ".complete.json"
+    legacy_cache = has_files and not manifest_p.exists()
+    if manifest_ok:
+        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+        legacy_cache = ("digests" not in manifest and "revision" not in manifest and
+                        manifest.get("repo_id", args.repo) == args.repo and
+                        set(_track_core_markers(args.track)).issubset(manifest["files"]))
+        manifest_ok = (manifest.get("repo_id") == args.repo and bool(manifest.get("revision")) and
+                       set(_track_core_markers(args.track)).issubset(manifest["files"]) and
+                       all(_matches(models_dir / rel, size, manifest.get("digests", {}).get(rel, ""))
+                           for rel, size in manifest["files"].items()))
     if manifest_ok:
         print(
             f"  ✓ Cached {args.track} weights verified in {models_dir} ({_fmt_bytes(manifest_bytes)}) — skipping download.",
@@ -687,27 +723,27 @@ def main() -> None:
 
     print(f"  Checking weight manifest on huggingface.co/{args.repo} ({args.track})...", flush=True)
     try:
-        files = fetch_remote_file_list(args.repo, args.track)
-    except Exception as e:
-        if has_files:
+        revision, files = fetch_remote_file_list(args.repo, args.track)
+    except (OSError, urllib.error.URLError) as e:
+        if legacy_cache:
             print(
-                f"  ✓ Offline/API unavailable ({e}), but core {args.track} files exist in {models_dir} — continuing.",
+                f"  WARNING: Offline/API unavailable ({e}). Using unverified local {args.track} files in {models_dir}.",
                 flush=True,
             )
             return
         sys.exit(f"ERROR: Could not fetch model manifest from Hugging Face ({e}). Check network / HF_TOKEN.")
 
-    total_bytes = sum(sz for _, sz in files)
+    total_bytes = sum(sz for _, sz, _ in files)
     already_bytes = 0
-    to_fetch: List[Tuple[str, int]] = []
-    for rname, sz in files:
+    to_fetch = []
+    for rname, sz, digest in files:
         fp = models_dir / rname
-        if fp.exists() and (sz == 0 or fp.stat().st_size == sz):
+        if _matches(fp, sz, digest):
             already_bytes += sz
         else:
             # Count resumable partial progress too
-            part_p = fp.with_name(fp.name + ".part")
-            state_p = fp.with_name(fp.name + ".part.json")
+            part_p = fp.with_name(f"{fp.name}.{digest}.part")
+            state_p = part_p.with_suffix(".part.json")
             if part_p.exists():
                 if state_p.exists():
                     try:
@@ -721,52 +757,42 @@ def main() -> None:
                         pass
                 else:
                     already_bytes += min(sz, part_p.stat().st_size)
-            to_fetch.append((rname, sz))
+            to_fetch.append((rname, sz, digest))
 
     remaining_bytes = max(0, total_bytes - already_bytes)
     check_preflight(models_dir, args.track, remaining_bytes, args.apple_silicon)
 
-    if not to_fetch:
-        manifest_p = models_dir / args.track / ".complete.json"
-        manifest_p.parent.mkdir(parents=True, exist_ok=True)
-        manifest_p.write_text(
-            json.dumps({"repo_id": args.repo, "track": args.track, "files": {r: s for r, s in files}}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    if to_fetch:
         print(
-            f"  ✓ All {len(files)} files already present in {models_dir} ({_fmt_bytes(total_bytes)}) — zero bytes downloaded!",
+            f"  Downloading Qwen4-35B-A3B ({args.track}) -> {models_dir}\n"
+            f"  Remaining: {_fmt_bytes(remaining_bytes)} of {_fmt_bytes(total_bytes)} "
+            f"({len(to_fetch)}/{len(files)} files · Ctrl+C safe, resumes automatically)",
             flush=True,
         )
-        return
-
-    print(
-        f"  Downloading Qwen4-35B-A3B ({args.track}) -> {models_dir}\n"
-        f"  Remaining: {_fmt_bytes(remaining_bytes)} of {_fmt_bytes(total_bytes)} "
-        f"({len(to_fetch)}/{len(files)} files · Ctrl+C safe, resumes automatically)",
-        flush=True,
-    )
-    prog = AggregateProgress(total_bytes=total_bytes, already_bytes=already_bytes, total_files=len(files))
-    completed_count = len(files) - len(to_fetch)
-    try:
-        for i, (rname, sz) in enumerate(to_fetch, start=completed_count + 1):
-            prog.set_file(i, rname)
-            download_file_resumable(
-                args.repo, rname, sz, models_dir / rname, prog, workers=args.workers, models_dir=models_dir
+        prog = AggregateProgress(total_bytes=total_bytes, already_bytes=already_bytes, total_files=len(files))
+        completed_count = len(files) - len(to_fetch)
+        try:
+            for i, (rname, sz, digest) in enumerate(to_fetch, start=completed_count + 1):
+                prog.set_file(i, rname)
+                download_file_resumable(
+                    args.repo, revision, digest, rname, sz, models_dir / rname, prog, workers=args.workers, models_dir=models_dir
+                )
+            prog.finish()
+        except KeyboardInterrupt:
+            print(
+                f"\n  Paused! Partial download saved in {models_dir}. Re-run anytime to resume without losing progress.",
+                flush=True,
             )
-        prog.finish()
-    except KeyboardInterrupt:
-        print(
-            f"\n  Paused! Partial download saved in {models_dir}. Re-run anytime to resume without losing progress.",
-            flush=True,
-        )
-        sys.exit(130)
+            sys.exit(130)
 
-    manifest_p = models_dir / args.track / ".complete.json"
     manifest_p.parent.mkdir(parents=True, exist_ok=True)
-    manifest_p.write_text(
-        json.dumps({"repo_id": args.repo, "track": args.track, "files": {r: s for r, s in files}}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    with tempfile.NamedTemporaryFile("w", dir=manifest_p.parent, encoding="utf-8", delete=False) as f:
+        json.dump({"repo_id": args.repo, "track": args.track, "revision": revision,
+                   "files": {r: s for r, s, _ in files}, "digests": {r: d for r, _, d in files}}, f, indent=2)
+    os.replace(f.name, manifest_p)
+    if not to_fetch:
+        print(f"  ✓ Verified all {len(files)} files in {models_dir} — zero bytes downloaded!", flush=True)
+        return
     elapsed = time.monotonic() - prog.t_start
     avg_mb = (prog.session_bytes / MIB) / max(0.1, elapsed)
     print(

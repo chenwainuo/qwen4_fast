@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -40,6 +41,11 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    tomllib = None
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -118,11 +124,41 @@ def _load_json(path: Path) -> Dict[str, Any]:
         return {}
 
 
-def _save_json(path: Path, data: Dict[str, Any]) -> None:
+def _atomic_write(path: Path, data: bytes, *, backup: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if backup:
+            # Publish the complete backup only under a name we create exclusively.
+            index = 0
+            while True:
+                suffix = f".bak.{index}" if index else ".bak"
+                try:
+                    os.link(tmp, path.with_name(path.name + suffix))
+                    break
+                except FileExistsError:
+                    index += 1
+        else:
+            os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _write_config(path: Path, text: str) -> None:
+    path = path.resolve()
+    data = text.encode("utf-8")
+    if path.exists():
+        old = path.read_bytes()
+        if old == data:
+            return
+        _atomic_write(path, old, backup=True)
+    _atomic_write(path, data)
+
+
+def _save_json(path: Path, data: Dict[str, Any]) -> None:
+    _atomic_write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
 def _refresh_tool_path() -> None:
@@ -165,6 +201,8 @@ def _ensure_api_token() -> str:
     st = _load_json(STATE_FILE)
     tok = st.get("phone_api_key")
     if isinstance(tok, str) and len(tok) >= 16:
+        if os.name != "nt":
+            STATE_FILE.chmod(0o600)
         return tok
     tok = "sk-qwen4-" + secrets.token_hex(12)
     st["phone_api_key"] = tok
@@ -259,30 +297,165 @@ def resolve_project_dir(raw_name: str, repo_root: Path) -> Path:
     return target
 
 
-def _safe_load_json_with_backup(path: Path) -> Dict[str, Any]:
-    """Load JSON safely; if user's file is invalid JSON, back up to .bak before returning {}."""
-    if not path.exists():
-        return {}
+class ConfigError(ValueError):
+    """A harness configuration cannot be safely merged."""
+
+
+def _load_config(path: Path) -> Dict[str, Any]:
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
+
+    def finite_number(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite number")
+        return number
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception as e:
-        bak = path.with_name(path.name + ".bak")
-        shutil.copy2(path, bak)
-        print(f"  WARNING: {path} had invalid JSON ({e}); backed up to {bak} before updating.", flush=True)
+        data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object,
+                          parse_constant=finite_number, parse_float=finite_number)
+    except FileNotFoundError:
         return {}
+    except ValueError:
+        raise ConfigError(f"Invalid JSON in {path}. Refusing to overwrite it.") from None
+    if not isinstance(data, dict):
+        raise ConfigError(f"Expected a JSON object in {path}. Refusing to overwrite it.")
+    return data
+
+
+def _merge_config(path: Path, current: Dict[str, Any], updates: Dict[str, Any]) -> None:
+    for key, value in updates.items():
+        if isinstance(value, dict):
+            child = current.setdefault(key, {})
+            if not isinstance(child, dict):
+                raise ConfigError(f"Expected an object for {key} in {path}.")
+            _merge_config(path, child, value)
+        elif key == "models" and isinstance(value, list):  # Pi stores models by ID in an array.
+            models = current.setdefault(key, [])
+            if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
+                raise ConfigError(f"Expected a model list in {path}.")
+            matches = [m for m in models if m.get("id") == MODEL_ID]
+            if len(matches) > 1:
+                raise ConfigError(f"Duplicate model ID {MODEL_ID} in {path}.")
+            if matches:
+                _merge_config(path, matches[0], value[0])
+            else:
+                models.extend(value)
+        else:
+            current[key] = value
+
+
+def _merge_hermes_model(path: Path, raw: str, base_url: str) -> str:
+    """Edit only plain block mappings and single-line model scalars, keeping other lines intact."""
+    fields = {"default": MODEL_ID, "provider": "custom", "base_url": base_url, "api_key": "local"}
+    lines = raw.splitlines()
+    error = ConfigError(f"Ambiguous or unsupported YAML in {path}. Please merge the model settings manually.")
+    header = root = indent = None
+    scalar = False
+    managed = True
+    end = len(lines)
+    seen = set()
+    for i, line in enumerate(lines):
+        text = line.lstrip(" ")
+        if not text or text.startswith("#"):
+            continue
+        depth = len(line) - len(text)
+        if text.startswith("\t"):
+            raise error
+        if text == "---" and not seen and depth == 0:
+            seen.add(text)
+            continue
+        if root is None:
+            root = depth
+        if depth < root:
+            raise error
+        if depth == root:
+            if header is not None:
+                end = min(end, i)
+        elif header is None or i >= end:
+            continue
+        else:
+            if indent is None:
+                indent = depth
+            if depth < indent or scalar:
+                raise error
+            if depth > indent:
+                if managed:
+                    raise error
+                continue
+        # YAML allows a sequence at the same indentation as its owning key.
+        if not managed and text.startswith("- "):
+            continue
+        entry = re.fullmatch(r'''(['"]?)([\w.-]+)\1 *:(?=\s|$)(.*)''', text)
+        if not entry:
+            raise error
+        key, tail = entry[2], entry[3]
+        identity = (depth, key)
+        if identity in seen:
+            raise error
+        seen.add(identity)
+        managed = key == "model" if depth == root else key in fields
+        if not managed:
+            continue
+        # A flow collection, alias or multiline value cannot be replaced as a scalar.
+        match = re.fullmatch(r'''(?:[ \t]+("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[\w./$+-][^\s]*))?([ \t]+#.*|[ \t]*)''', tail)
+        if not match:
+            raise error
+        prefix = line[:line.index(":") + 1]
+        if depth == root:
+            header = i
+            scalar = bool(match[1])
+            lines[i] = prefix + match[2]
+        else:
+            lines[i] = prefix + " " + fields.pop(key) + match[2]
+
+    root = root or 0
+    if header is None:
+        lines.append(" " * root + "model:")
+        end = len(lines)
+    else:
+        # Indented '#' lines may be literal content inside an unrelated block scalar.
+        while end > header + 1 and (not lines[end - 1].strip() or lines[end - 1].startswith(" " * root + "#")):
+            end -= 1
+    padding = " " * (indent or root + 2)
+    lines[end:end] = [f"{padding}{key}: {value}" for key, value in fields.items()]
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    return newline.join(lines) + newline
 
 
 def _upsert_toml_section(text: str, section_hdr: str, body_lines: List[str]) -> str:
     """Replace an existing [section] block or append cleanly without touching other TOML sections."""
     pattern = re.compile(
-        r"(?ms)^" + re.escape(section_hdr) + r"\s*\n.*?(?=^\[|\Z)"
+        r"(?ms)^[ \t]*" + re.escape(section_hdr) + r"[ \t]*(?:#[^\n]*)?$(.*?)(?=^[ \t]*\[|\Z)"
     )
     new_block = section_hdr + "\n" + "\n".join(body_lines) + "\n"
-    if pattern.search(text):
-        return pattern.sub(new_block + "\n", text, count=1)
-    sep = "\n\n" if text.strip() else ""
-    return text.rstrip() + sep + "# Managed by qwen4_fast\n" + new_block
+    match = pattern.search(text)
+    if match:
+        body = match[1]
+        for line in body_lines:
+            key = re.escape(line.split("=", 1)[0].strip())
+            body, count = re.subn(r"(?m)^[ \t]*" + key + r"[ \t]*=.*$", lambda _: line, body, count=1)
+            if not count:
+                body = body.rstrip() + "\n" + line + "\n"
+        result = text[:match.start(1)] + body + text[match.end():]
+    else:
+        sep = "\n\n" if text.strip() else ""
+        result = text.rstrip() + sep + "# Managed by qwen4_fast\n" + new_block
+    # Refuse to write a merge that yields invalid TOML (e.g. the section already
+    # exists as an inline table, so appending a [section] header duplicates a
+    # key). The caller aborts before touching the user's file.
+    if tomllib is not None:
+        try:
+            tomllib.loads(result)
+        except Exception as exc:
+            raise ConfigError(
+                f"Cannot safely merge {section_hdr} into the existing TOML "
+                f"(it may already be defined as an inline table): {exc}"
+            ) from exc
+    return result
 
 
 def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_window: int) -> List[str]:
@@ -294,14 +467,10 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
 
     if harness == "opencode":
         oc_path = project_dir / "opencode.json"
-        oc_cfg = _safe_load_json_with_backup(oc_path)
+        oc_cfg = _load_config(oc_path)
         oc_cfg.setdefault("$schema", "https://opencode.ai/config.json")
         oc_cfg["model"] = f"qwen4_fast/{MODEL_ID}"
-        provs = oc_cfg.setdefault("provider", {})
-        if not isinstance(provs, dict):
-            provs = {}
-            oc_cfg["provider"] = provs
-        provs["qwen4_fast"] = {
+        provider = {
             "npm": "@ai-sdk/openai-compatible",
             "name": "qwen4_fast (Local Qwen4-35B-A3B)",
             "options": {
@@ -320,20 +489,17 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
                 }
             },
         }
-        oc_path.write_text(json.dumps(oc_cfg, indent=2) + "\n", encoding="utf-8")
+        _merge_config(oc_path, oc_cfg, {"provider": {"qwen4_fast": provider}})
+        _write_config(oc_path, json.dumps(oc_cfg, indent=2) + "\n")
         created.append(str(oc_path))
 
     elif harness == "pi":
         pi_dir = Path.home() / ".pi" / "agent"
         pi_dir.mkdir(parents=True, exist_ok=True)
         models_path = pi_dir / "models.json"
-        existing = _safe_load_json_with_backup(models_path)
+        existing = _load_config(models_path)
         existing.setdefault("$schema", "https://pi.dev/schemas/models.schema.json")
-        providers = existing.setdefault("providers", {})
-        if not isinstance(providers, dict):
-            providers = {}
-            existing["providers"] = providers
-        providers["qwen4_fast"] = {
+        provider = {
             "name": "qwen4_fast (Local Qwen4-35B-A3B)",
             "api": "openai-completions",
             "baseUrl": base_url,
@@ -350,7 +516,8 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
                 }
             ],
         }
-        models_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+        _merge_config(models_path, existing, {"providers": {"qwen4_fast": provider}})
+        _write_config(models_path, json.dumps(existing, indent=2) + "\n")
         created.append(str(models_path))
 
     elif harness in ("claude", "happy"):
@@ -358,12 +525,10 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         claude_dir = project_dir / ".claude"
         claude_dir.mkdir(parents=True, exist_ok=True)
         settings_p = claude_dir / "settings.local.json"
-        cfg = _safe_load_json_with_backup(settings_p)
-        env_blk = cfg.setdefault("env", {})
-        if not isinstance(env_blk, dict):
-            env_blk = {}
-            cfg["env"] = env_blk
-        env_blk.update({
+        cfg = _load_config(settings_p)
+        user_claude = Path.home() / ".claude.json"
+        uc = _load_config(user_claude)
+        _merge_config(settings_p, cfg, {"env": {
             "ANTHROPIC_BASE_URL": root_url,
             "ANTHROPIC_AUTH_TOKEN": "local",
             "ANTHROPIC_MODEL": MODEL_ID,
@@ -376,21 +541,15 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
             "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx_window),
             "API_TIMEOUT_MS": "600000",
-        })
-        settings_p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        }})
+        _write_config(settings_p, json.dumps(cfg, indent=2) + "\n")
         created.append(str(settings_p))
 
         # Seed hasCompletedOnboarding=true in ~/.claude.json only if missing (avoids cloud OAuth wall)
-        user_claude = Path.home() / ".claude.json"
-        if not user_claude.exists():
-            user_claude.write_text(json.dumps({"hasCompletedOnboarding": True}, indent=2) + "\n", encoding="utf-8")
+        if "hasCompletedOnboarding" not in uc:
+            uc["hasCompletedOnboarding"] = True
+            _write_config(user_claude, json.dumps(uc, indent=2) + "\n")
             created.append(str(user_claude))
-        else:
-            uc = _safe_load_json_with_backup(user_claude)
-            if not uc.get("hasCompletedOnboarding"):
-                uc["hasCompletedOnboarding"] = True
-                user_claude.write_text(json.dumps(uc, indent=2) + "\n", encoding="utf-8")
-                created.append(str(user_claude))
 
     elif harness == "codex":
         # Non-clobbering: add [model_providers.qwen4_fast] + [profiles.qwen4_fast] in ~/.codex/config.toml
@@ -409,66 +568,39 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             f'model = "{MODEL_ID}"',
             'model_provider = "qwen4_fast"',
         ])
-        cfg_path.write_text(txt, encoding="utf-8")
+        _write_config(cfg_path, txt)
         created.append(str(cfg_path))
 
         proj_codex = project_dir / ".codex"
         proj_codex.mkdir(parents=True, exist_ok=True)
         proj_cfg = proj_codex / "config.toml"
         proj_txt = proj_cfg.read_text(encoding="utf-8") if proj_cfg.exists() else ""
-        if "profile =" not in proj_txt:
-            proj_cfg.write_text('profile = "qwen4_fast"\n' + proj_txt, encoding="utf-8")
+        if not re.search(r'(?m)^[ \t]*profile\s*=', proj_txt):
+            _write_config(proj_cfg, 'profile = "qwen4_fast"\n' + proj_txt)
             created.append(str(proj_cfg))
 
     elif harness == "hermes":
         hermes_dir = Path.home() / ".hermes"
         hermes_dir.mkdir(parents=True, exist_ok=True)
         cfg_path = hermes_dir / "config.yaml"
-        if not cfg_path.exists():
-            cfg_path.write_text(
-                "# Generated by qwen4_fast\n"
-                "model:\n"
-                f"  default: {MODEL_ID}\n"
-                "  provider: custom\n"
-                f"  base_url: {base_url}\n"
-                "  api_key: local\n",
-                encoding="utf-8",
-            )
-            created.append(str(cfg_path))
-        else:
-            # Safe backup + update only the top-level `model:` block while preserving gateway/telegram keys!
-            bak = cfg_path.with_name("config.yaml.bak")
-            shutil.copy2(cfg_path, bak)
-            raw = cfg_path.read_text(encoding="utf-8")
-            model_block = (
-                "model:\n"
-                f"  default: {MODEL_ID}\n"
-                "  provider: custom\n"
-                f"  base_url: {base_url}\n"
-                "  api_key: local\n"
-            )
-            if re.search(r"(?m)^model:\s*$", raw):
-                updated = re.sub(r"(?ms)^model:\s*\n(?:[ \t]+.*\n)*", model_block, raw, count=1)
-            else:
-                updated = raw.rstrip() + "\n\n" + model_block
-            cfg_path.write_text(updated, encoding="utf-8")
-            created.append(f"{cfg_path} (backup -> {bak.name})")
+        raw = cfg_path.read_bytes().decode("utf-8") if cfg_path.exists() else "# Generated by qwen4_fast\n"
+        _write_config(cfg_path, _merge_hermes_model(cfg_path, raw, base_url))
+        created.append(str(cfg_path))
 
     elif harness == "openclaude":
         env_path = project_dir / ".env.qwen4_fast"
-        env_path.write_text(
+        _write_config(env_path,
             f"OPENAI_BASE_URL={base_url}\n"
             "OPENAI_API_KEY=local\n"
             f"OPENAI_MODEL={MODEL_ID}\n"
             f"ANTHROPIC_BASE_URL={root_url}\n"
             "ANTHROPIC_AUTH_TOKEN=local\n",
-            encoding="utf-8",
         )
         created.append(str(env_path))
 
     elif harness in ("cline", "api"):
         guide = project_dir / "CLIENT_SETUP.txt"
-        guide.write_text(
+        _write_config(guide,
             "=== qwen4_fast Local Endpoints ===\n"
             f"OpenAI / Cline / Cursor Base URL : {base_url}\n"
             f"Anthropic (/v1/messages) Base URL: {root_url}\n"
@@ -480,7 +612,6 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             f"  Base URL     -> {base_url}\n"
             "  API Key      -> local\n"
             f"  Model ID     -> {MODEL_ID}\n",
-            encoding="utf-8",
         )
         created.append(str(guide))
 
@@ -610,7 +741,9 @@ def probe_qwen4_health(host: str, port: int, timeout: float = 1.5) -> Tuple[str,
     Probe http://<host>:<port>/health.
     Returns ('qwen4_fast', data), ('other', {}), or ('free', {}).
     """
-    check_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    check_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    if ":" in check_host:
+        check_host = f"[{check_host}]"
     url = f"http://{check_host}:{port}/health"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
@@ -868,8 +1001,6 @@ def start_or_reuse_daemon(
     ]
     if prec_flag in ("--fp4", "--fp6"):
         serve_cmd.append(prec_flag)
-    if api_key:
-        serve_cmd.extend(["--api-key", api_key])
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     log_f = open(SERVER_LOG, "w", encoding="utf-8")
@@ -878,6 +1009,8 @@ def start_or_reuse_daemon(
         "stderr": subprocess.STDOUT,
         "stdin": subprocess.DEVNULL,
     }
+    if api_key:
+        popen_kw["env"] = dict(os.environ, QWEN4_API_KEY=api_key)
     if os.name == "nt":
         popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0)
     else:
@@ -919,7 +1052,6 @@ def start_or_reuse_daemon(
                 "track": cur_data.get("track", track),
                 "max_seq": int(cur_data.get("max_seq") or 65536),
                 "models_dir": models_dir,
-                "api_key": api_key,
             })
             return port, cur_data, True
         time.sleep(0.4)
@@ -1726,7 +1858,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     if resolve_info.get("manifest_verified"):
         c_bytes = int(resolve_info.get("cached_bytes") or 0)
         sz_str = f"{c_bytes / (1024 ** 3):.2f} GiB" if c_bytes > 0 else "complete"
-        rows.append(("Weights Cache", f"✓ {w_track} verified ({sz_str})"))
+        rows.append(("Weights Cache", f"✓ {w_track} sizes match ({sz_str})"))
     elif resolve_info.get("cached"):
         rows.append(("Weights Cache", f"✓ {w_track} core files present (manifest unverified)"))
     else:
@@ -2248,4 +2380,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ConfigError as exc:
+        sys.exit(f"ERROR: {exc}")
