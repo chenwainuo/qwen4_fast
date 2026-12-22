@@ -41,6 +41,11 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    tomllib = None
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -435,9 +440,22 @@ def _upsert_toml_section(text: str, section_hdr: str, body_lines: List[str]) -> 
             body, count = re.subn(r"(?m)^[ \t]*" + key + r"[ \t]*=.*$", lambda _: line, body, count=1)
             if not count:
                 body = body.rstrip() + "\n" + line + "\n"
-        return text[:match.start(1)] + body + text[match.end():]
-    sep = "\n\n" if text.strip() else ""
-    return text.rstrip() + sep + "# Managed by qwen4_fast\n" + new_block
+        result = text[:match.start(1)] + body + text[match.end():]
+    else:
+        sep = "\n\n" if text.strip() else ""
+        result = text.rstrip() + sep + "# Managed by qwen4_fast\n" + new_block
+    # Refuse to write a merge that yields invalid TOML (e.g. the section already
+    # exists as an inline table, so appending a [section] header duplicates a
+    # key). The caller aborts before touching the user's file.
+    if tomllib is not None:
+        try:
+            tomllib.loads(result)
+        except Exception as exc:
+            raise ConfigError(
+                f"Cannot safely merge {section_hdr} into the existing TOML "
+                f"(it may already be defined as an inline table): {exc}"
+            ) from exc
+    return result
 
 
 def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_window: int) -> List[str]:
