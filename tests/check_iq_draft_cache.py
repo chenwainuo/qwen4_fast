@@ -32,7 +32,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from check_prefix_cache import counts, make_prompt, run_gen
+from check_prefix_cache import check_counts, make_prompt, run_gen
 
 
 DUMP_ENV = 'QWEN4_TEST_DRAFT_RING'
@@ -43,7 +43,8 @@ FIELD_BYTES = 2048 * 2 * 128 * 2
 def instrument(source, destination):
     text = Path(source).read_text()
     anchor = '        if (hybrid_offload && N >= 128) {'
-    assert text.count(anchor) == 1
+    if text.count(anchor) != 1:
+        raise AssertionError(f"expected one draft probe insertion point in {source}")
     probe = r'''        if (const char* file = std::getenv("QWEN4_TEST_DRAFT_RING")) {
             if (N >= DF_SLIDING_WIN) {
                 if (!has_dflash) std::abort();
@@ -64,7 +65,9 @@ def instrument(source, destination):
 
 
 def read_hashes(path, requests):
-    assert path.stat().st_size == len(requests) * len(FIELDS) * FIELD_BYTES, path
+    expected = len(requests) * len(FIELDS) * FIELD_BYTES
+    if path.stat().st_size != expected:
+        raise AssertionError(f"expected {expected} draft ring bytes in {path}")
     with path.open('rb') as f:
         return [{name: hashlib.sha256(f.read(FIELD_BYTES)).hexdigest() for name in FIELDS}
                 for _ in requests]
@@ -88,7 +91,7 @@ def check(engine_args):
                     streams, err = run_gen(engine_args, flags, requests)
                 reused = [0, 4096, 4096, 0, 4096, 0, 0] if chunk == 4096 else [0] * 7
                 expected = [(r, len(ids) - r) for r, ids in zip(reused, requests)] if enabled else []
-                assert counts(err) == expected, (chunk, enabled, counts(err), expected)
+                check_counts(err, expected)
                 results.append((streams, read_hashes(path, requests)))
             (a, ah), (b, bh) = results
             for i, (x, y) in enumerate(zip(ah, bh)):
@@ -96,7 +99,8 @@ def check(engine_args):
                 if a[i] != b[i] or diffs:
                     failures.append((chunk, i, len(requests[i]), a[i] == b[i], diffs))
             print(f'PF{chunk}: {len(requests)} paired requests, {len(FIELDS) * len(requests)} ring fields', flush=True)
-    assert not failures, failures
+    if failures:
+        raise AssertionError(f"draft cache mismatches: {failures}")
     print('PASS cache-independent DFlash K/V and greedy hybrid outputs')
 
 

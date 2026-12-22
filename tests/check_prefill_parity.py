@@ -7,7 +7,7 @@ not internal draft state.
 import random
 import sys
 
-from check_prefix_cache import counts, make_prompt, run_gen
+from check_prefix_cache import check_counts, make_prompt, run_gen
 
 
 def check(engine_args):
@@ -23,13 +23,17 @@ def check(engine_args):
         reused = [0] * len(requests)
         reused[-3:-1] = [12288 if chunk == 4096 else 8192] * 2
         expected = [(r, len(ids) - r) for r, ids in zip(reused, requests)]
-        assert counts(err) == expected, (chunk, counts(err), expected)
-        assert streams[-4] == streams[-3], (chunk, "cold/repeated prompt")
+        check_counts(err, expected)
+        if len(streams) != len(requests) or not all(streams):
+            raise AssertionError(f"PF{chunk}: expected {len(requests)} nonempty streams, got {len(streams)}")
+        if streams[-4] != streams[-3]:
+            raise AssertionError(f"PF{chunk}: cold and repeated prompt outputs differ")
         if chunk == 4096:
             reference = streams
         else:
             for ids, a, b in zip(requests, reference, streams):
-                assert a == b, (len(ids), a, b)
+                if a != b:
+                    raise AssertionError(f"PF4096/PF8192 differ for {len(ids)} tokens: {a} vs {b}")
     print(f"PASS {len(requests)} PF4096/PF8192 pairs including repeat and append")
 
 
