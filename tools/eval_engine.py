@@ -1,12 +1,83 @@
 #!/usr/bin/env python3
 """
 End-to-end exactness & speed verification harness for qwen4_fast (zero-Python C++/CUDA).
-Encodes canonical prompts with Qwen4's official tokenizer, runs qwen4_fast in both
-nospec and dflash2 modes, checks 100% token-for-token lossless parity, and decodes output.
+Checks nospec against dflash2 and, with --all, hybrid on every selected prompt.
 """
 import os
+import re
 import subprocess
 import sys
+
+
+MODE_ARMS = {
+    "nospec": ("nospec",), "dflash2": ("dflash2",), "hybrid": ("hybrid",),
+    "both": ("nospec", "dflash2"), "hybrid-both": ("nospec", "hybrid"),
+    "all": ("nospec", "dflash2", "hybrid"),
+}
+
+
+def verify_engine_output(stdout, mode, count):
+    """Require one complete result per request and exact IDs in comparison modes."""
+    if count < 1:
+        raise SystemExit("FAIL: no prompts requested")
+    arms = MODE_ARMS[mode]
+    outputs, lines = {}, {}
+    # Blackwell omits the prompt header for a single request.
+    idx = 0 if count == 1 else None
+    tag = None
+    for line in stdout.splitlines():
+        if line.startswith("=== PROMPT_IDX "):
+            header = re.match(r"^=== PROMPT_IDX (\d+)(?:\s|$)", line)
+            if not header:
+                raise SystemExit(f"FAIL: invalid prompt index in {line!r}")
+            idx = int(header[1])
+            if not 0 <= idx < count or idx in outputs:
+                raise SystemExit(f"FAIL: unexpected or duplicate prompt {idx}")
+            outputs[idx] = {}
+            tag = None
+            continue
+        stat = re.match(r"^\[(NOSPEC|DFLASH2|HYBRID|PARITY)\]", line)
+        tokens = re.match(r"^ALL_(NOSPEC|DFLASH2|HYBRID)_IDS:(.*)", line)
+        if not stat and not tokens:
+            continue
+        if idx is None:
+            raise SystemExit("FAIL: missing prompt index in batch output")
+        result = outputs.setdefault(idx, {})
+        info = lines.setdefault(idx, {})
+        if stat:
+            tag = stat[1].lower()
+            if tag in info:
+                raise SystemExit(f"FAIL: duplicate {tag} statistics for prompt {idx}")
+            info[tag] = line
+            continue
+        arm = tokens[1].lower()
+        # IQ and Metal label the [HYBRID] stream ALL_DFLASH2_IDS.
+        if arm == "dflash2" and tag == "hybrid":
+            arm = "hybrid"
+        if arm in result or arm not in arms or not re.fullmatch(r"\d+(?:,\d+)*", tokens[2].strip()):
+            raise SystemExit(f"FAIL: invalid, empty or duplicate {arm} output for prompt {idx}")
+        result[arm] = [int(x) for x in tokens[2].split(",")]
+        tag = None
+
+    for idx in range(count):
+        result = outputs.get(idx, {})
+        for arm in arms:
+            if not result.get(arm):
+                raise SystemExit(f"FAIL: missing {arm} output for prompt {idx}")
+            ids = result[arm]
+            declared = re.search(r"\]\s+(\d+)\s+tokens\b", lines[idx].get(arm, ""))
+            if declared and int(declared[1]) != len(ids):
+                raise SystemExit(f"FAIL: incomplete {arm} output for prompt {idx} ({len(ids)}/{declared[1]})")
+            ref = result[arms[0]]
+            if ids != ref:
+                diff = next((i for i, (a, b) in enumerate(zip(ref, ids)) if a != b), min(len(ref), len(ids)))
+                raise SystemExit(f"PARITY FAIL: prompt {idx} nospec vs {arm} at index {diff} "
+                                 f"(lengths {len(ref)} vs {len(ids)})")
+        parity = lines[idx].get("parity")
+        if parity and not re.search(r"\bPASS\b", parity):
+            raise SystemExit(f"PARITY FAIL: prompt {idx} {parity}")
+    return outputs, lines
+
 
 def load_tokenizer(path="/root/models/qwen4_nvfp4"):
     try:
@@ -45,8 +116,10 @@ def main():
             passthrough_kv.extend([extra[i], extra[i + 1]]); i += 2; continue
         i += 1
 
-    tok = load_tokenizer(tok_path)
     sel = PROMPTS[:1] if "--quick" in extra else PROMPTS
+    if not sel or max_new < 1:
+        raise SystemExit("FAIL: parity requires prompts and a positive generation length")
+    tok = load_tokenizer(tok_path)
     encoded = [(name, tok.encode(prompt)) for name, prompt in sel]
     ids_list_arg = ";".join(",".join(str(x) for x in ids) for _, ids in encoded)
 
@@ -74,40 +147,15 @@ def main():
         print("STDERR:", p.stderr)
         sys.exit(p.returncode)
 
-    cur_idx = -1
-    results = {}
     for line in p.stdout.splitlines():
-        if line.startswith("=== PROMPT_IDX "):
-            cur_idx = int(line.split()[2])
-            name, ids = encoded[cur_idx]
-            print(f"\n================ PROMPT [{name}] ({len(ids)} tokens) ================", flush=True)
-            results[cur_idx] = [None, None, None]
-        elif line.startswith("ALL_NOSPEC_IDS:"):
-            if cur_idx < 0: cur_idx = 0; results[0] = [None, None, None]
-            results[cur_idx][0] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-        elif line.startswith("ALL_DFLASH2_IDS:"):
-            if cur_idx < 0: cur_idx = 0; results[0] = [None, None, None]
-            results[cur_idx][1] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-        elif line.startswith("ALL_HYBRID_IDS:"):
-            if cur_idx < 0: cur_idx = 0; results[0] = [None, None, None]
-            results[cur_idx][2] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-        else:
+        if not line.startswith("ALL_"):
             print(" ", line)
-
+    results, _ = verify_engine_output(p.stdout, mode, len(encoded))
     for idx, (name, _) in enumerate(encoded):
-        nospec_ids, dflash_ids, hybrid_ids = results.get(idx, [None, None, None])
-        if nospec_ids and dflash_ids:
-            n = min(len(nospec_ids), len(dflash_ids))
-            mismatches = [i for i in range(n) if nospec_ids[i] != dflash_ids[i]]
-            print(f"\n[{name}] PARITY (nospec vs dflash2): {n - len(mismatches)}/{n} identical"
-                  + (f" (first diff idx {mismatches[0]}: {nospec_ids[mismatches[0]]} vs {dflash_ids[mismatches[0]]})" if mismatches else "  [100.000% BIT-EXACT!]"))
-        if dflash_ids and hybrid_ids:
-            n = min(len(dflash_ids), len(hybrid_ids))
-            mismatches = [i for i in range(n) if dflash_ids[i] != hybrid_ids[i]]
-            print(f"[{name}] PARITY (dflash2 vs hybrid): {n - len(mismatches)}/{n} identical"
-                  + (f" (first diff idx {mismatches[0]})" if mismatches else "  [100.000% BIT-EXACT!]"))
-        if dflash_ids:
-            print(f"  [{name}] Output preview: {tok.decode(dflash_ids[:70])[:240]!r}")
+        ids = results[idx]["nospec"]
+        for arm in MODE_ARMS[mode][1:]:
+            print(f"[{name}] PARITY (nospec vs {arm}): {len(ids)}/{len(ids)} identical  [100.000% BIT-EXACT!]")
+        print(f"  [{name}] Output preview: {tok.decode(ids[:70])[:240]!r}")
 
 if __name__ == "__main__":
     main()

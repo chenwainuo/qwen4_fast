@@ -9,23 +9,30 @@ Supports:
 
 There is NO "parity" suite in this script (argparse rejects it). For the
 0-diff speculative parity gate (nospec == dflash2/hybrid) use
-`tools/eval_longctx.py --mode both|hybrid-both` or the engine's own
-`--mode both|hybrid-both` [PARITY] line; see tests/test_eval_parity.py.
+`tools/eval_longctx.py --mode both|hybrid-both` or `tools/eval_engine.py --all`.
 
-Compares configurations (default: REF vs FLAGSHIP vs FAST4) on the EXACT SAME
-tokenized prompts via single-process --prompts-file batch execution.
+The first configuration supplies the token reference for subsequent configurations.
+By default this measures scores only. Supply minimum passing counts for every
+selected suite to gate each configuration against an explicit quality target.
 """
 import argparse
 import json
-import multiprocessing
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+if __package__:
+    from .eval_engine import verify_engine_output
+    from .eval_sandbox import check_humaneval_solution, norm_num
+else:
+    from eval_engine import verify_engine_output
+    from eval_sandbox import check_humaneval_solution, norm_num
 
 MODEL_DIR = "/root/models/qwen4_nvfp4"
 ENGINE_BIN = "/root/qwen4_engine/qwen4_fast"
@@ -115,6 +122,8 @@ def load_gsm8k(limit=200):
 
 
 def run_engine_batch(prompt_id_lists, mode, max_new, stop_ids, extra_flags, bin_path=None):
+    if not prompt_id_lists or not all(prompt_id_lists):
+        raise SystemExit("FAIL: empty prompt batch or request")
     if bin_path is None:
         bin_path = ENGINE_BIN
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
@@ -142,81 +151,29 @@ def run_engine_batch(prompt_id_lists, mode, max_new, stop_ids, extra_flags, bin_
         if os.path.exists(prompts_path):
             os.unlink(prompts_path)
 
-    outputs = {}
+    outputs, lines = verify_engine_output(p.stdout, mode, len(prompt_id_lists))
     stats = {}
-    cur_idx = 0
-    for line in p.stdout.splitlines():
-        if line.startswith("=== PROMPT_IDX "):
-            cur_idx = int(line.split()[2])
-        elif line.startswith("[DFLASH2]") or line.startswith("[NOSPEC]") or line.startswith("[HYBRID]"):
+    for idx, result in outputs.items():
+        for tag, ids in result.items():
+            line = lines[idx].get(tag, "")
             m_tps = re.search(r"([\d.]+)\s+tok/s", line)
             m_acc = re.search(r"avg_accept=([\d.]+)", line)
-            m_tok = re.search(r"\]\s+(\d+)\s+tokens", line)
-            tag = line.split("]")[0].lstrip("[").strip().lower()
-            stats.setdefault(cur_idx, {})[tag] = {
-                "tokens": int(m_tok.group(1)) if m_tok else 0,
+            stats.setdefault(idx, {})[tag] = {
+                "tokens": len(ids),
                 "tps": float(m_tps.group(1)) if m_tps else 0.0,
                 "avg_accept": float(m_acc.group(1)) if m_acc else 0.0,
             }
-        elif line.startswith("ALL_NOSPEC_IDS:"):
-            ids = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-            outputs.setdefault(cur_idx, {})["nospec"] = ids
-        elif line.startswith("ALL_DFLASH2_IDS:"):
-            ids = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-            outputs.setdefault(cur_idx, {})["dflash2"] = ids
-        elif line.startswith("ALL_HYBRID_IDS:"):
-            ids = [int(x) for x in line.split(":", 1)[1].split(",") if x]
-            outputs.setdefault(cur_idx, {})["hybrid"] = ids
     return outputs, stats, wall
 
 
-def _exec_worker(code_str, result_q):
-    try:
-        ns = {}
-        exec(code_str, ns, ns)
-        result_q.put((True, ""))
-    except Exception as e:
-        result_q.put((False, f"{type(e).__name__}: {e}"))
-
-
-def check_humaneval_solution(prompt_code, completion_text, test_code, entry_point, timeout_s=5.0):
-    # Extract clean Python code from completion
-    text = completion_text
-    # Strip any residual thinking block if emitted
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
-    # If fenced code block exists, extract first python block
-    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL)
-    if m:
-        body = m.group(1)
-    else:
-        body = text.split("```")[0]
-
-    # Decide whether model returned full function definition or indented body
-    if re.search(rf"^\s*def\s+{re.escape(entry_point)}\b", body, re.MULTILINE):
-        # Include prompt imports/helpers before the function definition if needed
-        full_prog = prompt_code + "\n" + body + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-    else:
-        # Ensure proper indentation for body continuation
-        lines = body.splitlines()
-        # Drop leading blank lines
-        while lines and not lines[0].strip():
-            lines.pop(0)
-        if lines and not lines[0].startswith((" ", "\t")):
-            lines = ["    " + ln if ln.strip() else ln for ln in lines]
-        full_prog = prompt_code + "\n".join(lines) + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-
-    q = multiprocessing.Queue()
-    proc = multiprocessing.Process(target=_exec_worker, args=(full_prog, q))
-    proc.start()
-    proc.join(timeout_s)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join(1.0)
-        return False, "Timeout"
-    if not q.empty():
-        return q.get()
-    return False, "NoResult"
+def compare_sequences(outputs, count, reference):
+    sequences = [outputs.get(i, {}).get("dflash2") for i in range(count)]
+    if not count or len(outputs) != count or not all(sequences):
+        raise SystemExit("FAIL: missing or empty DFlash2 result")
+    if reference is None:
+        return sequences, None
+    matches = sum(ids == reference[i] for i, ids in enumerate(sequences))
+    return sequences, f"{matches}/{count}"
 
 
 def extract_gsm8k_number(text):
@@ -239,20 +196,10 @@ def extract_gsm8k_number(text):
     return None
 
 
-def norm_num(s):
-    if s is None:
-        return None
-    try:
-        v = float(s)
-        if abs(v - round(v)) < 1e-6:
-            return str(int(round(v)))
-        return f"{v:.6g}"
-    except Exception:
-        return s.strip()
-
-
 def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
     rows = load_humaneval()[:limit]
+    if limit < 1 or len(rows) != limit or not configs:
+        raise SystemExit(f"FAIL: expected {limit} HumanEval tasks and at least one configuration, got {len(rows)} tasks")
     prompt_ids = []
     for r in rows:
         user_msg = (
@@ -264,16 +211,18 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
         prompt_ids.append(tok.encode(txt, add_special_tokens=False))
 
     summary = {}
-    ref_ids_map = None
+    reference = None
     for cfg_name, flags in configs:
         print(f"\n[HumanEval-{len(rows)}] Running {cfg_name} ({' '.join(flags)}) ...", flush=True)
         outputs, stats, wall = run_engine_batch(prompt_ids, "dflash2", max_new, stop_ids, flags)
+        sequences, exact = compare_sequences(outputs, len(rows), reference)
+        if reference is None:
+            reference = sequences
         passed = 0
-        tok_exact_vs_ref = 0
         tps_vals, acc_vals = [], []
         details = []
         for idx, r in enumerate(rows):
-            gen_ids = outputs.get(idx, {}).get("dflash2", [])
+            gen_ids = sequences[idx]
             # Strip trailing stop token before decoding
             clean_ids = [t for t in gen_ids if t not in stop_ids]
             text = tok.decode(clean_ids, skip_special_tokens=True)
@@ -285,8 +234,6 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
                 tps_vals.append(st["tps"])
             if st.get("avg_accept", 0) > 0:
                 acc_vals.append(st["avg_accept"])
-            if ref_ids_map is not None and gen_ids == ref_ids_map.get(idx):
-                tok_exact_vs_ref += 1
             details.append({
                 "task_id": r["task_id"],
                 "passed": ok,
@@ -295,9 +242,6 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
                 "tps": st.get("tps", 0.0),
                 "avg_accept": st.get("avg_accept", 0.0),
             })
-        if ref_ids_map is None:
-            ref_ids_map = {idx: outputs.get(idx, {}).get("dflash2", []) for idx in range(len(rows))}
-            tok_exact_vs_ref = len(rows)
 
         pass1 = 100.0 * passed / len(rows)
         avg_tps = sum(tps_vals) / max(1, len(tps_vals))
@@ -307,7 +251,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
             "passed": passed,
             "total": len(rows),
             "pass@1": round(pass1, 2),
-            "exact_seq_vs_ref": f"{tok_exact_vs_ref}/{len(rows)}",
+            **({"exact_seq_vs_ref": exact} if exact else {}),
             "avg_tps": round(avg_tps, 1),
             "avg_accept": round(avg_acc, 3),
             "wall_s": round(wall, 1),
@@ -315,7 +259,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
         }
         print(
             f"  => {cfg_name}: pass@1 = {passed}/{len(rows)} ({pass1:.2f}%) | "
-            f"exact_vs_ref = {tok_exact_vs_ref}/{len(rows)} | "
+            f"exact_vs_ref = {exact or 'N/A'} | "
             f"avg_tps = {avg_tps:.1f} tok/s (avg_accept={avg_acc:.3f}, wall={wall:.1f}s)",
             flush=True,
         )
@@ -326,7 +270,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
         for k, v in summary.items():
             lines.append(
                 f"  {k:12s}: pass@1={v['passed']:3d}/{v['total']} ({v['pass@1']:5.2f}%) | "
-                f"exact_vs_ref={v['exact_seq_vs_ref']:7s} | avg_tps={v['avg_tps']:6.1f} | "
+                f"exact_vs_ref={v.get('exact_seq_vs_ref', 'N/A'):7s} | avg_tps={v['avg_tps']:6.1f} | "
                 f"avg_accept={v['avg_accept']:.3f} | wall={v['wall_s']:.1f}s"
             )
         Path(f"{out_prefix}_humaneval{len(rows)}.txt").write_text("\n".join(lines) + "\n")
@@ -335,6 +279,8 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
 
 def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
     rows = load_gsm8k(limit)
+    if limit < 1 or len(rows) != limit or not configs:
+        raise SystemExit(f"FAIL: expected {limit} GSM8K tasks and at least one configuration, got {len(rows)} tasks")
     prompt_ids = []
     gold_nums = []
     for r in rows:
@@ -348,16 +294,18 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
         gold_nums.append(norm_num(extract_gsm8k_number(r["answer"])))
 
     summary = {}
-    ref_ids_map = None
+    reference = None
     for cfg_name, flags in configs:
         print(f"\n[GSM8K-{len(rows)}] Running {cfg_name} ({' '.join(flags)}) ...", flush=True)
         outputs, stats, wall = run_engine_batch(prompt_ids, "dflash2", max_new, stop_ids, flags)
+        sequences, exact = compare_sequences(outputs, len(rows), reference)
+        if reference is None:
+            reference = sequences
         correct = 0
-        tok_exact_vs_ref = 0
         tps_vals, acc_vals = [], []
         details = []
         for idx, r in enumerate(rows):
-            gen_ids = outputs.get(idx, {}).get("dflash2", [])
+            gen_ids = sequences[idx]
             clean_ids = [t for t in gen_ids if t not in stop_ids]
             text = tok.decode(clean_ids, skip_special_tokens=True)
             pred = norm_num(extract_gsm8k_number(text))
@@ -370,8 +318,6 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
                 tps_vals.append(st["tps"])
             if st.get("avg_accept", 0) > 0:
                 acc_vals.append(st["avg_accept"])
-            if ref_ids_map is not None and gen_ids == ref_ids_map.get(idx):
-                tok_exact_vs_ref += 1
             details.append({
                 "idx": idx,
                 "gold": gold,
@@ -381,9 +327,6 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
                 "tps": st.get("tps", 0.0),
                 "avg_accept": st.get("avg_accept", 0.0),
             })
-        if ref_ids_map is None:
-            ref_ids_map = {idx: outputs.get(idx, {}).get("dflash2", []) for idx in range(len(rows))}
-            tok_exact_vs_ref = len(rows)
 
         acc = 100.0 * correct / len(rows)
         avg_tps = sum(tps_vals) / max(1, len(tps_vals))
@@ -393,7 +336,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
             "correct": correct,
             "total": len(rows),
             "accuracy": round(acc, 2),
-            "exact_seq_vs_ref": f"{tok_exact_vs_ref}/{len(rows)}",
+            **({"exact_seq_vs_ref": exact} if exact else {}),
             "avg_tps": round(avg_tps, 1),
             "avg_accept": round(avg_acc, 3),
             "wall_s": round(wall, 1),
@@ -401,7 +344,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
         }
         print(
             f"  => {cfg_name}: accuracy = {correct}/{len(rows)} ({acc:.2f}%) | "
-            f"exact_vs_ref = {tok_exact_vs_ref}/{len(rows)} | "
+            f"exact_vs_ref = {exact or 'N/A'} | "
             f"avg_tps = {avg_tps:.1f} tok/s (avg_accept={avg_acc:.3f}, wall={wall:.1f}s)",
             flush=True,
         )
@@ -412,7 +355,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
         for k, v in summary.items():
             lines.append(
                 f"  {k:12s}: acc={v['correct']:3d}/{v['total']} ({v['accuracy']:5.2f}%) | "
-                f"exact_vs_ref={v['exact_seq_vs_ref']:7s} | avg_tps={v['avg_tps']:6.1f} | "
+                f"exact_vs_ref={v.get('exact_seq_vs_ref', 'N/A'):7s} | avg_tps={v['avg_tps']:6.1f} | "
                 f"avg_accept={v['avg_accept']:.3f} | wall={v['wall_s']:.1f}s"
             )
         Path(f"{out_prefix}_gsm8k{len(rows)}.txt").write_text("\n".join(lines) + "\n")
@@ -421,14 +364,17 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
 
 def main():
     global ENGINE_BIN, MODEL_DIR
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Measure accuracy or gate every selected configuration against supplied counts.")
     ap.add_argument("--suite", choices=["humaneval", "gsm8k", "all"], default="all")
     ap.add_argument("--configs", default="REF,FLAGSHIP,FAST4",
-                    help="Comma-separated configs: REF,FLAGSHIP,FAST4,HC_BF16,SH_BF16,JM_FP8")
+                    help="Comma-separated configs: IQ,REF,FLAGSHIP,FAST4,HC_BF16,SH_BF16,JM_FP8")
     ap.add_argument("--max-new-he", type=int, default=512)
     ap.add_argument("--max-new-gsm", type=int, default=512)
     ap.add_argument("--he-limit", type=int, default=164)
     ap.add_argument("--gsm-limit", type=int, default=200)
+    ap.add_argument("--min-he-passed", type=int, help="Minimum HumanEval pass count for each configuration")
+    ap.add_argument("--min-gsm-correct", type=int, help="Minimum GSM8K correct count for each configuration")
+    ap.add_argument("--require-gate", action="store_true", help="Reject measurement-only runs")
     ap.add_argument("--bin", default=ENGINE_BIN)
     ap.add_argument("--tokenizer", default=MODEL_DIR)
     ap.add_argument("--extra-flags", default="")
@@ -455,6 +401,7 @@ def main():
                         "--dflash", "./models_hf/iq3_xxs/dflash2_q4.q4iq",
                         "--expert-profile", "./profiles/expert_profile_q4ep.bin",
                         "--max-seq", "8192", "--kv", "int8"],
+        "IQ":        [],  # IQ paths and runtime flags come from --extra-flags.
         "REF":       ["--dense-bf16", "--jmeans-lmhead"],
         "FLAGSHIP":  ["--jmeans-lmhead"],
         "FAST4":     ["--nvfp4-lmhead", "--shared-fp8"],
@@ -471,17 +418,47 @@ def main():
         "FP4_TURBO": ["--fp4"],
         "JM_FP8":    ["--jmeans-lmhead", "--jmeans-fp8"],
     }
-    extra_cli = args.extra_flags.split() if args.extra_flags.strip() else []
-    configs = [(c.strip(), CONFIG_MAP[c.strip()] + extra_cli) for c in args.configs.split(",") if c.strip()]
+    names = [c.strip() for c in args.configs.split(",") if c.strip()]
+    if not names or len(set(names)) != len(names) or set(names) - CONFIG_MAP.keys():
+        ap.error("--configs must specify at least one known configuration without duplicates")
+    extra = args.extra_flags.split() if os.name == "nt" else shlex.split(args.extra_flags)
+    configs = [(name, CONFIG_MAP[name] + extra) for name in names]
+    suites = [
+        ("humaneval", run_humaneval_suite, args.max_new_he, args.he_limit, "passed", args.min_he_passed, "--min-he-passed"),
+        ("gsm8k", run_gsm8k_suite, args.max_new_gsm, args.gsm_limit, "correct", args.min_gsm_correct, "--min-gsm-correct"),
+    ]
+    gated = args.require_gate or args.min_he_passed is not None or args.min_gsm_correct is not None
+    for suite, _, max_new, limit, _, minimum, option in suites:
+        if args.suite not in (suite, "all"):
+            if minimum is not None:
+                ap.error(f"{option} requires --suite {suite} or all")
+            continue
+        if limit < 1 or max_new < 1:
+            ap.error(f"{suite} limit and generation length must be positive")
+        if gated and (minimum is None or not 1 <= minimum <= limit):
+            ap.error(f"quality gate requires {option} between 1 and {limit}")
 
     tok = load_tokenizer(args.tokenizer)
     stop_ids = get_stop_ids(tok)
     print(f"Tokenizer loaded. Stop IDs: {stop_ids}", flush=True)
 
-    if args.suite in ("humaneval", "all"):
-        run_humaneval_suite(tok, stop_ids, configs, args.max_new_he, args.out_prefix, args.he_limit)
-    if args.suite in ("gsm8k", "all"):
-        run_gsm8k_suite(tok, stop_ids, configs, args.max_new_gsm, args.out_prefix, args.gsm_limit)
+    failed = False
+    for suite, run, max_new, limit, metric, minimum, _ in suites:
+        if args.suite not in (suite, "all"):
+            continue
+        summary = run(tok, stop_ids, configs, max_new, args.out_prefix, limit)
+        if gated:
+            for name in names:
+                score = summary[name][metric]
+                passed = score >= minimum
+                failed |= not passed
+                print(f"{suite} {name}: {score}/{limit}, minimum {minimum} => {'PASS' if passed else 'FAIL'}")
+    if gated:
+        print(f"QUALITY GATE: {'FAIL' if failed else 'PASS'}")
+        if failed:
+            sys.exit(1)
+    else:
+        print("MEASUREMENT ONLY: no quality thresholds supplied")
 
 
 if __name__ == "__main__":

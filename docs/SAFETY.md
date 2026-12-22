@@ -14,7 +14,7 @@
 **Operational recommendations:**
 - **Prefer Tailscale over raw LAN or port-forwarding.** When Tailscale is installed, `qwen4 --phone` automatically detects your `100.x.y.z` Tailscale IP so traffic stays end-to-end WireGuard-encrypted.
 - **Do not expose port `8080` directly to the public internet.** `tools/serve.py` is a lightweight local stdlib HTTP server without TLS termination or multi-tenant rate limiting. If remote access beyond Tailscale is required, place it behind a TLS reverse proxy (Caddy/Nginx) with strict access controls.
-- **Zero telemetry:** Neither the native C++/CUDA/Metal engines nor `tools/serve.py` / `tools/scaffold.py` send analytics, prompts, or usage metrics anywhere. Network calls occur only when you explicitly download weights from Hugging Face, fetch release binaries from GitHub Releases, or install a requested CLI harness.
+- **Optional web search.** Inference runs locally. When you enable Web Search, the chat UI sends a search query through `/v1/search` to DuckDuckGo. The query can include the first 300 characters of your message. Leave search off for private prompts. Downloads, updates and installation can also contact external services.
 
 ---
 
@@ -39,6 +39,12 @@
 - **Binary Provenance & SHA-256 Verification:** Prebuilt release archives (`qwen4_fast-linux-x86_64.tar.gz`, `qwen4_fast-windows-x86_64.zip`, `qwen4_fast-macos-arm64.tar.gz`) are built transparently in GitHub Actions (`.github/workflows/build-release.yml`) alongside `SHA256SUMS.txt` and `release-manifest.json`. Both `deploy.sh` and `deploy.ps1` verify SHA-256 checksums against `SHA256SUMS.txt` before extracting binaries and refuse mismatched archives. You can pin a specific release tag via `QWEN4_RELEASE_TAG=v0.3.0`, or compile locally from source with `bash deploy.sh --build-from-source`.
 
 ---
+
+## Offline evaluation of generated Python
+
+The repository's HumanEval, LiveCodeBench and generated-project graders run generated Python with Linux `bwrap` (Bubblewrap), unprivileged user namespaces, and `/usr/bin/python3`. The runtime needs `--disable-userns` support. The runner clears the environment, creates a new network and PID namespace, mounts system libraries and the candidate read-only, provides a disposable `/tmp`, and bounds time, memory, file size and process creation. It aborts when isolation cannot start. No packages are installed by these tools. GSM8K and ordinary inference do not require Bubblewrap.
+
+Use a dedicated evaluation machine for untrusted submissions. Namespace isolation shares the host kernel and does not establish that a candidate is honest. Verify the dataset version, keep private inputs and logs outside published artifacts, and inspect failed executions before treating results as comparable. The desktop service does not execute these graders.
 
 ## 4. Agentic Coding & Tool-Execution Boundaries
 

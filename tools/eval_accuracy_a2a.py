@@ -15,13 +15,17 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
-import multiprocessing
 import os
 import re
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+if __package__:
+    from .eval_sandbox import check_humaneval_solution, norm_num
+else:
+    from eval_sandbox import check_humaneval_solution, norm_num
 
 
 DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.home() / ".cache" / "qwen4_eval")
@@ -120,44 +124,6 @@ def chat_complete(
     return "".join(chunks), ctok, ttft, gen_s
 
 
-def _exec_worker(code_str: str, result_q: Any) -> None:
-    try:
-        ns: Dict[str, Any] = {}
-        exec(code_str, ns, ns)
-        result_q.put((True, ""))
-    except Exception as exc:
-        result_q.put((False, f"{type(exc).__name__}: {exc}"))
-
-
-def check_humaneval_solution(prompt_code: str, completion_text: str, test_code: str, entry_point: str, timeout_s: float = 5.0) -> Tuple[bool, str]:
-    text = completion_text
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
-    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL)
-    body = m.group(1) if m else text.split("```")[0]
-    if re.search(rf"^\s*def\s+{re.escape(entry_point)}\b", body, re.MULTILINE):
-        full_prog = prompt_code + "\n" + body + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-    else:
-        lines = body.splitlines()
-        while lines and not lines[0].strip():
-            lines.pop(0)
-        if lines and not lines[0].startswith((" ", "\t")):
-            lines = ["    " + ln if ln.strip() else ln for ln in lines]
-        full_prog = prompt_code + "\n".join(lines) + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
-
-    q: Any = multiprocessing.Queue()
-    proc = multiprocessing.Process(target=_exec_worker, args=(full_prog, q))
-    proc.start()
-    proc.join(timeout_s)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join(1.0)
-        return False, "Timeout"
-    if not q.empty():
-        return q.get()
-    return False, "NoResult"
-
-
 def extract_gsm8k_number(text: str) -> Optional[str]:
     if "</think>" in text:
         text = text.split("</think>", 1)[1]
@@ -173,18 +139,6 @@ def extract_gsm8k_number(text: str) -> Optional[str]:
     if nums:
         return nums[-1].replace(",", "").strip()
     return None
-
-
-def norm_num(s: Optional[str]) -> Optional[str]:
-    if s is None:
-        return None
-    try:
-        v = float(s)
-        if abs(v - round(v)) < 1e-6:
-            return str(int(round(v)))
-        return f"{v:.6g}"
-    except Exception:
-        return s.strip()
 
 
 def run_humaneval(base_url: str, api_key: str, model_id: str, limit: int, max_tokens: int) -> Dict[str, Any]:

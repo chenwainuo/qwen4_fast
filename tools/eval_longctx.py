@@ -112,8 +112,10 @@ def main():
     ap.add_argument("--model-dir", default="/root/models/qwen4_nvfp4")
     args, extra = ap.parse_known_args()
 
-    tok = load_tokenizer(args.model_dir)
     lengths = [int(x) for x in args.lengths.split(",") if x.strip()]
+    if not lengths or min(lengths) < 1 or args.max_new < 1:
+        ap.error("expected positive prompt lengths and --max-new")
+    tok = load_tokenizer(args.model_dir)
     passkeys = [f"{7319402 + i * 114271}" for i in range(len(lengths))]
 
     print(f"Building {len(lengths)} Needle-in-a-Haystack prompts (depth={args.depth:.0%}, task={args.task})...", flush=True)
@@ -180,6 +182,7 @@ def main():
         else:
             print(line, flush=True)
 
+    proc.stdout.close()
     ret = proc.wait()
     os.unlink(pfile)
     if ret != 0:
@@ -219,7 +222,7 @@ def main():
             ok, parity = True, "N/A"
         ref_ids = o.get(spec_key) or o.get("nospec") or []
         text = tok.decode(ref_ids)
-        hit = pk in text[:120]
+        hit = re.search(rf"(?<!\d){pk}(?!\d)", text[:120]) is not None
         needle_ok_count += hit
         print(f"{len(ids):>9,} | {pf_tps:>8.1f} t/s | {ttft_s:>6.3f}s | {ns_tps:>7.1f} t/s | {df_tps:>8.1f} t/s | {acc:>6.2f} | {parity:>8} | {'PASS' if hit else 'FAIL':>6}")
         if check_parity and not ok:

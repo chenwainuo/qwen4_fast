@@ -21,19 +21,24 @@ import argparse
 import base64
 import json
 import math
-import os
-import pickle
+import pickletools
 import re
 import subprocess
-import sys
-import tempfile
 import time
 import urllib.request
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from huggingface_hub import hf_hub_download
+if __package__:
+    from .eval_sandbox import run_python
+else:
+    from eval_sandbox import run_python
+
+
+def hf_hub_download(*args, **kwargs):
+    from huggingface_hub import hf_hub_download as download
+    return download(*args, **kwargs)
 
 
 # ============================================================================
@@ -311,10 +316,27 @@ def decode_lcb_tests(raw: str) -> List[Dict[str, Any]]:
     if not raw:
         return []
     try:
-        return json.loads(raw)
-    except Exception:
-        decoded = pickle.loads(zlib.decompress(base64.b64decode(raw.encode("utf-8"))))
-        return json.loads(decoded) if isinstance(decoded, str) else decoded
+        tests = json.loads(raw)
+    except json.JSONDecodeError:
+        # The LCB archive wraps a single JSON string in a pickle. Read only
+        # the literal and reject object construction, references and trailing data.
+        decoder = zlib.decompressobj()
+        blob = decoder.decompress(base64.b64decode(raw, validate=True), 64 * 1024 * 1024)
+        if not decoder.eof or decoder.unused_data:
+            raise ValueError("Invalid or oversized LCB test archive")
+        literal = None
+        for op, value, offset in pickletools.genops(blob):
+            if op.name in ("PROTO", "FRAME", "MEMOIZE", "BINPUT", "LONG_BINPUT"):
+                continue
+            if op.name == "STOP" and offset == len(blob) - 1 and literal is not None:
+                break
+            if literal is not None or op.name not in ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8"):
+                raise ValueError("Unsupported LCB archive content")
+            literal = value
+        tests = json.loads(literal)
+    if not isinstance(tests, list) or not all(isinstance(t, dict) for t in tests):
+        raise ValueError("Invalid LCB test list")
+    return tests
 
 
 def _norm_out(s: str) -> List[str]:
@@ -327,74 +349,46 @@ def grade_lcb_problem(code: str, tests: List[Dict[str, Any]], starter_code: str,
     if not tests:
         return False, "no_tests"
     is_func = bool(starter_code.strip()) or (tests[0].get("testtype") == "functional")
-    with tempfile.TemporaryDirectory(prefix="lcb_") as td:
-        if not is_func:
-            sol_p = os.path.join(td, "sol.py")
-            with open(sol_p, "w", encoding="utf-8") as f:
-                f.write(code + "\n")
-            for ti, tc in enumerate(tests):
-                inp = str(tc.get("input", ""))
-                exp = str(tc.get("output", ""))
-                try:
-                    r = subprocess.run(
-                        [sys.executable, sol_p],
-                        input=inp,
-                        capture_output=True,
-                        text=True,
-                        timeout=4.0,
-                        cwd=td,
-                    )
-                except subprocess.TimeoutExpired:
-                    return False, f"timeout_tc{ti}"
-                if r.returncode != 0:
-                    return False, f"rte_tc{ti}"
-                if _norm_out(r.stdout) != _norm_out(exp):
-                    return False, f"wa_tc{ti}"
-            return True, "pass"
-        else:
-            # Functional (LeetCode-style) harness
-            fn_name = metadata.get("func_name", "")
-            runner_p = os.path.join(td, "run_func.py")
-            harness = (
-                "import json, sys\n"
-                "from typing import *\n"
-                "from collections import *\n"
-                "from itertools import *\n"
-                "from functools import *\n"
-                "from bisect import *\n"
-                "from heapq import *\n"
-                "import math\n\n"
-                + code
-                + "\n\n"
-                "tests = json.load(open(sys.argv[1]))\n"
-                f"fn_name = {json.dumps(fn_name)}\n"
-                "for ti, tc in enumerate(tests):\n"
-                "    args = [json.loads(line) for line in tc['input'].strip().splitlines() if line.strip()]\n"
-                "    exp = json.loads(tc['output'].strip())\n"
-                "    if 'Solution' in globals():\n"
-                "        obj = Solution()\n"
-                "        fn = getattr(obj, fn_name)\n"
-                "    else:\n"
-                "        fn = globals()[fn_name]\n"
-                "    got = fn(*args)\n"
-                "    if isinstance(got, tuple): got = list(got)\n"
-                "    if got != exp:\n"
-                "        print(f'WA {ti}')\n"
-                "        sys.exit(2)\n"
-                "print('OK')\n"
-            )
-            tc_p = os.path.join(td, "tests.json")
-            with open(tc_p, "w", encoding="utf-8") as f:
-                json.dump(tests, f)
-            with open(runner_p, "w", encoding="utf-8") as f:
-                f.write(harness)
+    if not is_func:
+        for ti, tc in enumerate(tests):
             try:
-                r = subprocess.run([sys.executable, runner_p, tc_p], capture_output=True, text=True, timeout=15.0, cwd=td)
+                rc, output = run_python(code, stdin=str(tc["input"]), timeout=4.0)
             except subprocess.TimeoutExpired:
-                return False, "timeout_func"
-            if r.returncode == 0 and "OK" in r.stdout:
-                return True, "pass"
-            return False, f"fail_func_rc{r.returncode}"
+                return False, f"timeout_tc{ti}"
+            if rc:
+                return False, f"rte_tc{ti}"
+            if _norm_out(output) != _norm_out(str(tc["output"])):
+                return False, f"wa_tc{ti}"
+        return True, "pass"
+
+    harness = """from __future__ import annotations
+import json, sys, math
+from typing import *
+from collections import *
+from itertools import *
+from functools import *
+from bisect import *
+from heapq import *
+__name__ = 'candidate'
+""" + code + "\n\n" + """
+import json, sys
+fn_name, tests = json.load(sys.stdin)
+for tc in tests:
+    args = [json.loads(line) for line in tc['input'].strip().splitlines() if line.strip()]
+    fn = getattr(Solution(), fn_name) if 'Solution' in globals() else globals()[fn_name]
+    got = fn(*args)
+    if isinstance(got, tuple): got = list(got)
+    if got != json.loads(tc['output'].strip()):
+        sys.exit(2)
+print('\\n__checks_completed__')
+"""
+    try:
+        rc, output = run_python(harness, stdin=json.dumps([metadata["func_name"], tests]), timeout=15.0)
+    except subprocess.TimeoutExpired:
+        return False, "timeout_func"
+    if rc == 0 and output.endswith("\n__checks_completed__\n"):
+        return True, "pass"
+    return False, f"fail_func_rc{rc}"
 
 
 def run_lcb(
@@ -614,18 +608,22 @@ def grade_bfcl_calls(tool_calls: List[Dict[str, Any]], ground_truth: Optional[Li
             return False
         parsed.append((name, args))
 
-    # Order-independent bipartite greedy match for parallel calls
-    used = [False] * len(parsed)
-    for gt_entry in ground_truth:
-        matched = False
-        for pi, (pname, pargs) in enumerate(parsed):
-            if not used[pi] and _single_call_matches(pname, pargs, gt_entry):
-                used[pi] = True
-                matched = True
-                break
-        if not matched:
-            return False
-    return True
+    # A flexible reference can take a call needed by a more restrictive one.
+    matches = [[i for i, (name, args) in enumerate(parsed) if _single_call_matches(name, args, gt)]
+               for gt in ground_truth]
+    owners = {}
+
+    def assign(index, seen):
+        for candidate in matches[index]:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            if candidate not in owners or assign(owners[candidate], seen):
+                owners[candidate] = index
+                return True
+        return False
+
+    return all(assign(i, set()) for i in range(len(matches)))
 
 
 def run_bfcl(
