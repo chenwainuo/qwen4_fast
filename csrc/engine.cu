@@ -301,6 +301,7 @@ struct PleHostTable {
             FILE* fp = fopen(fpath.c_str(), "rb");
             if (!fp) continue;
             if (fread(&hlen, 8, 1, fp) != 1) { fclose(fp); continue; }
+            if (hlen > (256ULL << 20)) { fclose(fp); continue; }
             hdr.resize(hlen);
             if (fread(&hdr[0], 1, hlen, fp) != hlen) { fclose(fp); continue; }
             fclose(fp);
@@ -308,6 +309,7 @@ struct PleHostTable {
             int fd = open(fpath.c_str(), O_RDONLY);
             if (fd < 0) continue;
             if (pread(fd, &hlen, 8, 0) != 8) { close(fd); continue; }
+            if (hlen > (256ULL << 20)) { close(fd); continue; }
             hdr.resize(hlen);
             if (pread(fd, &hdr[0], hlen, 8) != (ssize_t)hlen) { close(fd); continue; }
             close(fd);
@@ -325,12 +327,39 @@ struct PleHostTable {
                 uint64_t start_b = strtoull(hdr.c_str() + doff, nullptr, 10);
                 size_t comma = hdr.find(',', doff);
                 uint64_t end_b = strtoull(hdr.c_str() + comma + 1, nullptr, 10);
+                if (comma == std::string::npos || end_b < start_b) break;
                 locs.push_back({sidx, fpath, 8 + hlen + start_b, end_b - start_b});
             }
         }
         if (locs.size() != NUM_SHARDS) {
             fprintf(stderr, "Expected %zu PLE shards, found %zu\n", NUM_SHARDS, locs.size());
             std::exit(1);
+        }
+
+        // Validate every shard before writing into the pinned allocation: index
+        // range, uniqueness, exact payload size, and in-file extent. A malicious
+        // or corrupt header must not produce an out-of-bounds host write.
+        const uint64_t shard_bytes = (uint64_t)SHARD_ROWS * PLE_HEAD_DIM;
+        std::vector<bool> seen(NUM_SHARDS, false);
+        for (const auto& loc : locs) {
+            if (loc.shard_idx < 0 || (size_t)loc.shard_idx >= NUM_SHARDS) {
+                fprintf(stderr, "PLE shard index out of range: %d\n", loc.shard_idx); std::exit(1);
+            }
+            if (seen[loc.shard_idx]) {
+                fprintf(stderr, "Duplicate PLE shard index: %d\n", loc.shard_idx); std::exit(1);
+            }
+            seen[loc.shard_idx] = true;
+            if (loc.nbytes != shard_bytes) {
+                fprintf(stderr, "PLE shard %d payload size %llu != expected %llu\n", loc.shard_idx,
+                        (unsigned long long)loc.nbytes, (unsigned long long)shard_bytes); std::exit(1);
+            }
+            FILE* sf = fopen(loc.file_path.c_str(), "rb");
+            if (!sf) { fprintf(stderr, "Cannot open PLE shard file %s\n", loc.file_path.c_str()); std::exit(1); }
+            if (fseek(sf, 0, SEEK_END) != 0) { fclose(sf); fprintf(stderr, "Cannot seek PLE shard file\n"); std::exit(1); }
+            long fsz = ftell(sf); fclose(sf);
+            if (fsz < 0 || loc.file_offset > (uint64_t)fsz || loc.nbytes > (uint64_t)fsz - loc.file_offset) {
+                fprintf(stderr, "PLE shard %d extent past EOF in %s\n", loc.shard_idx, loc.file_path.c_str()); std::exit(1);
+            }
         }
 
         // Parallel read across 16 threads directly into pinned mapped RAM!

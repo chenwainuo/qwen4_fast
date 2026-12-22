@@ -1349,10 +1349,13 @@ struct Qwen4IQEngine {
                 mf.read_tensor_host("ple.vocab_sizes", h_ple_vsz.data());
             }
             for (int h = 0; h < PLE_NUM_HEADS; ++h) {
+                // Overflow-safe range check: offs + vsz could wrap int64 for a
+                // malicious table, so compare with subtraction instead of adding.
                 if (h_ple_offs[h] < 0 || h_ple_vsz[h] <= 0 ||
-                    h_ple_offs[h] + h_ple_vsz[h] > (int64_t)pinfo.rows) {
-                    fprintf(stderr, "ERROR: PLE head %d range [%lld, %lld) exceeds table rows %llu\n",
-                            h, (long long)h_ple_offs[h], (long long)(h_ple_offs[h] + h_ple_vsz[h]),
+                    (uint64_t)h_ple_offs[h] > pinfo.rows ||
+                    (uint64_t)h_ple_vsz[h] > pinfo.rows - (uint64_t)h_ple_offs[h]) {
+                    fprintf(stderr, "ERROR: PLE head %d offset %lld size %lld exceeds table rows %llu\n",
+                            h, (long long)h_ple_offs[h], (long long)h_ple_vsz[h],
                             (unsigned long long)pinfo.rows);
                     std::exit(1);
                 }
