@@ -478,6 +478,9 @@ def build_default_engine_cmd(
             prof = str(cand_b)
     if prof:
         cmd.extend(["--expert-profile", prof])
+    vr_reserve = os.environ.get("QWEN4_VRAM_RESERVE_MB", "").strip()
+    if vr_reserve:
+        cmd.extend(["--vram-reserve-mb", vr_reserve])
     desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
     if iq_model_path is not None:
         desc = f"iq ({iq_model_path.name}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
