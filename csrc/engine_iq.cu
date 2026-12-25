@@ -402,16 +402,30 @@ struct Qwen4IQEngine {
     int begin_layer() const { return front ? cut : 0; }
     int end_layer() const { return first_half ? cut : NUM_LAYERS; }
     cudaEvent_t handoff = nullptr;
+    // Two bridge slots so device 1 can run chunk k+1 while device 0 runs chunk k (prefill only).
     int64_t *bridge_ids = nullptr;
     int *bridge_pos = nullptr;
     int8_t *bridge_path = nullptr;
     TreeSpecIQ *bridge_tree = nullptr;
     __nv_bfloat16 *bridge_hyper = nullptr, *bridge_norm = nullptr;
     block_q8_1 *bridge_q8 = nullptr;
+    size_t bridge_rows = 0;
+    // Device 1 finished writing slot s (owned by device 1, recorded on front->stream).
+    cudaEvent_t slot_ready[2]{};
+    // Device 0 finished reading slot s (owned by device 0, recorded on device-0 stream).
+    cudaEvent_t slot_free[2]{};
 
     void init_link() {
         if (first_half || front)
             CUDA_CHECK(cudaEventCreateWithFlags(&handoff, cudaEventDisableTiming));
+        // A cudaEvent can only be recorded on the device that created it, so each split engine
+        // owns one side: the front half owns slot_ready (it records), device 0 owns slot_free.
+        if (first_half) {
+            for (int s = 0; s < 2; ++s) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&slot_ready[s], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventRecord(slot_ready[s]));
+            }
+        }
         if (!front) return;
         if (pf_chunk != front->pf_chunk || max_verify_T != front->max_verify_T ||
             kv_mode != front->kv_mode || max_verify_T != 8 || !has_dflash) {
@@ -422,16 +436,79 @@ struct Qwen4IQEngine {
         auto alloc = [](auto **p, size_t n) {
             CUDA_CHECK(cudaHostAlloc(p,n*sizeof(**p),cudaHostAllocPortable));
         };
-        alloc(&bridge_ids,rows);
+        alloc(&bridge_ids,2*rows);
         alloc(&bridge_pos,1);
         alloc(&bridge_path,8);
         alloc(&bridge_tree,1);
-        alloc(&bridge_hyper,rows*HC_DIM);
-        alloc(&bridge_norm,rows*HC_DIM);
-        alloc(&bridge_q8,128*256);
+        alloc(&bridge_hyper,2*rows*HC_DIM);
+        alloc(&bridge_norm,2*rows*HC_DIM);
+        alloc(&bridge_q8,2*128*256);
+        bridge_rows = rows;
+        for (int s = 0; s < 2; ++s) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&slot_free[s], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventRecord(slot_free[s]));
+        }
+        // Serial paths (single chunk, decode graphs) keep sharing device 0's staging buffer, which
+        // the front reads through its own mapping. Pipelined prefill switches to per-device
+        // staging (see prefill) so both halves can stage their own rows.
         CUDA_CHECK(cudaSetDevice(1));
-        CUDA_CHECK(cudaHostGetDevicePointer(&front->d_ple_stage,h_ple_stage,0));
+        CUDA_CHECK(cudaHostGetDevicePointer(&front->d_ple_stage, h_ple_stage, 0));
         CUDA_CHECK(cudaSetDevice(0));
+    }
+
+    // Pipelined prefill: device 1 reads the rows staged by stage_front_ple() in its own buffer.
+    void use_front_ple_buffer(bool own) {
+        if (!front) return;
+        CUDA_CHECK(cudaSetDevice(1));
+        CUDA_CHECK(cudaHostGetDevicePointer(&front->d_ple_stage, own ? front->h_ple_stage : h_ple_stage, 0));
+        CUDA_CHECK(cudaSetDevice(0));
+    }
+
+    // Start the front half on chunk [pos, pos+b) into bridge slot s. Called before the
+    // current chunk's device-0 stage so both devices work on different chunks at once.
+    void launch_front_chunk(int s, int b, bool sparse, int imm, const int64_t* host_ids) {
+        auto *ids_s = bridge_ids + (size_t)s * bridge_rows;
+        auto *hyper_s = bridge_hyper + (size_t)s * bridge_rows * HC_DIM;
+        auto *norm_s = bridge_norm + (size_t)s * bridge_rows * HC_DIM;
+        CUDA_CHECK(cudaSetDevice(1));
+        // Slot s must be free on device 0 before device 1 overwrites it. The ids copy comes after
+        // the wait so it cannot land in a slot device 0 is still reading.
+        CUDA_CHECK(cudaStreamWaitEvent(front->stream, slot_free[s], 0));
+        CUDA_CHECK(cudaMemcpyAsync(ids_s, host_ids, (size_t)b * sizeof(int64_t), cudaMemcpyHostToDevice, front->stream));
+        CUDA_CHECK(cudaMemcpyAsync(front->d_tok_ids, ids_s, (size_t)b * sizeof(int64_t), cudaMemcpyDeviceToDevice, front->stream));
+        front->forward_target_body(b, false, sparse, nullptr, imm, false, false, nullptr);
+        CUDA_CHECK(cudaMemcpyAsync(hyper_s, front->d_hyper, (size_t)b * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, front->stream));
+        CUDA_CHECK(cudaMemcpyAsync(norm_s, front->d_normed, (size_t)b * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, front->stream));
+        CUDA_CHECK(cudaEventRecord(front->slot_ready[s], front->stream));
+        CUDA_CHECK(cudaEventRecord(front->ple_stage_ev, front->stream));
+        CUDA_CHECK(cudaSetDevice(0));
+    }
+
+    // Stage the front half's PLE rows (its layer-1 lookup) into front->h_ple_stage. The rows are
+    // resolved with the tail of the chunk before this one, saved/restored around the call.
+    void stage_front_ple(int p, const std::vector<int64_t>& ids, int b) {
+        if (!front || !front->ple_direct_mode) return;
+        CUDA_CHECK(cudaEventSynchronize(front->ple_stage_ev));
+        std::vector<int64_t> scratch(front->ple_stage_rows);
+        ple_resolve_rows(ids.data() + p, b, h_ple_prev_cpu, nullptr, h_ple_mult.data(), h_ple_offs.data(),
+                         h_ple_vsz.data(), scratch.data());
+        std::string err;
+        if (!front->ple_direct.read_rows(scratch.data(), (size_t)b * PLE_NUM_HEADS, front->h_ple_stage, err)) {
+            fprintf(stderr, "ERROR: PLE direct staging failed: %s\n", err.c_str());
+            std::exit(1);
+        }
+    }
+
+    // Device-0 half of chunk [pos, pos+b) whose front output sits in bridge slot s.
+    void forward_back_chunk(int s, int b, bool sparse, int imm, bool run_lm_head) {
+        auto *hyper_s = bridge_hyper + (size_t)s * bridge_rows * HC_DIM;
+        auto *norm_s = bridge_norm + (size_t)s * bridge_rows * HC_DIM;
+        // Wait for slot s (the front's event), pull it into device 0, release the slot.
+        CUDA_CHECK(cudaStreamWaitEvent(stream, front->slot_ready[s], 0));
+        CUDA_CHECK(cudaMemcpyAsync(d_hyper, hyper_s, (size_t)b * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_normed, norm_s, (size_t)b * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(slot_free[s], stream));
+        forward_target_body(b, false, sparse, nullptr, imm, run_lm_head, false, nullptr, true);
     }
 
     // Cross-device events join the two streams during graph capture and eager prefill.
@@ -942,7 +1019,7 @@ struct Qwen4IQEngine {
             DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8H);
             #undef CALL_DQ_S8H
             half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
-            CUBLAS_CHECK(cublasGemmEx(
+                        CUBLAS_CHECK(cublasGemmEx(
                 cublas_h,
                 CUBLAS_OP_T, CUBLAS_OP_N,
                 W.N, B, W.K,
@@ -1877,7 +1954,11 @@ struct Qwen4IQEngine {
         }
 
         init_link();
-        if (first_half) return;  // Device 0 captures both streams in the same graph.
+        if (first_half) {
+            // The split front half keeps its own checkpoints (layers 0-19 state only).
+            prefix_cache.init(prefix_cache_slots, has_dflash);
+            return;  // Device 0 captures both streams in the same graph.
+        }
         prefix_cache.init(prefix_cache_slots, has_dflash);
         reset_state();
         capture_graphs();
@@ -2367,6 +2448,7 @@ struct Qwen4IQEngine {
         cur_pos = 0;
         df_ctx_len = 0;
         prefix_cache.invalidate_all();  // PR #8/#6: cold reset drops all checkpoints
+        if (front) front->prefix_cache.invalidate_all();
         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
         h_ple_prev_cpu[0] = h_ple_prev_cpu[1] = PLE_EOS_ID;
@@ -2503,20 +2585,21 @@ struct Qwen4IQEngine {
     }
 
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false,
-                             std::future<void>* ple_fill = nullptr) {
+                             std::future<void>* ple_fill = nullptr, bool skip_front_link = false) {
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
         bool need_dense_q8 = exact_path;
         const TreeSpecIQ* ts = (use_tree_spec && is_verify && B <= 8) ? d_tree_spec : nullptr;
 
-        if (front) {
+        if (front && !skip_front_link) {
             forward_front(B, is_verify, use_sparse, pos_ptr, pos_imm, use_tree_spec, ple_fill);
-        } else {
+        } else if (!skip_front_link) {
             k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
             // Initial grouped RMSNorm for Layer 0 attn HC
             k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
         }
+        // skip_front_link: d_hyper/d_normed already hold the front half's output from the bridge.
         int gdn_idx = begin_layer()/4*3, qsa_idx = begin_layer()/4, tap_idx = 0;
 
         // Wave 7: 8-way multi-block split-K HC down_inj (17*8=136 blocks = 100% SM saturation!)
@@ -3458,6 +3541,12 @@ struct Qwen4IQEngine {
         // A hit also needs to restore the DFlash anchor and reset the tree state.
         int start_pos = 0;
         int slot_idx = prefix_cache.find_best_slot(ids);
+        if (slot_idx >= 0 && front) {
+            // The split front half keeps its own copy of every checkpoint. A hit only counts when
+            // both caches hold the same prefix at the same depth; otherwise both start cold.
+            const int fs = front->prefix_cache.find_best_slot(ids);
+            if (fs < 0 || front->prefix_cache.slots[fs].pos != prefix_cache.slots[slot_idx].pos) slot_idx = -1;
+        }
         if (slot_idx >= 0) {
             if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
                 CUDA_CHECK(cudaStreamSynchronize(stream_copy));
@@ -3466,6 +3555,22 @@ struct Qwen4IQEngine {
             start_pos = prefix_cache.restore_checkpoint(
                 slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                 d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            if (front) {
+                const int fs = front->prefix_cache.find_best_slot(ids);
+                CUDA_CHECK(cudaSetDevice(1));
+                const int fpos = front->prefix_cache.restore_checkpoint(
+                    fs, front->d_gdn_state, front->d_gdn_conv_state, front->d_ple_conv_state,
+                    front->d_ple_prev, front->d_idx_tail, front->d_df_k_cache, front->d_df_v_cache,
+                    false, front->stream);
+                CUDA_CHECK(cudaStreamSynchronize(front->stream));
+                CUDA_CHECK(cudaSetDevice(0));
+                if (fpos != start_pos) {
+                    fprintf(stderr, "WARNING: split prefix caches disagree; cold reset\n");
+                    reset_state();
+                    start_pos = 0;
+                }
+            }
+            if (start_pos > 0) {
             cur_pos = start_pos;
             df_ctx_len = start_pos;
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -3480,7 +3585,9 @@ struct Qwen4IQEngine {
             h_ple_prev_cpu[0] = (start_pos >= 2) ? ids[start_pos - 2] : PLE_EOS_ID;
             h_ple_prev_cpu[1] = (start_pos >= 1) ? ids[start_pos - 1] : PLE_EOS_ID;
             prefix_cache.invalidate_after(start_pos);
+            if (front) front->prefix_cache.invalidate_after(start_pos);
             pf_last_reused = (uint64_t)start_pos;
+            }
         } else {
             reset_state();
         }
@@ -3498,6 +3605,93 @@ struct Qwen4IQEngine {
         // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
         int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
+        // Multi-chunk split prefill: device 1 runs chunk k+1 while device 0 runs chunk k.
+        // Each chunk depends only on its predecessor's state, and the two devices own
+        // disjoint state, so the pipelined result is bit-identical to the serial one.
+        const bool pipelined = front != nullptr && pf_chunk > 0 && N - start_pos > pf_chunk;
+        if (front) use_front_ple_buffer(pipelined);
+        if (pipelined) {
+            auto advance_prev = [&](int p, int B) {
+                if (B >= 2) { h_ple_prev_cpu[0] = ids[p + B - 2]; h_ple_prev_cpu[1] = ids[p + B - 1]; }
+                else        { h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = ids[p]; }
+            };
+            auto start_front = [&](int s, int p, int B) {
+                // Stage device 1's own PLE rows, then queue its half into slot s.
+                if (front->ple_direct_mode) stage_front_ple(p, ids, B);
+                launch_front_chunk(s, B, (p + B > 2051), p, ids.data() + p);
+            };
+            // Chunk 0: stage device-0 rows, then start its front half into slot 0.
+            {
+                int B0 = std::min(pf_chunk, N - start_pos);
+                const double before = ple_debug ? ple_pf.io_ms : 0;
+                ple_stage_batch(ids.data() + start_pos, B0, nullptr);
+                if (ple_debug) ple_sync_io_ms += ple_pf.io_ms - before;
+                ple_stage_done();
+                start_front(0, start_pos, B0);
+            }
+            int chunk_idx = 0;
+            for (int p = start_pos; p < N; p += pf_chunk, ++chunk_idx) {
+                int B = std::min(pf_chunk, N - p);
+                bool sparse = (p + B > 2051);
+                const int s = chunk_idx & 1;
+                const int np = p + B;
+                const int nB = (np < N) ? std::min(pf_chunk, N - np) : 0;
+                // Snapshot on the front stream before lookahead advances its recurrent state.
+                if (prefix_cache.enabled && np == ckpt_target) {
+                    CUDA_CHECK(cudaSetDevice(1));
+                    front->prefix_cache.save_checkpoint(
+                        np, ids.data(), front->d_gdn_state, front->d_gdn_conv_state,
+                        front->d_ple_conv_state, front->d_ple_prev, front->d_idx_tail,
+                        front->d_df_k_cache, front->d_df_v_cache, false, front->stream);
+                    CUDA_CHECK(cudaStreamSynchronize(front->stream));
+                    CUDA_CHECK(cudaSetDevice(0));
+                }
+                // Kick off the next chunk's front half into the other slot while device 0 runs this one.
+                // Its PLE resolver needs the tail of the chunk before it (this chunk's last tokens).
+                if (nB > 0) {
+                    const std::array<int64_t, 2> tail{ids[np - 2], ids[np - 1]};
+                    const std::array<int64_t, 2> saved{h_ple_prev_cpu[0], h_ple_prev_cpu[1]};
+                    h_ple_prev_cpu[0] = tail[0]; h_ple_prev_cpu[1] = tail[1];
+                    start_front(s ^ 1, np, nB);
+                    h_ple_prev_cpu[0] = saved[0]; h_ple_prev_cpu[1] = saved[1];
+                }
+                forward_back_chunk(s, B, sparse, p, p + B == N);
+                ple_stage_done();
+                advance_prev(p, B);
+                if (nB > 0) {
+                    // Device-0 PLE rows for the next chunk: its front half is already queued.
+                    ple_stage_batch(ids.data() + np, nB, nullptr);
+                    ple_stage_done();
+                }
+                if (has_dflash && p + B > df_win_start) {
+                    int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
+                    dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
+                }
+                cur_pos = p + B;
+                if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
+                    prefix_cache.save_checkpoint(
+                        cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                        d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+                }
+            }
+            pf_last_prefilled = (uint64_t)(N - start_pos);
+            int64_t next_tok_p = 0;
+            if (enable_sampling && sample_cfg.needs_topk() && rng != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                next_tok_p = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, tracker), *rng);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(&next_tok_p, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            if (hybrid_offload && N >= 128) {
+                maybe_adapt_vram_cache(192, 0.60f, true, false);
+            }
+            if (ple_debug) ple_direct.stats = &ple_dec;
+            use_front_ple_buffer(false);
+            return next_tok_p;
+        }
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
@@ -3561,6 +3755,15 @@ struct Qwen4IQEngine {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                     d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+                if (front) {
+                    CUDA_CHECK(cudaSetDevice(1));
+                    front->prefix_cache.save_checkpoint(
+                        cur_pos, ids.data(), front->d_gdn_state, front->d_gdn_conv_state,
+                        front->d_ple_conv_state, front->d_ple_prev, front->d_idx_tail,
+                        front->d_df_k_cache, front->d_df_v_cache, false, front->stream);
+                    CUDA_CHECK(cudaStreamSynchronize(front->stream));
+                    CUDA_CHECK(cudaSetDevice(0));
+                }
             }
         }
         pf_last_prefilled = (uint64_t)(N - start_pos);
@@ -4361,8 +4564,8 @@ int main(int argc, char** argv) {
     }
 
     if (split) {
-        if (ple_io != "direct" || prefix_cache_slots || dflash_path.empty() || force_vram) {
-            fprintf(stderr, "ERROR: --split-layers requires --ple-io direct, --dflash, no prefix cache and no VRAM override\n");
+        if (ple_io != "direct" || dflash_path.empty() || force_vram) {
+            fprintf(stderr, "ERROR: --split-layers requires --ple-io direct, --dflash and no VRAM override\n");
             return 1;
         }
         int count = 0;
@@ -4407,6 +4610,7 @@ int main(int argc, char** argv) {
         first->force_embed_uva = embed_uva;
         first->df_vocab_limit = df_vocab;
         first->enable_sampling = allow_sampling;
+        first->prefix_cache_slots = prefix_cache_slots;
         first->init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, 0, false);
         CUDA_CHECK(cudaSetDevice(0));
         eng.front = first.get();

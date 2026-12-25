@@ -259,11 +259,14 @@ struct HybridPrefixCacheT {
         s.has_df = has_dflash && (s.off_df_k > 0 || s.off_df_v > 0);
         s.prefix_ids.assign(tokens_ptr, tokens_ptr + pos);
 
+        // A split device only owns part of the layers; entries it does not own stay null.
         for (int i = 0; i < 30; ++i) {
-            CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
-                            d_gdn_state[i], GDN_STATE_BYTES, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
-                            d_gdn_conv_state[i], GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream));
+            if (d_gdn_state[i] != nullptr)
+                CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
+                                d_gdn_state[i], GDN_STATE_BYTES, cudaMemcpyDeviceToHost, stream));
+            if (d_gdn_conv_state[i] != nullptr)
+                CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
+                                d_gdn_conv_state[i], GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream));
         }
         CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_ple_conv, d_ple_conv_state, PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_ple_prev, d_ple_prev, PLE_PREV_BYTES, cudaMemcpyDeviceToHost, stream));
@@ -304,10 +307,12 @@ struct HybridPrefixCacheT {
         Slot& s = slots[slot_idx];
         s.stamp = ++clock_tick;
         for (int i = 0; i < 30; ++i) {
-            CUDA_CHECK(cudaMemcpyAsync(d_gdn_state[i], s.h_blob + s.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
-                            GDN_STATE_BYTES, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state[i], s.h_blob + s.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
-                            GDN_CONV_BYTES, cudaMemcpyHostToDevice, stream));
+            if (d_gdn_state[i] != nullptr)
+                CUDA_CHECK(cudaMemcpyAsync(d_gdn_state[i], s.h_blob + s.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
+                                GDN_STATE_BYTES, cudaMemcpyHostToDevice, stream));
+            if (d_gdn_conv_state[i] != nullptr)
+                CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state[i], s.h_blob + s.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
+                                GDN_CONV_BYTES, cudaMemcpyHostToDevice, stream));
         }
         CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state, s.h_blob + s.off_ple_conv, PLE_CONV_BYTES, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, s.h_blob + s.off_ple_prev, PLE_PREV_BYTES, cudaMemcpyHostToDevice, stream));

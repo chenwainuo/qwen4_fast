@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -23,7 +24,7 @@ def reject(binary, extra, expected, **env):
         raise RuntimeError(f"Unexpected result for {extra}: {proc.stderr}")
 
 
-def generate(cmd, requests):
+def generate(cmd, requests, expected_reuse=None):
     result = subprocess.run(
         [*cmd, "--serve-stdin"],
         text=True,
@@ -47,6 +48,10 @@ def generate(cmd, requests):
             raise RuntimeError(line)
     if tokens or len(batches) != len(requests):
         raise RuntimeError("Missing response")
+    if expected_reuse is not None:
+        reused = [int(n) for n in re.findall(r"\[prefix-cache\] reused=(\d+)", result.stderr)]
+        if reused != expected_reuse:
+            raise AssertionError(f"Expected reuse {expected_reuse}, got {reused}")
     return batches
 
 
@@ -60,7 +65,6 @@ def main():
         [],
         ["--ple-io", "direct"],
         ["--dflash", args.dflash],
-        [*direct, "--prefix-cache-slots", "1"],
         [*direct, "--force-vram-mb", "8192"],
     ):
         reject(args.bin, invalid, "requires --ple-io direct")
@@ -83,7 +87,8 @@ def main():
         "int8",
         "--max-seq",
         "8192",
-        "--no-prefix-cache",
+        "--pf-chunk",
+        "4096",
         "--tree-stop-p",
         "0.22",
     ]
@@ -91,14 +96,27 @@ def main():
     requests = [
         f"GEN {mode} 96 248046,248044 {ids}" for ids in prompts for mode in modes
     ]
-    reference = generate(engine, requests[:: len(modes)])
-    actual = generate([*engine, "--split-layers"], requests)
+    uncached = [*engine, "--no-prefix-cache"]
+    reference = generate(uncached, requests[:: len(modes)])
+    actual = generate([*uncached, "--split-layers"], requests)
     for i, tokens in enumerate(actual):
         case, mode = divmod(i, len(modes))
         if tokens != reference[case]:
             raise AssertionError(
                 f"Token mismatch for {cases[case][0]} in {modes[mode]}"
             )
+    long_requests = requests[-len(modes):]
+    cached = generate(
+        [*engine, "--split-layers", "--prefix-cache-slots", "2"],
+        [long_requests[0], *long_requests, requests[0]],
+        expected_reuse=[0, 4096, 4096, 4096, 0],
+    )
+    for mode, tokens in zip(("cold", *modes), cached):
+        if tokens != reference[-1]:
+            raise AssertionError(f"Split prefix cache mismatch in {mode}")
+    if cached[-1] != reference[0]:
+        raise AssertionError("Split prefix cache mismatch after a miss")
+    print("Passed cold and warm split prefix cache checks")
     print(f"Passed {len(actual)} split requests against single-device greedy output")
 
 
