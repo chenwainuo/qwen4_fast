@@ -2,7 +2,7 @@
 
 Build the IQ binary from source for both visible devices. This path targets two 12 GB RTX 3060s on Linux. Use a local filesystem with direct I/O support for the PLE file. Start with the normal IQ model and DFlash2 arguments and add `--split-layers --ple-io direct --no-prefix-cache --tree-stop-p 0.22`. The last option sets the adaptive draft threshold used by the 12 GB hybrid path.
 
-The first 20 layers run on CUDA device 1. Device 0 owns layers 20 through 39, all five DFlash taps and the output head. Both devices must fit their local experts in VRAM. Dense weights, scratch buffers and cache allocations are duplicated. CUDA events order copies through pinned host memory, so the devices do not need peer access. The stages run sequentially for each batch.
+The first 20 layers run on CUDA device 1. Device 0 owns layers 20 through 39, all five DFlash taps and the output head. Both devices must fit their local experts in VRAM. Each device loads only what it executes: device 1 loads the dense weights, PLE projections and state/KV allocations for layers 0 through 19, and device 0 loads those for layers 20 through 39 plus the output head, the DFlash2 drafter and its codebooks. The embedding table is pinned once by device 1 and device 0 maps the same pages. The remaining scratch buffers are still per device. CUDA events order copies through pinned host memory, so the devices do not need peer access. The stages run sequentially for each batch.
 
 Use matching devices with the same prefill chunk size, KV format and eight-token verification width. Prefix checkpoints and simulated VRAM limits are unsupported. The default single-device path remains available by omitting `--split-layers`.
 

@@ -1076,9 +1076,29 @@ struct Qwen4IQEngine {
         else if (eff_total_b >= (7ULL << 30))  pf_chunk = 2048; // 8 GB GPU tier: frees ~294 MiB for +250 more hot experts!
         else                                   pf_chunk = 1024; // 6 GB GPU tier: frees extra scratch for VRAM expert cache!
         if (pf_chunk_override > 0) pf_chunk = pf_chunk_override;
-        bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (5ULL << 30));
+        bool make_df_lm_q4 = (!first_half && !dflash_path.empty() && eff_total_b >= (5ULL << 30));
 
         // 1. Partition dense tensors: raw vs coalesced 16x32 s8tc_packed!
+        // In the layer split each device loads only the dense weights it executes: its own layer
+        // range, the next layer's ahc_norm (the last owned layer's HC combine uses it), the output
+        // head on device 0 and the PLE projections on device 1. Single-device keeps everything.
+        auto layer_of = [](const std::string& name) -> int {
+            if (name.size() < 4 || name[0] != 'L' || name[1] < '0' || name[1] > '9') return -1;
+            return std::atoi(name.substr(1, name.find('.') - 1).c_str());
+        };
+        auto keep_dense = [&](const std::string& name) -> bool {
+            if (!front && !first_half) return true;
+            if (name == "lm_head" || name.rfind("output_hc.", 0) == 0) return !first_half;
+            if (name.rfind("ple.", 0) == 0) {
+                if (name == "ple.multipliers" || name == "ple.offsets" || name == "ple.vocab_sizes") return true;
+                return first_half;
+            }
+            int l = layer_of(name);
+            if (l >= 0 && (l < begin_layer() || l >= end_layer())) {
+                return first_half && l == end_layer() && name == "L" + std::to_string(l) + ".ahc.norm";
+            }
+            return true;
+        };
         size_t dense_slab_bytes = 0, s8tc_slab_bytes = 0, max_pack_raw = 0;
         std::vector<std::string> dense_names, pack_names;
         for (const auto& kv : mf.map) {
@@ -1086,6 +1106,7 @@ struct Qwen4IQEngine {
             if (name.find(".moe.blobs") != std::string::npos) continue;
             if (name.find(".moe.meta")  != std::string::npos) continue;
             if (embed_in_uva && name == "embed_tokens") continue;
+            if (!keep_dense(name)) continue;
             const auto& e = kv.second;
             bool can_pack = use_s8tc_packed && (name != "embed_tokens") && gtype_supports_s8tc(e.ggml_type)
                          && e.ndim == 2 && (e.shape[1] % 32 == 0) && e.shape[0] >= 16;
@@ -1163,8 +1184,15 @@ struct Qwen4IQEngine {
                 printf("  embed_tokens (%.2f GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)\n", e.nbytes / 1073741824.0);
             } else
 #endif
-            {
-                CUDA_CHECK(cudaHostAlloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped));
+            if (front != nullptr && front->h_embed_uva != nullptr) {
+                // The front half already pinned embed_tokens for its own lookups; device 0 reads the
+                // same pages (DFlash anchor embedding) instead of pinning a second 0.95 GiB copy.
+                void* dev_p = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, front->h_embed_uva, 0));
+                d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_p);
+                printf("  embed_tokens (%.2f GiB) -> shared with device 1, zero-copy UVA pinned RAM\n", e.nbytes / 1073741824.0);
+            } else {
+                CUDA_CHECK(cudaHostAlloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped | (first_half ? cudaHostAllocPortable : 0)));
                 mf.read_tensor_host("embed_tokens", h_embed_uva);
                 void* dev_p = nullptr;
                 CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_embed_uva, 0));
@@ -1192,6 +1220,17 @@ struct Qwen4IQEngine {
                 std::exit(1);
             }
             GMat m;
+            if (!dev_ptrs.count(name)) {
+                // Not loaded on this device (split front half skips the output head); ptr stays null.
+                m.ptr = nullptr;
+                m.gtype = e.ggml_type;
+                m.N = (int)e.shape[0];
+                m.K = (e.ndim >= 2) ? (int)e.shape[1] : 1;
+                m.nbytes = e.nbytes;
+                m.row_bytes = (m.N > 0) ? (e.nbytes / (size_t)m.N) : 0;
+                m.is_s8tc = false;
+                return m;
+            }
             m.ptr = dev_ptrs.at(name);
             m.gtype = e.ggml_type;
             m.N = (int)e.shape[0];
@@ -1207,6 +1246,7 @@ struct Qwen4IQEngine {
                 fprintf(stderr, "ERROR: tensor '%s' must be GGML_TYPE_F32 (0), got ggml_type=%u\n", name.c_str(), e.ggml_type);
                 std::exit(1);
             }
+            if (!dev_ptrs.count(name)) return nullptr;
             return reinterpret_cast<const float*>(dev_ptrs.at(name));
         };
 
@@ -1222,7 +1262,7 @@ struct Qwen4IQEngine {
         w_ple_nk      = get_f32("ple.norm_key");
         w_ple_nq      = get_f32("ple.norm_query");
         w_ple_nc      = get_f32("ple.norm_conv");
-        w_ple_conv    = reinterpret_cast<const __nv_bfloat16*>(dev_ptrs.at("ple.conv1d"));
+        w_ple_conv    = dev_ptrs.count("ple.conv1d") ? reinterpret_cast<const __nv_bfloat16*>(dev_ptrs.at("ple.conv1d")) : nullptr;
 
         size_t total_exp_bytes = 0;
         for (int l = 0; l < NUM_LAYERS; ++l) {
@@ -1275,7 +1315,9 @@ struct Qwen4IQEngine {
                d_df_lm_q4 ? (df_lm_q4_compact ? " + compact DF2-Q4 LM" : " + 0.27 GiB DF2-Q4 LM") : "", now_sec() - t0);
 
         // 2. Load DFlash2 (compact Q4_0/Q8_0 ~165 MiB VRAM, repacked IN-PLACE to s8tc_packed + 0-VRAM UVA codebooks!)
-        if (!dflash_path.empty()) {
+        // The split front half (device 1) never drafts: skip the drafter so its ~270 MiB VRAM and
+        // 242 MiB pinned codebooks stay on device 0 only.
+        if (!first_half && !dflash_path.empty()) {
             Q4IQFile df;
             df.open(dflash_path);
             size_t df_gpu_bytes = 0, df_max_raw = 0;
@@ -1854,7 +1896,11 @@ struct Qwen4IQEngine {
     void allocate_states_and_scratch(bool enable_wy, bool use_phase_alias = false) {
         CUDA_CHECK(cudaMalloc(&d_ple_prev, 2 * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_ple_conv_state, 9 * HC_DIM * sizeof(__nv_bfloat16)));
-        for (int i = 0; i < 30; ++i) {
+        // In the layer split each device allocates states only for the layers it runs; the
+        // pointer arrays keep nulls elsewhere and the commit kernels index their own range.
+        const int gi_lo = begin_layer() / 4 * 3, gi_hi = end_layer() / 4 * 3;
+        const int q_lo  = begin_layer() / 4,     q_hi  = end_layer() / 4;
+        for (int i = gi_lo; i < gi_hi; ++i) {
             CUDA_CHECK(cudaMalloc(&d_gdn_state[i],     32 * 128 * 128 * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_gdn_conv_state[i], 3 * GDN_QKV_DIM * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_gdn_preconv[i],    (size_t)max_verify_T * GDN_QKV_DIM * sizeof(float)));
@@ -1865,9 +1911,9 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_gdn_preconv_ptrs, 30 * sizeof(float*)));
         CUDA_CHECK(cudaMemcpy(d_gdn_conv_ptrs, d_gdn_conv_state, 30 * sizeof(float*), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_gdn_preconv_ptrs, d_gdn_preconv, 30 * sizeof(float*), cudaMemcpyHostToDevice));
-        const float* h_neg_A[30];
-        const float* h_dt_bias[30];
-        for (int gi = 0; gi < 30; ++gi) {
+        const float* h_neg_A[30]{};
+        const float* h_dt_bias[30]{};
+        for (int gi = gi_lo; gi < gi_hi; ++gi) {
             int l = gi + gi / 3;
             h_neg_A[gi]   = layers[l].gdn_neg_A;
             h_dt_bias[gi] = layers[l].gdn_dt_bias;
@@ -1884,7 +1930,7 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpy(d_gdn_state_ptrs,     d_gdn_state,     30 * sizeof(float*),         cudaMemcpyHostToDevice));
 
         // KV Cache (10 QSA layers)
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        for (int q = q_lo; q < q_hi; ++q) {
             if (kv_mode == 0) {
                 size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
@@ -1910,8 +1956,8 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_idx_raw_save[q], (size_t)max_verify_T * 128 * sizeof(__nv_bfloat16)));
         }
         // Wave 24D: All-10-layer QSA pointer arrays + speculative tree indexer buffer (<2 KB VRAM)
-        const float* h_idx_kn[NUM_QSA_LAYERS];
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) h_idx_kn[q] = layers[q * 4 + 3].attn_idx_kn;
+        const float* h_idx_kn[NUM_QSA_LAYERS]{};
+        for (int q = q_lo; q < q_hi; ++q) h_idx_kn[q] = layers[q * 4 + 3].attn_idx_kn;
         CUDA_CHECK(cudaMalloc(&d_k_cache_ptrs,      NUM_QSA_LAYERS * sizeof(void*)));
         CUDA_CHECK(cudaMalloc(&d_v_cache_ptrs,      NUM_QSA_LAYERS * sizeof(void*)));
         CUDA_CHECK(cudaMalloc(&d_k_scales_ptrs,     NUM_QSA_LAYERS * sizeof(half*)));
@@ -2158,6 +2204,10 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_df_part_l,   2 * 64 * DF_ATTN_SPLITS * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_df_verify_len, sizeof(int)));
             CUDA_CHECK(cudaHostAlloc(&h_df_verify_len_pin, sizeof(int), cudaHostAllocDefault));
+        }
+        // The split front half needs the tree spec and commit path too: device 0 copies both over
+        // the bridge before calling it, so they must exist even though no drafter is loaded.
+        if (has_dflash || first_half) {
             CUDA_CHECK(cudaMalloc(&d_tree_spec, sizeof(TreeSpecIQ)));
             CUDA_CHECK(cudaHostAlloc(&h_tree_pin, sizeof(TreeSpecIQ), cudaHostAllocDefault));
             CUDA_CHECK(cudaHostAlloc(&h_df_block_pin, 8 * sizeof(int64_t), cudaHostAllocDefault));
@@ -2321,11 +2371,11 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
         h_ple_prev_cpu[0] = h_ple_prev_cpu[1] = PLE_EOS_ID;
         CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
-        for (int i = 0; i < 30; ++i) {
+        for (int i = begin_layer() / 4 * 3; i < end_layer() / 4 * 3; ++i) {
             CUDA_CHECK(cudaMemsetAsync(d_gdn_state[i], 0, 32 * 128 * 128 * sizeof(float), stream));
             CUDA_CHECK(cudaMemsetAsync(d_gdn_conv_state[i], 0, 3 * GDN_QKV_DIM * sizeof(float), stream));
         }
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        for (int q = begin_layer() / 4; q < end_layer() / 4; ++q) {
             CUDA_CHECK(cudaMemsetAsync(d_idx_tail[q], 0, 3 * 128 * sizeof(__nv_bfloat16), stream));
         }
         int z = 0;
