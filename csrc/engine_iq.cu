@@ -20,6 +20,7 @@
 #include <cmath>
 #include <string>
 #include <vector>
+#include <memory>
 #include <array>
 #include <functional>
 #include <unordered_map>
@@ -393,6 +394,135 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
 // Main Multi-Arch Qwen4 IQ Engine
 // ============================================================================
 struct Qwen4IQEngine {
+    // Device 1 runs [0,20). Device 0 owns all DFlash taps, sampling and the API.
+    static constexpr int cut = 20;
+    static_assert(cut % 4 == 0 && cut <= DF_TAP_LAYERS[0]);
+    Qwen4IQEngine* front = nullptr;
+    bool first_half = false;
+    int begin_layer() const { return front ? cut : 0; }
+    int end_layer() const { return first_half ? cut : NUM_LAYERS; }
+    cudaEvent_t handoff = nullptr;
+    // Two bridge slots so device 1 can run chunk k+1 while device 0 runs chunk k (prefill only).
+    int64_t *bridge_ids = nullptr;
+    int *bridge_pos = nullptr;
+    int8_t *bridge_path = nullptr;
+    TreeSpecIQ *bridge_tree = nullptr;
+    __nv_bfloat16 *bridge_hyper = nullptr, *bridge_norm = nullptr;
+    block_q8_1 *bridge_q8 = nullptr;
+    size_t bridge_rows = 0;
+    // Device 1 finished writing slot s (owned by device 1, recorded on front->stream).
+    cudaEvent_t slot_ready[2]{};
+    // Device 0 finished reading slot s (owned by device 0, recorded on device-0 stream).
+    cudaEvent_t slot_free[2]{};
+
+    void init_link() {
+        if (first_half || front)
+            CUDA_CHECK(cudaEventCreateWithFlags(&handoff, cudaEventDisableTiming));
+        // A cudaEvent can only be recorded on the device that created it, so each split engine
+        // owns one side: the front half owns slot_ready (it records), device 0 owns slot_free.
+        if (first_half) {
+            for (int s = 0; s < 2; ++s) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&slot_ready[s], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventRecord(slot_ready[s]));
+            }
+        }
+        if (!front) return;
+        if (pf_chunk != front->pf_chunk || max_verify_T != front->max_verify_T ||
+            kv_mode != front->kv_mode || max_verify_T != 8 || !has_dflash) {
+            fprintf(stderr, "Split requires matched chunk sizes, KV formats and 8-token verification with DFlash2\n");
+            std::exit(1);
+        }
+        const size_t rows = std::max(pf_chunk, 128);
+        auto alloc = [](auto **p, size_t n) {
+            CUDA_CHECK(cudaHostAlloc(p,n*sizeof(**p),cudaHostAllocPortable));
+        };
+        alloc(&bridge_ids,2*rows);
+        alloc(&bridge_pos,1);
+        alloc(&bridge_path,8);
+        alloc(&bridge_tree,1);
+        alloc(&bridge_hyper,2*rows*HC_DIM);
+        alloc(&bridge_norm,2*rows*HC_DIM);
+        alloc(&bridge_q8,2*128*256);
+        bridge_rows = rows;
+        for (int s = 0; s < 2; ++s) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&slot_free[s], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventRecord(slot_free[s]));
+        }
+        // Only layer 1 consumes PLE rows. All paths use one mapped host buffer.
+        CUDA_CHECK(cudaSetDevice(1));
+        CUDA_CHECK(cudaHostGetDevicePointer(&front->d_ple_stage, h_ple_stage, 0));
+        CUDA_CHECK(cudaSetDevice(0));
+    }
+
+    void launch_front_chunk(int s, int b, bool sparse, int imm, const int64_t* host_ids) {
+        auto *ids_s = bridge_ids + (size_t)s * bridge_rows;
+        auto *hyper_s = bridge_hyper + (size_t)s * bridge_rows * HC_DIM;
+        auto *norm_s = bridge_norm + (size_t)s * bridge_rows * HC_DIM;
+        CUDA_CHECK(cudaSetDevice(1));
+        // Slot s must be free on device 0 before device 1 overwrites it. The ids copy comes after
+        // the wait so it cannot land in a slot device 0 is still reading.
+        CUDA_CHECK(cudaStreamWaitEvent(front->stream, slot_free[s], 0));
+        CUDA_CHECK(cudaMemcpyAsync(ids_s, host_ids, (size_t)b * sizeof(int64_t), cudaMemcpyHostToDevice, front->stream));
+        CUDA_CHECK(cudaMemcpyAsync(front->d_tok_ids, ids_s, (size_t)b * sizeof(int64_t), cudaMemcpyDeviceToDevice, front->stream));
+        front->forward_target_body(b, false, sparse, nullptr, imm, false, false, nullptr, false, front->ple_stage_ev);
+        CUDA_CHECK(cudaMemcpyAsync(hyper_s, front->d_hyper, (size_t)b * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, front->stream));
+        CUDA_CHECK(cudaMemcpyAsync(norm_s, front->d_normed, (size_t)b * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, front->stream));
+        if (b <= 64) CUDA_CHECK(cudaMemcpyAsync(bridge_q8 + s * 128 * 256, front->d_q8_8192,
+            (size_t)b * 256 * sizeof(block_q8_1), cudaMemcpyDeviceToHost, front->stream));
+        CUDA_CHECK(cudaEventRecord(front->slot_ready[s], front->stream));
+        CUDA_CHECK(cudaSetDevice(0));
+    }
+
+    // Device-0 half of chunk [pos, pos+b) whose front output sits in bridge slot s.
+    void forward_back_chunk(int s, int b, bool sparse, int imm, bool run_lm_head) {
+        auto *hyper_s = bridge_hyper + (size_t)s * bridge_rows * HC_DIM;
+        auto *norm_s = bridge_norm + (size_t)s * bridge_rows * HC_DIM;
+        // Wait for slot s (the front's event), pull it into device 0, release the slot.
+        CUDA_CHECK(cudaStreamWaitEvent(stream, front->slot_ready[s], 0));
+        CUDA_CHECK(cudaMemcpyAsync(d_hyper, hyper_s, (size_t)b * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_normed, norm_s, (size_t)b * HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+        if (b <= 64) CUDA_CHECK(cudaMemcpyAsync(d_q8_8192, bridge_q8 + s * 128 * 256,
+            (size_t)b * 256 * sizeof(block_q8_1), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(slot_free[s], stream));
+        forward_target_body(b, false, sparse, nullptr, imm, run_lm_head, false, nullptr, true);
+    }
+
+    // Cross-device events join the two streams during graph capture and eager prefill.
+    void enter_front() {
+        CUDA_CHECK(cudaEventRecord(handoff,stream));
+        CUDA_CHECK(cudaSetDevice(1));
+        CUDA_CHECK(cudaStreamWaitEvent(front->stream,handoff,0));
+    }
+    void leave_front() {
+        CUDA_CHECK(cudaEventRecord(front->handoff,front->stream));
+        CUDA_CHECK(cudaSetDevice(0));
+        CUDA_CHECK(cudaStreamWaitEvent(stream,front->handoff,0));
+    }
+    void forward_front(int b, bool verify, bool sparse, const int* pos, int imm, bool tree,
+                       std::future<void>* fill) {
+        auto send = [](auto *host, auto *dev, size_t n, cudaStream_t s) {
+            CUDA_CHECK(cudaMemcpyAsync(host,dev,n*sizeof(*dev),cudaMemcpyDeviceToHost,s));
+        };
+        auto receive = [](auto *dev, auto *host, size_t n, cudaStream_t s) {
+            CUDA_CHECK(cudaMemcpyAsync(dev,host,n*sizeof(*dev),cudaMemcpyHostToDevice,s));
+        };
+        send(bridge_ids,d_tok_ids,b,stream);
+        if (pos) send(bridge_pos,pos,1,stream);
+        if (tree) send(bridge_tree,d_tree_spec,1,stream);
+        enter_front();
+        receive(front->d_tok_ids,bridge_ids,b,front->stream);
+        if (pos) receive(front->d_pos,bridge_pos,1,front->stream);
+        if (tree) receive(front->d_tree_spec,bridge_tree,1,front->stream);
+        front->forward_target_body(b,verify,sparse,pos ? front->d_pos : nullptr,imm,false,tree,fill);
+        send(bridge_hyper,front->d_hyper,b*HC_DIM,front->stream);
+        send(bridge_norm,front->d_normed,b*HC_DIM,front->stream);
+        if (verify || b<=64) send(bridge_q8,front->d_q8_8192,b*256,front->stream);
+        leave_front();
+        receive(d_hyper,bridge_hyper,b*HC_DIM,stream);
+        receive(d_normed,bridge_norm,b*HC_DIM,stream);
+        if (verify || b<=64) receive(d_q8_8192,bridge_q8,b*256,stream);
+    }
+
     cudaStream_t stream      = nullptr;
     cudaStream_t stream_aux  = nullptr;
     cudaStream_t stream_copy = nullptr;
@@ -865,7 +995,7 @@ struct Qwen4IQEngine {
             DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8H);
             #undef CALL_DQ_S8H
             half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
-            CUBLAS_CHECK(cublasGemmEx(
+                        CUBLAS_CHECK(cublasGemmEx(
                 cublas_h,
                 CUBLAS_OP_T, CUBLAS_OP_N,
                 W.N, B, W.K,
@@ -961,7 +1091,7 @@ struct Qwen4IQEngine {
         cvec_scale_mult = cvec_scale;
 
         cudaDeviceProp prop{};
-        CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, first_half ? 1 : 0));
         num_sms = std::max(1, prop.multiProcessorCount);
         qsa_packed_i8_prefill = prop.major == 8 && prop.minor == 6;
         size_t free_b = 0, total_b = 0;
@@ -999,9 +1129,29 @@ struct Qwen4IQEngine {
         else if (eff_total_b >= (7ULL << 30))  pf_chunk = 2048; // 8 GB GPU tier: frees ~294 MiB for +250 more hot experts!
         else                                   pf_chunk = 1024; // 6 GB GPU tier: frees extra scratch for VRAM expert cache!
         if (pf_chunk_override > 0) pf_chunk = pf_chunk_override;
-        bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (5ULL << 30));
+        bool make_df_lm_q4 = (!first_half && !dflash_path.empty() && eff_total_b >= (5ULL << 30));
 
         // 1. Partition dense tensors: raw vs coalesced 16x32 s8tc_packed!
+        // In the layer split each device loads only the dense weights it executes: its own layer
+        // range, the next layer's ahc_norm (the last owned layer's HC combine uses it), the output
+        // head on device 0 and the PLE projections on device 1. Single-device keeps everything.
+        auto layer_of = [](const std::string& name) -> int {
+            if (name.size() < 4 || name[0] != 'L' || name[1] < '0' || name[1] > '9') return -1;
+            return std::atoi(name.substr(1, name.find('.') - 1).c_str());
+        };
+        auto keep_dense = [&](const std::string& name) -> bool {
+            if (!front && !first_half) return true;
+            if (name == "lm_head" || name.rfind("output_hc.", 0) == 0) return !first_half;
+            if (name.rfind("ple.", 0) == 0) {
+                if (name == "ple.multipliers" || name == "ple.offsets" || name == "ple.vocab_sizes") return true;
+                return first_half;
+            }
+            int l = layer_of(name);
+            if (l >= 0 && (l < begin_layer() || l >= end_layer())) {
+                return first_half && l == end_layer() && name == "L" + std::to_string(l) + ".ahc.norm";
+            }
+            return true;
+        };
         size_t dense_slab_bytes = 0, s8tc_slab_bytes = 0, max_pack_raw = 0;
         std::vector<std::string> dense_names, pack_names;
         for (const auto& kv : mf.map) {
@@ -1009,6 +1159,7 @@ struct Qwen4IQEngine {
             if (name.find(".moe.blobs") != std::string::npos) continue;
             if (name.find(".moe.meta")  != std::string::npos) continue;
             if (embed_in_uva && name == "embed_tokens") continue;
+            if (!keep_dense(name)) continue;
             const auto& e = kv.second;
             bool can_pack = use_s8tc_packed && (name != "embed_tokens") && gtype_supports_s8tc(e.ggml_type)
                          && e.ndim == 2 && (e.shape[1] % 32 == 0) && e.shape[0] >= 16;
@@ -1086,8 +1237,15 @@ struct Qwen4IQEngine {
                 printf("  embed_tokens (%.2f GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)\n", e.nbytes / 1073741824.0);
             } else
 #endif
-            {
-                CUDA_CHECK(cudaHostAlloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped));
+            if (front != nullptr && front->h_embed_uva != nullptr) {
+                // The front half already pinned embed_tokens for its own lookups; device 0 reads the
+                // same pages (DFlash anchor embedding) instead of pinning a second 0.95 GiB copy.
+                void* dev_p = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, front->h_embed_uva, 0));
+                d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_p);
+                printf("  embed_tokens (%.2f GiB) -> shared with device 1, zero-copy UVA pinned RAM\n", e.nbytes / 1073741824.0);
+            } else {
+                CUDA_CHECK(cudaHostAlloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped | (first_half ? cudaHostAllocPortable : 0)));
                 mf.read_tensor_host("embed_tokens", h_embed_uva);
                 void* dev_p = nullptr;
                 CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_embed_uva, 0));
@@ -1115,6 +1273,17 @@ struct Qwen4IQEngine {
                 std::exit(1);
             }
             GMat m;
+            if (!dev_ptrs.count(name)) {
+                // Not loaded on this device (split front half skips the output head); ptr stays null.
+                m.ptr = nullptr;
+                m.gtype = e.ggml_type;
+                m.N = (int)e.shape[0];
+                m.K = (e.ndim >= 2) ? (int)e.shape[1] : 1;
+                m.nbytes = e.nbytes;
+                m.row_bytes = (m.N > 0) ? (e.nbytes / (size_t)m.N) : 0;
+                m.is_s8tc = false;
+                return m;
+            }
             m.ptr = dev_ptrs.at(name);
             m.gtype = e.ggml_type;
             m.N = (int)e.shape[0];
@@ -1130,6 +1299,7 @@ struct Qwen4IQEngine {
                 fprintf(stderr, "ERROR: tensor '%s' must be GGML_TYPE_F32 (0), got ggml_type=%u\n", name.c_str(), e.ggml_type);
                 std::exit(1);
             }
+            if (!dev_ptrs.count(name)) return nullptr;
             return reinterpret_cast<const float*>(dev_ptrs.at(name));
         };
 
@@ -1145,7 +1315,7 @@ struct Qwen4IQEngine {
         w_ple_nk      = get_f32("ple.norm_key");
         w_ple_nq      = get_f32("ple.norm_query");
         w_ple_nc      = get_f32("ple.norm_conv");
-        w_ple_conv    = reinterpret_cast<const __nv_bfloat16*>(dev_ptrs.at("ple.conv1d"));
+        w_ple_conv    = dev_ptrs.count("ple.conv1d") ? reinterpret_cast<const __nv_bfloat16*>(dev_ptrs.at("ple.conv1d")) : nullptr;
 
         size_t total_exp_bytes = 0;
         for (int l = 0; l < NUM_LAYERS; ++l) {
@@ -1198,7 +1368,9 @@ struct Qwen4IQEngine {
                d_df_lm_q4 ? (df_lm_q4_compact ? " + compact DF2-Q4 LM" : " + 0.27 GiB DF2-Q4 LM") : "", now_sec() - t0);
 
         // 2. Load DFlash2 (compact Q4_0/Q8_0 ~165 MiB VRAM, repacked IN-PLACE to s8tc_packed + 0-VRAM UVA codebooks!)
-        if (!dflash_path.empty()) {
+        // The split front half (device 1) never drafts: skip the drafter so its ~270 MiB VRAM and
+        // 242 MiB pinned codebooks stay on device 0 only.
+        if (!first_half && !dflash_path.empty()) {
             Q4IQFile df;
             df.open(dflash_path);
             size_t df_gpu_bytes = 0, df_max_raw = 0;
@@ -1366,7 +1538,7 @@ struct Qwen4IQEngine {
                 }
                 ple_direct_mode = true;
                 ple_stage_rows = (size_t)std::max(std::max(pf_chunk, max_verify_T), 8) * 16;
-                CUDA_CHECK(cudaHostAlloc(&h_ple_stage, ple_stage_rows * ple_row_bytes, cudaHostAllocMapped));
+                CUDA_CHECK(cudaHostAlloc(&h_ple_stage, ple_stage_rows * ple_row_bytes, cudaHostAllocMapped | (front ? cudaHostAllocPortable : 0)));
                 CUDA_CHECK(cudaHostGetDevicePointer(&d_ple_stage, h_ple_stage, 0));
                 ple_row_scratch.resize(ple_stage_rows);
                 CUDA_CHECK(cudaEventCreateWithFlags(&ple_stage_ev, cudaEventDisableTiming));
@@ -1495,7 +1667,7 @@ struct Qwen4IQEngine {
                 all_hybrid = false;
             }
         }
-        bool want_hybrid = (all_exp_aligned_bytes > avail_for_exp) && all_hybrid;
+        bool want_hybrid = !front && !first_half && (all_exp_aligned_bytes > avail_for_exp) && all_hybrid;
         size_t stage_reserve = want_hybrid ? (2ULL * PF_STAGE_CAP * max_bsz_a + (4ULL << 20)) : 0ULL;
         if (want_hybrid && avail_for_exp > stage_reserve + (256ULL << 20)) {
             avail_for_exp -= stage_reserve;
@@ -1539,7 +1711,9 @@ struct Qwen4IQEngine {
         std::vector<bool> in_vram(NUM_LAYERS * NUM_EXPERTS, false);
         size_t vram_exp_bytes = 0, uva_exp_bytes = 0;
         vram_experts = 0;
+        total_experts = (end_layer()-begin_layer())*NUM_EXPERTS;
         for (const auto& le : order) {
+            if (le.first < begin_layer() || le.first >= end_layer()) continue;
             size_t bsz = align256(layers[le.first].blob_bytes);
             if (vram_exp_bytes + bsz <= avail_for_exp) {
                 in_vram[le.first * 256 + le.second] = true;
@@ -1550,6 +1724,10 @@ struct Qwen4IQEngine {
             }
         }
 
+        if ((front || first_half) && uva_exp_bytes) {
+            fprintf(stderr,"Split requires enough VRAM for all local experts\n");
+            std::exit(1);
+        }
         double te = now_sec();
         // Allocate host-mapped UVA/hybrid expert buffer BEFORE the large VRAM expert slab so
         // Windows WDDM does not starve GART/page-table mappings after VRAM reaches ~98%.
@@ -1591,7 +1769,7 @@ struct Qwen4IQEngine {
         size_t v_cur = 0, u_cur = 0, all_cur = 0;
         int slot_cur = 0;
         std::vector<uint8_t> layer_buf;
-        for (int l = 0; l < NUM_LAYERS; ++l) {
+        for (int l = begin_layer(); l < end_layer(); ++l) {
             std::string bname = "L" + std::to_string(l) + ".moe.blobs";
             const auto& e_ent = mf.entry(bname);
             if (layer_buf.size() < e_ent.nbytes) layer_buf.resize(e_ent.nbytes);
@@ -1751,6 +1929,12 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
+        init_link();
+        if (first_half) {
+            // The split front half keeps its own checkpoints (layers 0-19 state only).
+            prefix_cache.init(prefix_cache_slots, has_dflash);
+            return;  // Device 0 captures both streams in the same graph.
+        }
         prefix_cache.init(prefix_cache_slots, has_dflash);
         reset_state();
         capture_graphs();
@@ -1769,7 +1953,11 @@ struct Qwen4IQEngine {
     void allocate_states_and_scratch(bool enable_wy, bool use_phase_alias = false) {
         CUDA_CHECK(cudaMalloc(&d_ple_prev, 2 * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_ple_conv_state, 9 * HC_DIM * sizeof(__nv_bfloat16)));
-        for (int i = 0; i < 30; ++i) {
+        // In the layer split each device allocates states only for the layers it runs; the
+        // pointer arrays keep nulls elsewhere and the commit kernels index their own range.
+        const int gi_lo = begin_layer() / 4 * 3, gi_hi = end_layer() / 4 * 3;
+        const int q_lo  = begin_layer() / 4,     q_hi  = end_layer() / 4;
+        for (int i = gi_lo; i < gi_hi; ++i) {
             CUDA_CHECK(cudaMalloc(&d_gdn_state[i],     32 * 128 * 128 * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_gdn_conv_state[i], 3 * GDN_QKV_DIM * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_gdn_preconv[i],    (size_t)max_verify_T * GDN_QKV_DIM * sizeof(float)));
@@ -1780,9 +1968,9 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_gdn_preconv_ptrs, 30 * sizeof(float*)));
         CUDA_CHECK(cudaMemcpy(d_gdn_conv_ptrs, d_gdn_conv_state, 30 * sizeof(float*), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_gdn_preconv_ptrs, d_gdn_preconv, 30 * sizeof(float*), cudaMemcpyHostToDevice));
-        const float* h_neg_A[30];
-        const float* h_dt_bias[30];
-        for (int gi = 0; gi < 30; ++gi) {
+        const float* h_neg_A[30]{};
+        const float* h_dt_bias[30]{};
+        for (int gi = gi_lo; gi < gi_hi; ++gi) {
             int l = gi + gi / 3;
             h_neg_A[gi]   = layers[l].gdn_neg_A;
             h_dt_bias[gi] = layers[l].gdn_dt_bias;
@@ -1799,7 +1987,7 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpy(d_gdn_state_ptrs,     d_gdn_state,     30 * sizeof(float*),         cudaMemcpyHostToDevice));
 
         // KV Cache (10 QSA layers)
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        for (int q = q_lo; q < q_hi; ++q) {
             if (kv_mode == 0) {
                 size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
@@ -1825,8 +2013,8 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_idx_raw_save[q], (size_t)max_verify_T * 128 * sizeof(__nv_bfloat16)));
         }
         // Wave 24D: All-10-layer QSA pointer arrays + speculative tree indexer buffer (<2 KB VRAM)
-        const float* h_idx_kn[NUM_QSA_LAYERS];
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) h_idx_kn[q] = layers[q * 4 + 3].attn_idx_kn;
+        const float* h_idx_kn[NUM_QSA_LAYERS]{};
+        for (int q = q_lo; q < q_hi; ++q) h_idx_kn[q] = layers[q * 4 + 3].attn_idx_kn;
         CUDA_CHECK(cudaMalloc(&d_k_cache_ptrs,      NUM_QSA_LAYERS * sizeof(void*)));
         CUDA_CHECK(cudaMalloc(&d_v_cache_ptrs,      NUM_QSA_LAYERS * sizeof(void*)));
         CUDA_CHECK(cudaMalloc(&d_k_scales_ptrs,     NUM_QSA_LAYERS * sizeof(half*)));
@@ -2073,6 +2261,10 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_df_part_l,   2 * 64 * DF_ATTN_SPLITS * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_df_verify_len, sizeof(int)));
             CUDA_CHECK(cudaHostAlloc(&h_df_verify_len_pin, sizeof(int), cudaHostAllocDefault));
+        }
+        // The split front half needs the tree spec and commit path too: device 0 copies both over
+        // the bridge before calling it, so they must exist even though no drafter is loaded.
+        if (has_dflash || first_half) {
             CUDA_CHECK(cudaMalloc(&d_tree_spec, sizeof(TreeSpecIQ)));
             CUDA_CHECK(cudaHostAlloc(&h_tree_pin, sizeof(TreeSpecIQ), cudaHostAllocDefault));
             CUDA_CHECK(cudaHostAlloc(&h_df_block_pin, 8 * sizeof(int64_t), cudaHostAllocDefault));
@@ -2220,6 +2412,11 @@ struct Qwen4IQEngine {
     }
 
     void reset_state() {
+        if (front) {
+            CUDA_CHECK(cudaSetDevice(1));
+            front->reset_state();
+            CUDA_CHECK(cudaSetDevice(0));
+        }
         if (adapt_dma_pending) {
             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
             adapt_dma_pending = false;
@@ -2227,15 +2424,16 @@ struct Qwen4IQEngine {
         cur_pos = 0;
         df_ctx_len = 0;
         prefix_cache.invalidate_all();  // PR #8/#6: cold reset drops all checkpoints
+        if (front) front->prefix_cache.invalidate_all();
         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
         h_ple_prev_cpu[0] = h_ple_prev_cpu[1] = PLE_EOS_ID;
         CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
-        for (int i = 0; i < 30; ++i) {
+        for (int i = begin_layer() / 4 * 3; i < end_layer() / 4 * 3; ++i) {
             CUDA_CHECK(cudaMemsetAsync(d_gdn_state[i], 0, 32 * 128 * 128 * sizeof(float), stream));
             CUDA_CHECK(cudaMemsetAsync(d_gdn_conv_state[i], 0, 3 * GDN_QKV_DIM * sizeof(float), stream));
         }
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+        for (int q = begin_layer() / 4; q < end_layer() / 4; ++q) {
             CUDA_CHECK(cudaMemsetAsync(d_idx_tail[q], 0, 3 * 128 * sizeof(__nv_bfloat16), stream));
         }
         int z = 0;
@@ -2363,19 +2561,23 @@ struct Qwen4IQEngine {
     }
 
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false,
-                             std::future<void>* ple_fill = nullptr) {
+                             std::future<void>* ple_fill = nullptr, bool skip_front_link = false,
+                             cudaEvent_t ple_consumed = nullptr) {
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
         bool need_dense_q8 = exact_path;
         const TreeSpecIQ* ts = (use_tree_spec && is_verify && B <= 8) ? d_tree_spec : nullptr;
 
-        // 1. Embed + widen to 4 streams [B, 8192]
-        k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
-        // Initial grouped RMSNorm for Layer 0 attn HC
-        k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
-
-        int gdn_idx = 0, qsa_idx = 0, tap_idx = 0;
+        if (front && !skip_front_link) {
+            forward_front(B, is_verify, use_sparse, pos_ptr, pos_imm, use_tree_spec, ple_fill);
+        } else if (!skip_front_link) {
+            k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
+            // Initial grouped RMSNorm for Layer 0 attn HC
+            k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
+        }
+        // skip_front_link: d_hyper/d_normed already hold the front half's output from the bridge.
+        int gdn_idx = begin_layer()/4*3, qsa_idx = begin_layer()/4, tap_idx = 0;
 
         // Wave 7: 8-way multi-block split-K HC down_inj (17*8=136 blocks = 100% SM saturation!)
         auto run_hc_down_inj = [&](const GMat& W) {
@@ -2417,7 +2619,7 @@ struct Qwen4IQEngine {
             }
         };
 
-        for (int l = 0; l < NUM_LAYERS; ++l) {
+        for (int l = begin_layer(); l < end_layer(); ++l) {
             const auto& lw = layers[l];
 
             // Layer 1 PLE (BEFORE layer 1's attn_hyper_connection!)
@@ -2431,6 +2633,8 @@ struct Qwen4IQEngine {
                     k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
                         (const uint8_t*)d_ple_stage, ple_fmt, ple_row_bytes,
                         nullptr, nullptr, nullptr, nullptr, nullptr, d_ple_emb);
+                    // The lookup is the last reader of the shared staging buffer.
+                    if (ple_consumed) CUDA_CHECK(cudaEventRecord(ple_consumed, stream));
                 } else {
                     k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
                         reinterpret_cast<const uint8_t*>(d_ple_tbl), ple_fmt, ple_row_bytes,
@@ -3316,6 +3520,12 @@ struct Qwen4IQEngine {
         // A hit also needs to restore the DFlash anchor and reset the tree state.
         int start_pos = 0;
         int slot_idx = prefix_cache.find_best_slot(ids);
+        if (slot_idx >= 0 && front) {
+            // The split front half keeps its own copy of every checkpoint. A hit only counts when
+            // both caches hold the same prefix at the same depth; otherwise both start cold.
+            const int fs = front->prefix_cache.find_best_slot(ids);
+            if (fs < 0 || front->prefix_cache.slots[fs].pos != prefix_cache.slots[slot_idx].pos) slot_idx = -1;
+        }
         if (slot_idx >= 0) {
             if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
                 CUDA_CHECK(cudaStreamSynchronize(stream_copy));
@@ -3324,6 +3534,22 @@ struct Qwen4IQEngine {
             start_pos = prefix_cache.restore_checkpoint(
                 slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                 d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            if (front) {
+                const int fs = front->prefix_cache.find_best_slot(ids);
+                CUDA_CHECK(cudaSetDevice(1));
+                const int fpos = front->prefix_cache.restore_checkpoint(
+                    fs, front->d_gdn_state, front->d_gdn_conv_state, front->d_ple_conv_state,
+                    front->d_ple_prev, front->d_idx_tail, front->d_df_k_cache, front->d_df_v_cache,
+                    false, front->stream);
+                CUDA_CHECK(cudaStreamSynchronize(front->stream));
+                CUDA_CHECK(cudaSetDevice(0));
+                if (fpos != start_pos) {
+                    fprintf(stderr, "WARNING: split prefix caches disagree; cold reset\n");
+                    reset_state();
+                    start_pos = 0;
+                }
+            }
+            if (start_pos > 0) {
             cur_pos = start_pos;
             df_ctx_len = start_pos;
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -3338,7 +3564,9 @@ struct Qwen4IQEngine {
             h_ple_prev_cpu[0] = (start_pos >= 2) ? ids[start_pos - 2] : PLE_EOS_ID;
             h_ple_prev_cpu[1] = (start_pos >= 1) ? ids[start_pos - 1] : PLE_EOS_ID;
             prefix_cache.invalidate_after(start_pos);
+            if (front) front->prefix_cache.invalidate_after(start_pos);
             pf_last_reused = (uint64_t)start_pos;
+            }
         } else {
             reset_state();
         }
@@ -3356,6 +3584,64 @@ struct Qwen4IQEngine {
         // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
         int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
+        // Multi-chunk split prefill: device 1 runs chunk k+1 while device 0 runs chunk k.
+        // Each chunk depends only on its predecessor's state, and the two devices own
+        // disjoint state, so the pipelined result is bit-identical to the serial one.
+        const bool pipelined = front != nullptr && pf_chunk > 0 && N - start_pos > pf_chunk;
+        if (pipelined) {
+            int chunk_idx = 0;
+            for (int p = start_pos; p < N; p += pf_chunk, ++chunk_idx) {
+                int B = std::min(pf_chunk, N - p);
+                bool sparse = (p + B > 2051);
+                const int s = chunk_idx & 1;
+                const int np = p + B;
+                // Only wait for layer 1, not the entire preceding chunk.
+                if (chunk_idx) CUDA_CHECK(cudaEventSynchronize(front->ple_stage_ev));
+                const double before = ple_debug ? ple_pf.io_ms : 0;
+                ple_stage_batch(ids.data() + p, B, nullptr);
+                if (ple_debug) ple_sync_io_ms += ple_pf.io_ms - before;
+                launch_front_chunk(s, B, sparse, p, ids.data() + p);
+                forward_back_chunk(s, B, sparse, p, np == N);
+                h_ple_prev_cpu[0] = ids[np - 2];
+                h_ple_prev_cpu[1] = ids[np - 1];
+                // Snapshot on the front stream before lookahead advances its recurrent state.
+                if (prefix_cache.enabled && np == ckpt_target) {
+                    CUDA_CHECK(cudaSetDevice(1));
+                    front->prefix_cache.save_checkpoint(
+                        np, ids.data(), front->d_gdn_state, front->d_gdn_conv_state,
+                        front->d_ple_conv_state, front->d_ple_prev, front->d_idx_tail,
+                        front->d_df_k_cache, front->d_df_v_cache, false, front->stream);
+                    CUDA_CHECK(cudaStreamSynchronize(front->stream));
+                    CUDA_CHECK(cudaSetDevice(0));
+                }
+                if (has_dflash && p + B > df_win_start) {
+                    int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
+                    dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
+                }
+                cur_pos = p + B;
+                if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
+                    prefix_cache.save_checkpoint(
+                        cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                        d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+                }
+            }
+            pf_last_prefilled = (uint64_t)(N - start_pos);
+            int64_t next_tok_p = 0;
+            if (enable_sampling && sample_cfg.needs_topk() && rng != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                next_tok_p = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, tracker), *rng);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(&next_tok_p, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            if (hybrid_offload && N >= 128) {
+                maybe_adapt_vram_cache(192, 0.60f, true, false);
+            }
+            if (ple_debug) ple_direct.stats = &ple_dec;
+            return next_tok_p;
+        }
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
@@ -3419,6 +3705,15 @@ struct Qwen4IQEngine {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                     d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+                if (front) {
+                    CUDA_CHECK(cudaSetDevice(1));
+                    front->prefix_cache.save_checkpoint(
+                        cur_pos, ids.data(), front->d_gdn_state, front->d_gdn_conv_state,
+                        front->d_ple_conv_state, front->d_ple_prev, front->d_idx_tail,
+                        front->d_df_k_cache, front->d_df_v_cache, false, front->stream);
+                    CUDA_CHECK(cudaStreamSynchronize(front->stream));
+                    CUDA_CHECK(cudaSetDevice(0));
+                }
             }
         }
         pf_last_prefilled = (uint64_t)(N - start_pos);
@@ -3501,8 +3796,17 @@ struct Qwen4IQEngine {
     // Commit exactly n_acc (1..128) verified tokens (linear OR Wave 24D DFS tree commit_path!)
     void commit_verify_state_body(int n_acc, const int* pos_ptr, int base_pos_imm, bool tree_commit = false) {
         const int8_t* cpath = (tree_commit && d_commit_path != nullptr) ? d_commit_path : nullptr;
+        const int qi = begin_layer()/4, gi = qi*3;
+        const int nq = (end_layer()-begin_layer())/4, ng = nq*3;
+        if (front) {
+            if (cpath) CUDA_CHECK(cudaMemcpyAsync(bridge_path,cpath,8,cudaMemcpyDeviceToHost,stream));
+            enter_front();
+            if (cpath) CUDA_CHECK(cudaMemcpyAsync(front->d_commit_path,bridge_path,8,cudaMemcpyHostToDevice,front->stream));
+            front->commit_verify_state_body(n_acc,pos_ptr ? front->d_pos : nullptr,base_pos_imm,tree_commit);
+            leave_front();
+        }
         // Wave 7/24D: Overlap in-place tap gather + dflash2_commit_ctx on stream_aux behind all-30-layer GDN commit!
-        bool par_df = (has_dflash && n_acc <= 64 && (n_acc <= 8 || df_fc.is_s8tc));
+        bool par_df = (!first_half && has_dflash && n_acc <= 64 && (n_acc <= 8 || df_fc.is_s8tc));
         if (par_df) {
             CUDA_CHECK(cudaEventRecord(ev_fork, stream));
             CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
@@ -3512,32 +3816,32 @@ struct Qwen4IQEngine {
             dflash2_commit_ctx(n_acc, pos_ptr, base_pos_imm, stream_aux);
             CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
         }
-        // Wave 5/12.5/24D: Fused all-30-layer exact 8-token chunked GDN commit (linear or DFS commit_path!)
-        k_gdn_recurrence_commit_all30_iq<<<dim3(32, 16, 30), 128, 0, stream>>>(
-            d_gdn_qkvz_save_ptrs, d_gdn_ba_save_ptrs, d_gdn_neg_A_ptrs, d_gdn_dt_bias_ptrs,
-            d_gdn_state_ptrs, n_acc, cpath);
-        k_gdn_conv_commit_all30_any_iq<<<dim3(32, 30), 256, 0, stream>>>(d_gdn_conv_ptrs, d_gdn_preconv_ptrs, n_acc, cpath);
-        k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(nullptr, nullptr, d_ple_gvn, w_ple_conv, d_ple_conv_state, n_acc, n_acc, nullptr, cpath);
-        k_ple_prev_commit_iq<<<1, 32, 0, stream>>>(d_ple_prev, d_tok_ids, n_acc, cpath);
+        // Commit only the GDN and QSA state owned by this device.
+        k_gdn_recurrence_commit_all30_iq<<<dim3(32, 16, ng), 128, 0, stream>>>(
+            d_gdn_qkvz_save_ptrs + gi, d_gdn_ba_save_ptrs + gi, d_gdn_neg_A_ptrs + gi, d_gdn_dt_bias_ptrs + gi,
+            d_gdn_state_ptrs + gi, n_acc, cpath);
+        k_gdn_conv_commit_all30_any_iq<<<dim3(32, ng), 256, 0, stream>>>(d_gdn_conv_ptrs + gi, d_gdn_preconv_ptrs + gi, n_acc, cpath);
+        if (!front) k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(nullptr, nullptr, d_ple_gvn, w_ple_conv, d_ple_conv_state, n_acc, n_acc, nullptr, cpath);
+        if (!front) k_ple_prev_commit_iq<<<1, 32, 0, stream>>>(d_ple_prev, d_tok_ids, n_acc, cpath);
         if (cpath != nullptr && n_acc > 1) {
             if (kv_mode == 0) {
-                k_qsa_kv_compact_commit_iq<0><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                k_qsa_kv_compact_commit_iq<0><<<dim3(nq, 2), 256, 0, stream>>>(
+                    d_k_cache_ptrs + qi, d_v_cache_ptrs + qi, d_k_scales_ptrs + qi, d_v_scales_ptrs + qi, pos_ptr, base_pos_imm, cpath, n_acc);
             } else if (kv_mode == 1) {
-                k_qsa_kv_compact_commit_iq<1><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                k_qsa_kv_compact_commit_iq<1><<<dim3(nq, 2), 256, 0, stream>>>(
+                    d_k_cache_ptrs + qi, d_v_cache_ptrs + qi, d_k_scales_ptrs + qi, d_v_scales_ptrs + qi, pos_ptr, base_pos_imm, cpath, n_acc);
             } else {
-                k_qsa_kv_compact_commit_iq<2><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                k_qsa_kv_compact_commit_iq<2><<<dim3(nq, 2), 256, 0, stream>>>(
+                    d_k_cache_ptrs + qi, d_v_cache_ptrs + qi, d_k_scales_ptrs + qi, d_v_scales_ptrs + qi, pos_ptr, base_pos_imm, cpath, n_acc);
             }
         }
-        // Single all-10-layer launch for QSA Group-4 commit (on tree) + tail commit!
-        k_qsa_idx_commit_tree_iq<<<NUM_QSA_LAYERS, 128, 0, stream>>>(
-            d_idx_tail_ptrs, d_idx_raw_save_ptrs, d_idx_k_grp_ptrs, d_idx_k_sc_ptrs, d_idx_kn_ptrs,
+        // Each group of four layers contains three GDN layers and one QSA layer.
+        k_qsa_idx_commit_tree_iq<<<nq, 128, 0, stream>>>(
+            d_idx_tail_ptrs + qi, d_idx_raw_save_ptrs + qi, d_idx_k_grp_ptrs + qi, d_idx_k_sc_ptrs + qi, d_idx_kn_ptrs + qi,
             pos_ptr, base_pos_imm, n_acc, cpath);
         if (par_df) {
             CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
-        } else if (has_dflash) {
+        } else if (!first_half && has_dflash) {
             if (cpath != nullptr && n_acc > 1) {
                 k_gather_df_tap_inplace_iq<<<5, 256, 0, stream>>>(d_df_taps, cpath, n_acc);
             }
@@ -4083,6 +4387,7 @@ int main(int argc, char** argv) {
     std::string exp_prof     = "";
     std::string dump_prof    = "";
     std::string dump_logits  = "";
+    bool split = false;
     std::string ple_io       = "ram";
     bool ple_row_check_flag  = false;
     std::optional<size_t> ple_cache_rows_cli;
@@ -4116,6 +4421,7 @@ int main(int argc, char** argv) {
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
         if      (a == "--model")           model_path   = next();
         else if (a == "--ple-gguf")        ple_path     = next();
+        else if (a == "--split-layers")    split = true;
         else if (a == "--ple-io")          ple_io       = next();
         else if (a == "--debug=true") debug = true;
         else if (a == "--debug=false") debug = false;
@@ -4207,6 +4513,19 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (split) {
+        if (ple_io != "direct" || dflash_path.empty() || force_vram) {
+            fprintf(stderr, "ERROR: --split-layers requires --ple-io direct, --dflash and no VRAM override\n");
+            return 1;
+        }
+        int count = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&count));
+        if (count < 2) {
+            fprintf(stderr,"ERROR: --split-layers requires two visible GPUs\n");
+            return 1;
+        }
+
+    }
     const bool direct = ple_io == "direct";
     const size_t ple_cache_rows = ple_cache_rows_cli.value_or(direct ? PLE_DIRECT_CACHE_DEFAULT : 0);
     const bool ple_prefetch = ple_prefetch_cli.value_or(direct);
@@ -4231,6 +4550,22 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
+    std::unique_ptr<Qwen4IQEngine> first;
+    if (split) {
+        CUDA_CHECK(cudaSetDevice(1));
+        first.reset(new Qwen4IQEngine());
+        first->first_half = true;
+        first->disable_wy = no_wy;
+        first->pf_chunk_override = pf_chunk_cli;
+        first->force_embed_uva = embed_uva;
+        first->df_vocab_limit = df_vocab;
+        first->enable_sampling = allow_sampling;
+        first->prefix_cache_slots = prefix_cache_slots;
+        first->init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, 0, false);
+        CUDA_CHECK(cudaSetDevice(0));
+        eng.front = first.get();
+        printf("Layer split: GPU 1 [0,20), GPU 0 [20,40), PLE direct\n");
+    }
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch);
     if (ple_row_check_flag) {
         return eng.ple_row_check_gpu() ? 0 : 1;
