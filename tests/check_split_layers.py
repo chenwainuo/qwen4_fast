@@ -76,6 +76,12 @@ def main():
         text = " abc" * n + " Project Atlas reference: 7492813." + " xyz" * n
         cases.append((f"context-{n}", text + " What is the Project Atlas reference?"))
     prompts = [",".join(map(str, build_prompt_ids(tok, text))) for _, text in cases]
+    # Reuse bridge slot zero with a one-token exact-path tail after two full chunks.
+    tail = build_prompt_ids(tok, " abc" * 8200 + " What comes next?")
+    if len(tail) < 8193:
+        raise AssertionError("Need at least 8193 tokens for the split tail regression")
+    cases.insert(-1, ("two-chunks-plus-one", ""))
+    prompts.insert(-1, ",".join(map(str, tail[-8193:])))
     engine = [
         args.bin,
         "--model",
@@ -86,7 +92,7 @@ def main():
         "--kv",
         "int8",
         "--max-seq",
-        "8192",
+        "12288",
         "--pf-chunk",
         "4096",
         "--tree-stop-p",
