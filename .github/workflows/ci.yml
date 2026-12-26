@@ -186,7 +186,7 @@ jobs:
 
       - name: Package macOS arm64 artifact
         run: |
-          tar -czf qwen4_fast-macos-arm64.tar.gz qwen4_fast_metal THIRD_PARTY_NOTICES.md LICENSE
+          tar -czf qwen4_fast-macos-arm64.tar.gz qwen4_fast_metal LICENSE
           ls -lh qwen4_fast-macos-arm64.tar.gz
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
